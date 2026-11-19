@@ -30,7 +30,10 @@ OBSERVE = JS + """
     while (Number($.NSProcessInfo.processInfo.systemUptime)-start < 20) {
         const id = r.currentSession.id();
         const now = Number($.NSProcessInfo.processInfo.systemUptime);
-        if (id === a[2]) return now.toString();
+        if (id === a[2]) {
+            if (a[3] === "probe") r.perform("pane.zoom");
+            return now.toString();
+        }
         if (id !== a[1]) throw Error("Session changed outside the trial");
         delay(0.015);
     }
@@ -77,6 +80,13 @@ class RexApp:
             return JSON.stringify([start,finish]);
         """, source, destination)
 
+    def perform(self, session, action):
+        self.script("""
+            if (r.currentSession.id()!==a[1]) throw Error("Rex view changed outside the trial");
+            r.perform(a[2]);
+            return "true";
+        """, session, action)
+
     def restore(self, previous, owned):
         # Only restore a view still owned by this measurement. Preserve a different
         # application if the user switched to it while Rex was selected.
@@ -94,9 +104,10 @@ class RexApp:
         """, previous["id"], previous["front"], *owned)
 
     @contextmanager
-    def observer(self, source, destination):
+    def observer(self, source, destination, probe_first_tab=False):
         with subprocess.Popen([OSASCRIPT, "-l", "JavaScript", "-e", OBSERVE, "--",
-                               self.pid, source, destination], text=True, stdout=subprocess.PIPE,
+                               self.pid, source, destination, "probe" if probe_first_tab else "time"],
+                              text=True, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE) as watcher:
             try:
                 readable, _, _ = select.select([watcher.stderr], [], [], 8)
@@ -177,6 +188,27 @@ def blocks(view):
             for layer in w["layers"] for b in layer["blocks"]}
 
 
+def mac_focused_block(app, remote, session, scripting_id):
+    # The remote server's active_window_id can disagree with the tab Rex displays.
+    # Zoom through the Mac, observe which disposable pane received it, then undo it.
+    require(session in remote.owned, "Focus probe needs a disposable session")
+    app.perform(scripting_id, "pane.zoom")
+    return read_zoomed_block(remote, session)
+
+
+def read_zoomed_block(remote, session):
+    deadline = time.monotonic() + 3
+    while True:
+        zoomed = [w for w in remote.view(session)["windows"] if w.get("zoomed_block_id")]
+        if zoomed:
+            require(len(zoomed) == 1, "Ambiguous zoom in the disposable session")
+            window = zoomed[0]
+            remote.api("session.zoom_block", session_id=session, window_id=window["window_id"], zoom=False)
+            return window["zoomed_block_id"]
+        require(time.monotonic() < deadline, "No disposable pane received Zoom Pane from the Mac")
+        time.sleep(.04)
+
+
 def picker_target(helper, context, label, session, window, block, kind):
     helper.request("open", context=context)
     deadline = time.monotonic() + 35
@@ -233,11 +265,20 @@ def read_native(driver):
 
 def activate(helper, target, driver):
     if driver is None:
-        helper.request("activate", expected="activated", target_id=target)
-        return
+        return helper.request("activate", expected="activated", target_id=target)
     request = helper.request("activate", expected="reveal_remote", target_id=target, native_reveal=True)
     send_native(driver, request)
-    helper.request("complete_remote_reveal", expected="activated", activation_id=request["id"], result=read_native(driver))
+    return helper.request("complete_remote_reveal", expected="activated", activation_id=request["id"], result=read_native(driver))
+
+
+def switch_cases(kinds, compare_remembered_tab, reverse):
+    for kind in kinds:
+        if kind == "session":
+            yield kind, None
+            continue
+        states = ("inactive", "remembered") if compare_remembered_tab else ("inactive",)
+        for state in (reversed(states) if reverse else states):
+            yield kind, state
 
 
 def app_client(rex, requested):
@@ -268,20 +309,40 @@ def run(args, helpers, rex, driver):
         remote.command("split", "-s", destination, "-b", other, "-c", "/tmp", "--label", "Split",
                        "--focus=false", "--shell=none", "--json", "--", "/bin/cat")
         pane = next(block for block in blocks(remote.view(destination)) if block not in tabs)
+        # Give Zoom Pane a split to operate on even when the Mac stays on First.
+        remote.command("split", "-s", destination, "-b", first, "-c", "/tmp", "--label", "First split",
+                       "--focus=false", "--shell=none", "--json", "--", "/bin/cat")
+        layout = blocks(remote.view(destination))
         source_id, destination_id = key + "/" + source, key + "/" + destination
         context = {"client_id": client["client_id"], "origin_server": args.host, "origin_session_id": source,
                    "origin_window_id": source_tab, "origin_block_id": source_block}
         arms = list(helpers) + (["rex-show"] if args.reference else [])
         for round_no in range(args.rounds):
             for arm in (arms if round_no % 2 == 0 else reversed(arms)):
-                for kind in (("session",) if arm == "rex-show" else args.targets):
-                    remote.reset_focus(destination, [other, first])
+                kinds = ("session",) if arm == "rex-show" else args.targets
+                for kind, previous_tab in switch_cases(kinds, args.compare_remembered_tab, round_no % 2):
+                    remembered = other if previous_tab == "remembered" else first
+                    remote.reset_focus(destination, [first, other] if remembered == other else [other, first])
                     before = app.view()
                     require(before == original, "Rex selection or foreground app changed outside the trial")
                     try:
-                        app.show_origin(before, source_id)
+                        if kind in ("window", "pane"):
+                            # Always request Second. Change only which tab the Mac last used.
+                            app.show_origin(before, destination_id)
+                            if layout[mac_focused_block(app, remote, destination, destination_id)] != tabs[remembered]:
+                                action = "client.tab.next" if remembered == other else "client.tab.previous"
+                                app.perform(destination_id, action)
+                                require(layout[mac_focused_block(app, remote, destination, destination_id)] == tabs[remembered],
+                                        "Could not prime the Mac on the expected tab")
+                            primed = app.view()
+                            require(primed["id"] == destination_id and primed["front"] in (int(app.pid), before["front"]),
+                                    "Rex selection or foreground app changed while priming the remembered tab")
+                            app.show_origin(primed, source_id)
+                        else:
+                            app.show_origin(before, source_id)
                         timing = {}
-                        with app.observer(source_id, destination_id) as observer:
+                        probe_first_tab = args.check_first_tab and kind == "window"
+                        with app.observer(source_id, destination_id, probe_first_tab) as observer:
                             if arm == "rex-show":
                                 start, finished = app.timed_show(source_id, destination_id)
                             else:
@@ -289,38 +350,67 @@ def run(args, helpers, rex, driver):
                                 opened = time.monotonic()
                                 target = picker_target(helper, context, label, destination, tabs[other], pane, kind)
                                 row_ready = time.monotonic()
+                                prepare = arm in args.prepare_focus and kind in ("window", "pane")
+                                if prepare:
+                                    helper.request("prepare_remote_focus", expected="remote_focus_prepared", target_id=target)
+                                    timing["prepare_ack_ms"] = round((time.monotonic() - row_ready) * 1000, 2)
                                 if args.dwell_ms:
-                                    time.sleep(args.dwell_ms / 1000)
+                                    remaining = row_ready + args.dwell_ms / 1000 - time.monotonic()
+                                    if remaining > 0:
+                                        time.sleep(remaining)
                                 start = time.monotonic()
-                                activate(helper, target, driver if arm in args.resident and kind == "session" else None)
+                                reply = activate(helper, target, driver if arm in args.resident and kind == "session" else None)
                                 finished = time.monotonic()
-                                timing = {"open_to_row_ms": round((row_ready - opened) * 1000, 2),
-                                          "row_to_request_ms": round((start - row_ready) * 1000, 2)}
+                                timing.update(open_to_row_ms=round((row_ready - opened) * 1000, 2),
+                                              row_to_request_ms=round((start - row_ready) * 1000, 2))
+                                if prepare:
+                                    used = reply.get("prepared_client_used")
+                                    require(isinstance(used, bool), "Activation did not report whether it used the prepared client")
+                                    timing["prepared_client_used"] = used
                             stamp, error = observer.communicate(timeout=21)
                             require(observer.returncode == 0, error or "Observer failed")
                         timing.update(app_selected_ms=round((float(stamp) - start) * 1000, 2),
                                       ack_ms=round((finished - start) * 1000, 2))
+                        if "prepare_ack_ms" in timing:
+                            require(float(stamp) >= start, "The Mac switched sessions before activation")
                         require(app.view()["id"] == destination_id, "Mac selected another session")
+                        if probe_first_tab:
+                            first_displayed = read_zoomed_block(remote, destination)
+                            require(layout.get(first_displayed) == tabs[other],
+                                    "Mac displayed the remembered tab before the selected tab")
+                            timing["first_tab_matched"] = True
                         state = remote.view(destination)
                         if kind != "session":
                             require(state["active_window_id"] == tabs[other], "Remote selected another tab")
                         if kind == "pane":
                             chosen = next(w for w in state["windows"] if w["window_id"] == tabs[other])
                             require(chosen["focused_block_id"] == pane, "Remote selected another pane")
+                        if kind in ("window", "pane"):
+                            displayed = mac_focused_block(app, remote, destination, destination_id)
+                            require(layout.get(displayed) == tabs[other],
+                                    "Mac still displays the previously active tab")
+                            if kind == "pane":
+                                require(displayed == pane, "Mac focused another pane in the selected tab")
                         row = {"round": round_no + 1, "helper": arm, "target": kind, **timing}
+                        if previous_tab:
+                            row["prior_tab"] = previous_tab
                         print(json.dumps(row), flush=True)
                         results.append(row)
                     finally:
                         require(app.restore(before, [source_id, destination_id]),
                                 "Rex selection changed externally, preserving it")
         for arm in arms:
-            for kind in ("session", "window", "pane"):
-                rows = [r for r in results if r["target"] == kind and r["helper"] == arm]
+            for kind, previous_tab in switch_cases(args.targets, args.compare_remembered_tab, False):
+                rows = [r for r in results if r["target"] == kind and r["helper"] == arm and r.get("prior_tab") == previous_tab]
                 if not rows:
                     continue
-                print(json.dumps({"helper": arm, "target": kind, "trials": len(rows),
-                                  **{k: statistics.median(r[k] for r in rows)
-                                     for k in ("app_selected_ms", "ack_ms")}}), flush=True)
+                summary = {"helper": arm, "target": kind, "trials": len(rows),
+                           **{k: statistics.median(r[k] for r in rows) for k in ("app_selected_ms", "ack_ms")}}
+                if previous_tab:
+                    summary["prior_tab"] = previous_tab
+                if "prepared_client_used" in rows[0]:
+                    summary["prepared_client_used_trials"] = sum(r["prepared_client_used"] for r in rows)
+                print(json.dumps(summary), flush=True)
     finally:
         try:
             owned = [key + "/" + sid for sid in remote.owned]
@@ -454,15 +544,21 @@ def main():
     parser.add_argument("--helper", action="append", required=True, metavar="NAME=PATH", help="bundled imux helper")
     parser.add_argument("--resident", action="append", default=[], metavar="NAME",
                         help="use this checkout's resident Swift reveal for the named helper; repeat to compare supported builds")
+    parser.add_argument("--prepare-focus", action="append", default=[], metavar="NAME",
+                        help="send the selected tab or pane to this helper for preparation before activation")
     parser.add_argument("--resident-catalog", action="append", default=[], metavar="NAME",
                         help="read the verified Mac app catalog in the resident Swift driver for this cold-row helper")
     parser.add_argument("--targets", nargs="+", choices=("session", "window", "pane"),
                         help="live switch targets to exercise (default: session, window and pane)")
+    parser.add_argument("--check-first-tab", action="store_true",
+                        help="probe the tab shown when the Mac first reports the destination during a window trial")
+    parser.add_argument("--compare-remembered-tab", action="store_true",
+                        help="select the same exact tab or pane with the target tab previously inactive and previously displayed")
     parser.add_argument("--early-poll", action="append", default=[], metavar="NAME",
                         help="use the current picker's six initial 50 ms cold polls for this helper; others use the previous 50/100/200 ms cadence")
     parser.add_argument("--reference", action="store_true", help="also time Rex's direct session Show with a known exact ID")
     parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--dwell-ms", type=int, default=0, help="additional delay after the target row appears")
+    parser.add_argument("--dwell-ms", type=int, default=0, help="time between finding the exact row and activating it, including preparation")
     args = parser.parse_args()
     if args.rounds < 1 or args.dwell_ms < 0:
         parser.error("choose a positive round count and nonnegative dwell")
@@ -470,15 +566,19 @@ def main():
         parser.error("use --early-poll and --resident-catalog with --cold-rows and --targets, --resident, --reference or --dwell-ms with --run-live")
     if args.reference and args.targets and "session" not in args.targets:
         parser.error("--reference requires the session target")
+    if args.check_first_tab and (args.cold_rows or (args.targets and "window" not in args.targets)):
+        parser.error("--check-first-tab requires a live window trial")
     args.targets = args.targets or ("session", "window", "pane")
+    if (args.prepare_focus or args.compare_remembered_tab) and (args.cold_rows or not {"window", "pane"}.intersection(args.targets)):
+        parser.error("--prepare-focus and --compare-remembered-tab require a live window or pane trial")
     paths = {}
     for value in args.helper:
         name, separator, path = value.partition("=")
         if not name or not separator or not path or name in paths or name == "rex-show":
             parser.error("each helper needs a unique NAME=PATH other than rex-show")
         paths[name] = Path(path).resolve()
-    if not (set(args.resident) | set(args.early_poll) | set(args.resident_catalog)).issubset(paths):
-        parser.error("--resident, --resident-catalog and --early-poll names must match a --helper")
+    if not (set(args.resident) | set(args.early_poll) | set(args.resident_catalog) | set(args.prepare_focus)).issubset(paths):
+        parser.error("--resident, --resident-catalog, --prepare-focus and --early-poll names must match a --helper")
     rex = Rex(rex_binary(None))
     with tempfile.TemporaryDirectory(prefix="imux-switch-") as directory, ExitStack() as stack:
         if args.cold_rows:

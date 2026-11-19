@@ -193,5 +193,86 @@ dofile(root .. "/integrations/rex_macos.lua").setup {
 }
 assert(bindings["ctrl+b>u"] == "interdimux_macos" and bindings["ctrl+b>d"] == "interdimux_macos_dashboard")
 assert(bindings["ctrl+b>w"] == "interdimux")
+
+-- The Mac can route to the destination while the originating tab is still
+-- displayed. Two apps can have separate connections to the same physical host.
+local identify = actions.interdimux_macos_remote_client.run
+local target_session, target_host = "session:chosen", "build"
+local remote_client, physical_host, attach_error, before_attach
+local calls = {}
+rex.call = function() error("The current host must not supply the destination connection") end
+rex.server = function(host)
+  assert(host == target_host, "routed to the source host instead of the chosen host")
+  return { call = function(method, args)
+    calls[#calls + 1] = method
+    if method == "server.status" then return { host_id = physical_host } end
+    assert(method == "session.attach" and args.session_id == target_session,
+      "identifying the app must not select a session, tab, or pane")
+    if before_attach then before_attach() end
+    if attach_error then return nil, attach_error end
+    return { client_id = remote_client, view = { session_id = target_session } }
+  end }
+end
+local helper = { client_id = "helper" }
+local function prepare(app, token, action)
+  local run = action or identify
+  run(helper, { phase = "prepare", client_id = app, token = token, host = target_host,
+    host_id = "physical-build", session_id = target_session })
+end
+local function take(app, token, action)
+  local run = action or identify
+  return run(helper, { phase = "take", client_id = app, token = token })
+end
+local function on_mac(app, token, remote, origin_host, origin_session)
+  prepare(app, token)
+  remote_client = remote
+  identify({ client_id = app, server = origin_host, session_id = origin_session })
+end
+physical_host = "physical-build"
+on_mac("mac-a", "one", "client:remote-a", nil, "session:local-origin")
+on_mac("mac-b", "two", "client:remote-b", "another-host", "session:remote-origin")
+assert(#calls == 4 and calls[1] == "server.status" and calls[2] == "session.attach")
+assert(not pcall(take, "unknown", "two"))
+assert(not pcall(take, "mac-a", "two"))
+assert(take("mac-a", "one").client_id == "client:remote-a")
+assert(take("mac-b", "two").client_id == "client:remote-b")
+assert(not pcall(take, "mac-a", "one"), "a consumed proof cannot be reused")
+
+on_mac("mac-a", "old", "client:old", target_host, target_session)
+before_attach = function() prepare("mac-a", "new") end
+identify({ client_id = "mac-a" })
+before_attach = nil
+assert(not pcall(take, "mac-a", "old"), "an earlier callback overwrote a newer request")
+assert(not pcall(take, "mac-a", "new"), "a prior callback supplied proof for another request")
+remote_client = "client:new"
+identify({ client_id = "mac-a", server = target_host, session_id = target_session })
+assert(take("mac-a", "new").client_id == "client:new")
+
+-- Enter on another host can finish while the Mac is still answering a
+-- speculative lookup. Either caller must be able to take its own result.
+local background = assert(actions.interdimux_macos_prepare_remote_client).run
+prepare("mac-a", "highlight", background)
+before_attach = function()
+  before_attach = nil
+  local host, session = target_host, target_session
+  target_host, target_session = "other-build", "session:enter"
+  on_mac("mac-a", "enter", "client:on-other-build")
+  target_host, target_session = host, session
+  remote_client = "client:on-build"
+end
+background({ client_id = "mac-a" })
+assert(not pcall(take, "mac-a", "highlight"))
+assert(not pcall(take, "mac-a", "enter", background))
+assert(take("mac-a", "enter").client_id == "client:on-other-build")
+assert(take("mac-a", "highlight", background).client_id == "client:on-build")
+
+prepare("mac-a", "changed")
+physical_host, calls = "replacement", {}
+assert(not pcall(identify, { client_id = "mac-a" }) and #calls == 1,
+  "a reassigned host label must fail before attaching")
+assert(not pcall(take, "mac-a", "changed"))
+physical_host, attach_error = "physical-build", "disconnected"
+assert(not pcall(identify, { client_id = "mac-a" }))
+assert(not pcall(take, "mac-a", "changed"), "a failed attachment produced a usable connection")
 io.open = real_open
-print("passed: native picker/dashboard bindings, direct launch, encoded local and remote origins, local app guard, bounded checks, visible launch errors")
+print("passed: native picker/dashboard bindings, origin validation, direct launch, and verified remote tab routing")

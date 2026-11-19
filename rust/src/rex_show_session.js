@@ -1,6 +1,7 @@
 // Rex exposes a host-scoped scripting ID for each session. Read each object's
 // properties in one Apple Event; each individual property access crosses into Rex.
-function showSession(app, hostName, sessionID) {
+const missingSession = "The session is no longer available in this Rex app. Refresh the picker.";
+function remoteSession(app, hostName, sessionID) {
     const hosts = app.hosts.whose({name: hostName})();
     const host = hosts.length === 1 ? hosts[0].properties() : null;
     if (!host || !host.connected || host.name !== hostName || !host.id) {
@@ -8,17 +9,9 @@ function showSession(app, hostName, sessionID) {
     }
     const id = host.id + "/" + sessionID;
     const session = app.sessions.byId(id);
-    const missing = "The session is no longer available in this Rex app. Refresh the picker.";
-    try {
-        const details = session.properties();
-        if (details.id !== id || !details.remote || details.hostName !== hostName) {
-            throw Error(missing);
-        }
-        app.show(session);
-    } catch (error) {
-        if (error.errorNumber === -1728) throw Error(missing);
-        throw error;
-    }
+    const details = session.properties();
+    if (details.id !== id || !details.remote || details.hostName !== hostName) throw Error(missingSession);
+    return session;
 }
 
 function run(args) {
@@ -30,12 +23,26 @@ function run(args) {
         if (!app.hosts || !app.sessions || !app.show) {
             throw Error("Update Rex for Mac to a version with AppleScript session support.");
         }
-        showSession(app, args[1], args[2]);
+        const session = remoteSession(app, args[1], args[2]);
+        if (args[3] === "--identify-client") {
+            try {
+                app.perform("interdimux_macos_remote_client");
+            } catch (error) {
+                if (error.errorNumber === -1728) {
+                    throw Error("Load the native Interdimux picker integration and choose Reload Configuration in Rex to select a remote tab or pane.");
+                }
+                throw error;
+            }
+            return JSON.stringify({identified: true});
+        }
+        app.show(session);
         return JSON.stringify({shown: true});
     } catch (error) {
-        const message = error.errorNumber === -1743
-            ? "Allow Automation access to Rex in System Settings → Privacy & Security → Automation."
-            : error.message;
+        let message = error.message;
+        if (error.errorNumber === -1728) message = missingSession;
+        if (error.errorNumber === -1743) {
+            message = "Allow Automation access to Rex in System Settings → Privacy & Security → Automation.";
+        }
         return JSON.stringify({error: message});
     }
 }

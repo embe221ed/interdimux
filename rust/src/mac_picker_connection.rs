@@ -2,10 +2,7 @@
 //! The script waits on stdin after publishing its layout. Only an explicit
 //! activation writes that pipe. A bounded lifetime also releases session subscriptions.
 
-use super::{
-    command, Host, LayoutJob, ACTIVATE_TIMEOUT, FOCUS_REMOTE, LAYOUTS, OUTPUT_LIMIT,
-    REFRESH_TIMEOUT,
-};
+use super::{command, Host, LayoutJob, FOCUS_REMOTE, FOCUS_TIMEOUT, LAYOUTS, OUTPUT_LIMIT};
 use crate::dirs::BoundedCommand;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -39,14 +36,14 @@ struct Slot {
 pub(super) struct Connections(Arc<Mutex<Vec<Slot>>>);
 
 #[cfg(unix)]
-fn socket_identity(socket: Option<&Path>) -> Option<(u64, u64)> {
+pub(super) fn socket_identity(socket: Option<&Path>) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::symlink_metadata(socket?).ok()?;
     Some((metadata.dev(), metadata.ino()))
 }
 
 #[cfg(not(unix))]
-fn socket_identity(_: Option<&Path>) -> Option<(u64, u64)> {
+pub(super) fn socket_identity(_: Option<&Path>) -> Option<(u64, u64)> {
     None
 }
 
@@ -164,7 +161,7 @@ impl Connections {
         })?;
         let sender = slot.sender.clone();
         drop(slots);
-        let timeout = REFRESH_TIMEOUT + ACTIVATE_TIMEOUT;
+        let timeout = FOCUS_TIMEOUT;
         let (reply, receive) = mpsc::channel();
         sender
             .send(Commit {
@@ -186,6 +183,7 @@ impl Connections {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::mac_picker::remote::REFRESH_TIMEOUT;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 

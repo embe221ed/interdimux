@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 #[path = "mac_picker_connection.rs"]
 mod connection;
 use connection::Connections;
+#[path = "mac_picker_focus.rs"]
+mod focus;
+use focus::{ClientLookup, FocusPreparation};
 
 const HOST_WORKERS: usize = 4;
 const METADATA_BATCH_SIZE: usize = 4;
@@ -24,6 +27,8 @@ const LAYOUT_BATCH_SIZE: usize = 32;
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(8);
 const ACTIVATE_TIMEOUT: Duration = Duration::from_secs(12);
+// Allow for Apple Events, two bounded proof exchanges, and remote selection.
+const FOCUS_TIMEOUT: Duration = Duration::from_secs(35);
 const TUNNEL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 const SNAPSHOT: &str = r#"
@@ -211,6 +216,7 @@ pub(super) struct RemoteCatalog {
     worker: Option<Worker>,
     complete_inventory: bool,
     connections: Connections,
+    focus: FocusPreparation,
     tried_app_catalog: bool,
     next_catalog_token: u64,
 }
@@ -264,6 +270,18 @@ impl RemoteCatalog {
                 thread,
             });
         }
+    }
+
+    pub fn invalidate_focus(&mut self) {
+        self.focus.invalidate();
+    }
+
+    pub fn cancel_focus(&mut self, target_id: &str) {
+        self.focus.cancel(target_id);
+    }
+
+    pub fn prepare_focus(&mut self, target_id: &str, session: &RemoteSessionInfo, app: &LocalApp, context: &rex::RexContext) {
+        self.focus.start(target_id, ClientLookup::new(app, session, context), session);
     }
 
     pub fn take_catalog_offer(&mut self, app: Option<&LocalApp>) -> Option<Value> {
@@ -1207,7 +1225,7 @@ pub(super) fn reveal_after_remote_check(session: &RemoteSessionInfo, app: &Local
     }) {
         return Err("The selected Rex session no longer exists. Refresh the picker.".into());
     }
-    show_session(app, &session.host, &session.session_id, None).map(|_| ())
+    automate_session(app, &session.host, &session.session_id, AppAction::Show).map(|_| ())
 }
 
 pub(super) fn activate(
@@ -1215,47 +1233,43 @@ pub(super) fn activate(
     window_id: Option<&str>,
     block_id: Option<&str>,
     app: Option<&LocalApp>,
-    catalog: &RemoteCatalog,
-) -> Result<(), String> {
+    context: &rex::RexContext,
+    catalog: &mut RemoteCatalog,
+) -> Result<Option<bool>, String> {
     let app =
         app.ok_or("Reopen the picker from a running local Rex app to switch remote sessions.")?;
     if block_id.is_some() && window_id.is_none() {
         return Err("A remote Rex pane must identify its tab.".into());
     }
     if window_id.is_none() {
-        return match show_session(app, &session.host, &session.session_id, Some(&session.host_id))? {
-            Reveal::Shown => Ok(()),
-            Reveal::NeedsRemoteCheck => reveal_after_remote_check(session, app),
+        return match automate_session(app, &session.host, &session.session_id, AppAction::ShowVerified(&session.host_id))? {
+            AppReply::Done => Ok(None),
+            AppReply::NeedsRemoteCheck => reveal_after_remote_check(session, app).map(|()| None),
         };
     }
     let binary = rex::resolve_binary()?;
     let endpoint = session.endpoint();
-
-    // rex do interprets Lua locally while its RPCs use the chosen server.
-    // Keep that connection across the local reveal and exact focus. The
-    // callback rechecks the originating process's birth immediately before show.
-    let helper = std::env::current_exe()
-        .map_err(|e| format!("Cannot locate the picker helper: {e}"))?;
-    let helper = helper.to_str().ok_or("The picker helper path is not valid UTF-8.")?;
+    let lookup = ClientLookup::new(app, session, context);
+    let prepared = catalog.focus.take(&lookup, session);
+    app.check_process()?;
     let args = json!({
         "host_id": session.host_id,
         "session_id": session.session_id,
         "window_id": window_id,
         "block_id": block_id,
-        "reveal": [helper, "macos-serve", "--show-session", app.pid.to_string(),
-            app.birth, session.host, session.session_id],
-    })
-    .to_string();
+        "identify": lookup.command()?,
+        "prepared_client_id": prepared,
+    }).to_string();
     let warm = catalog.sessions.keys().find(|host| host.label == session.host)
         .and_then(|host| catalog.connections.activate(&binary, host, &session.host_id, endpoint, &args));
     let reply = warm.unwrap_or_else(|| request(
         &binary, Some(endpoint), &["do", "-e", FOCUS_REMOTE, "--args", &args],
-        REFRESH_TIMEOUT + ACTIVATE_TIMEOUT, || false,
+        FOCUS_TIMEOUT, || false,
     )).map_err(|error| format!("{}: {error}", session.host))?;
     if reply["focused"] != true {
         return Err("Rex did not acknowledge the selected tab or pane.".into());
     }
-    Ok(())
+    Ok(reply["prepared_client_used"].as_bool())
 }
 
 pub(super) fn reveal_from_cli(
@@ -1266,11 +1280,34 @@ pub(super) fn reveal_from_cli(
 ) -> Result<(), String> {
     let pid = pid.parse().map_err(|_| "Invalid Rex app process ID")?;
     let app = LocalApp { pid, birth: birth.to_owned() };
-    show_session(&app, host, session, None).map(|_| ())
+    automate_session(&app, host, session, AppAction::Show).map(|_| ())
 }
 
-enum Reveal {
-    Shown,
+pub(super) fn identify_client_from_cli(
+    pid: &str, birth: &str, host: &str, session: &str, local_client: &str,
+    host_id: &str, local_server: &str,
+) -> Result<(), String> {
+    let pid = pid.parse().map_err(|_| "Invalid Rex app process ID")?;
+    let lookup = ClientLookup {
+        app: LocalApp { pid, birth: birth.to_owned() },
+        host: host.to_owned(), session: session.to_owned(), local_client: local_client.to_owned(),
+        host_id: host_id.to_owned(), local_server: local_server.to_owned(),
+    };
+    let client = lookup.identify(false, || false)?;
+    println!("{}", json!({"client_id": client}));
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum AppAction<'a> {
+    Show,
+    ShowVerified(&'a str),
+    IdentifyClient,
+    PrepareClient,
+}
+
+enum AppReply {
+    Done,
     NeedsRemoteCheck,
 }
 
@@ -1280,15 +1317,27 @@ fn bundled_picker() -> Option<PathBuf> {
     helper.ends_with("Contents/Helpers/imux").then(|| contents.join("MacOS/InterdimuxPicker"))
 }
 
-fn show_session(app: &LocalApp, host: &str, session_id: &str, physical_id: Option<&str>) -> Result<Reveal, String> {
-    let mut command = if let Some(picker) = bundled_picker() {
+fn automate_session(app: &LocalApp, host: &str, session_id: &str, action: AppAction<'_>) -> Result<AppReply, String> {
+    automate_session_until(app, host, session_id, action, || false)
+}
+
+fn automate_session_until(app: &LocalApp, host: &str, session_id: &str, action: AppAction<'_>,
+                          cancelled: impl Fn() -> bool) -> Result<AppReply, String> {
+    let picker = bundled_picker();
+    let mut command = if let Some(picker) = &picker {
         let mut command = Command::new(picker);
-        command.arg("--show-remote-session").arg(app.pid.to_string()).arg(&app.birth);
+        let option = match action {
+            AppAction::IdentifyClient => "--identify-remote-client",
+            AppAction::PrepareClient => "--prepare-remote-client",
+            _ => "--show-remote-session",
+        };
+        command.arg(option).arg(app.pid.to_string()).arg(&app.birth);
         command
     } else {
         // Standalone macos-serve builds have no bundled AppKit executable.
-        if physical_id.is_some() {
-            return Ok(Reveal::NeedsRemoteCheck);
+        if matches!(action, AppAction::PrepareClient) { return Err("Background automation requires the native picker.".into()); }
+        if matches!(action, AppAction::ShowVerified(_)) {
+            return Ok(AppReply::NeedsRemoteCheck);
         }
         let mut command = Command::new("/usr/bin/osascript");
         command.args(["-l", "JavaScript", "-e", SHOW_SESSION, "--"]).arg(app.pid.to_string());
@@ -1296,11 +1345,14 @@ fn show_session(app: &LocalApp, host: &str, session_id: &str, physical_id: Optio
     };
     app.check_process()?;
     command.arg(host).arg(session_id);
-    if let Some(id) = physical_id {
-        command.arg(id);
+    match action {
+        AppAction::ShowVerified(id) => { command.arg(id); }
+        AppAction::IdentifyClient if picker.is_none() => { command.arg("--identify-client"); }
+        _ => {}
     }
-    let output = bounded_command_output(command, ACTIVATE_TIMEOUT, OUTPUT_LIMIT, || false)
-        .map_err(|error| format!("Cannot show the session in the local Rex app: {error}"))?;
+    let timeout = if matches!(action, AppAction::PrepareClient) { Duration::from_secs(3) } else { ACTIVATE_TIMEOUT };
+    let output = bounded_command_output(command, timeout, OUTPUT_LIMIT, cancelled)
+        .map_err(|error| format!("Cannot reach the originating Rex app: {error}"))?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
     }
@@ -1308,16 +1360,17 @@ fn show_session(app: &LocalApp, host: &str, session_id: &str, physical_id: Optio
         .map_err(|error| format!("Invalid response from Rex automation: {error}"))?;
     // Only this explicit pre-Show result can start a second attempt. A timeout
     // or an error from Show may mean the app already switched sessions.
-    if physical_id.is_some() && reply == json!({"needs_remote_check": true}) {
-        return Ok(Reveal::NeedsRemoteCheck);
+    if matches!(action, AppAction::ShowVerified(_)) && reply == json!({"needs_remote_check": true}) {
+        return Ok(AppReply::NeedsRemoteCheck);
     }
-    if reply["shown"] != true {
-        return Err(reply["error"]
-            .as_str()
-            .unwrap_or("Rex did not show the selected session.")
-            .into());
+    let (expected, missing) = match action {
+        AppAction::IdentifyClient | AppAction::PrepareClient => ("identified", "Rex did not identify the originating app's connection."),
+        _ => ("shown", "Rex did not show the selected session."),
+    };
+    if reply[expected] != true {
+        return Err(reply["error"].as_str().unwrap_or(missing).into());
     }
-    Ok(Reveal::Shown)
+    Ok(AppReply::Done)
 }
 
 fn request(
@@ -1613,7 +1666,7 @@ esac
         ) + r#"
 function run() {
     let connected = true, copies = 1, remote = true, hostName = "build", denied = false;
-    let available = true, reads = [], shown = [];
+    let available = true, registered = true, reads = [], shown = [], identified = [];
     function app(pid) {
         return {
             id: () => "com.superlogical.rex",
@@ -1633,7 +1686,14 @@ function run() {
                 }
                 return {id, remote, hostName};
             }})},
-            show: () => shown.push(pid)
+            show: () => shown.push(pid),
+            perform: action => {
+                if (!registered) throw Object.assign(Error("Missing action"), {errorNumber: -1728});
+                if (action !== "interdimux_macos_remote_client" || shown.length) {
+                    throw Error("Identifying the app connection must leave the current tab visible");
+                }
+                identified.push(pid);
+            }
         };
     }
     makeApp = app;
@@ -1653,6 +1713,14 @@ function run() {
     hostName = "build"; denied = true;
     if (!pick().error.includes("Automation")) throw Error("Lost the permission error");
     if (shown.join(",") !== "1") throw Error("Wrong app or stale session selected");
+    if (identified.length) throw Error("A session-only selection requested a remote client");
+    denied = false;
+    shown.length = 0;
+    const pickTab = () => JSON.parse(open(["1", "build", "session:same", "--identify-client"]));
+    if (!pickTab().identified || identified.join(",") !== "1") throw Error("Missing exact origin connection");
+    registered = false;
+    if (!pickTab().error.includes("Reload Configuration")) throw Error("Missing integration error");
+    if (shown.length) throw Error("Failed tab selection changed the visible session");
 }
 var makeApp;
 function resolve(pid) { return makeApp(pid); }

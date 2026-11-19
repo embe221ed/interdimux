@@ -40,6 +40,34 @@ case " $* " in
         else
             printf '%s\n' '{"server_status":{"host_id":"fast"},"attach_all":{"sessions":[{"session_id":"session:fast","label":"Fast workspace"}]}}'
         fi ;;
+    *' --server=fast-vps '*'session.focus_window'*)
+        for payload do :; done
+        python3 - "$payload" "$IMUX_TEST_SWITCH_LOG.targets" <<'PY'
+import json, subprocess, sys
+target = json.loads(sys.argv[1])
+prepared = target.get("prepared_client_id")
+if prepared is None:
+    proof = json.loads(subprocess.check_output(target["identify"]))
+    assert proof == {"client_id": "client:on-fast"}
+else:
+    assert prepared == "client:on-fast"
+with open(sys.argv[2], "a") as log:
+    print(json.dumps([target["window_id"], target["block_id"]]), file=log)
+print(json.dumps({"focused": True, "prepared_client_used": prepared is not None}))
+PY
+        ;;
+    *' --server=picker-home api call client.action '*)
+        for payload do :; done
+        printf '%s\n' "$payload" >> "$IMUX_TEST_SWITCH_LOG.lookup"
+        case "$payload" in
+            *'"action":"interdimux_macos_remote_client"'*|*'"action":"interdimux_macos_prepare_remote_client"'*) ;;
+            *) exit 2 ;;
+        esac
+        case "$payload" in
+            *'"phase":"prepare"'*) echo '{"result":{}}' ;;
+            *'"phase":"take"'*) echo '{"result":{"client_id":"client:on-fast"}}' ;;
+            *) exit 2 ;;
+        esac ;;
     *' --server=fast-vps '*)
         printf '%s\n' '{"host_id":"fast","sessions":[{"session_id":"session:fast","label":"Fast workspace"}]}' ;;
     *)
@@ -56,9 +84,26 @@ esac
     fs::copy(env!("CARGO_BIN_EXE_imux"), &helper).unwrap();
     let app = contents.join("MacOS/InterdimuxPicker");
     fs::write(&app, r#"#!/bin/sh
-[ "$1" = --show-remote-session ] && [ "$2" = "$IMUX_TEST_APP_PID" ] &&
+[ "$2" = "$IMUX_TEST_APP_PID" ] &&
   [ "$4" = fast-vps ] && [ "$5" = session:fast ] || exit 2
 case "$3" in macos:*:*|linux:*:*) ;; *) exit 2 ;; esac
+if [ "$1" = --prepare-remote-client ] && [ "$#" -eq 5 ]; then
+    echo '"background"' >> "$IMUX_TEST_SWITCH_LOG.lookup"
+    while [ -f "$IMUX_TEST_SWITCH_LOG.hold" ]; do sleep 0.01; done
+    if [ -f "$IMUX_TEST_SWITCH_LOG.deny" ]; then
+        echo '{"error":"Background Automation unavailable"}'
+    else
+        echo '{"identified":true}'
+    fi
+    exit
+fi
+if [ "$1" = --identify-remote-client ] && [ "$#" -eq 5 ]; then
+    echo '"identify"' >> "$IMUX_TEST_SWITCH_LOG.lookup"
+    echo '{"identified":true}'
+    exit
+fi
+[ "$1" = --show-remote-session ] || exit 2
+echo '"show"' >> "$IMUX_TEST_SWITCH_LOG.lookup"
 if [ "$#" -eq 5 ]; then
     echo '{"shown":true}'
 elif [ "$6" != fast ]; then
@@ -74,6 +119,7 @@ fi
         .args(["macos-serve"])
         .env("HOME", &temp)
         .env("INTERDIMUX_REX_BIN", &rex)
+        .env("REX_SERVER", "picker-home")
         .env("IMUX_TEST_RELEASE_HOST", &release)
         .env("IMUX_TEST_RELEASE_LAYOUT", &release_layout)
         .env("IMUX_TEST_RELEASE_METADATA", &release_metadata)
@@ -236,8 +282,111 @@ fi
         assert_eq!(exchange(complete(&grant, json!({"needs_remote_check":true})))["type"], "activated");
         assert_eq!(fs::read_to_string(&rejected_switch).unwrap(), "bootstrap\n");
         let grant = exchange(resident);
-        assert_eq!(exchange(local_open)["preferred_id"], "remote:fast:session:fast");
+        assert_eq!(exchange(local_open.clone())["preferred_id"], "remote:fast:session:fast");
         assert_eq!(exchange(complete(&grant, json!({"shown":true})))["type"], "error");
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let lookup_log = rejected_switch.with_extension("lookup");
+        fs::write(&lookup_log, "").unwrap();
+        for row in [&fast_layout["rows"][1], &fast_pane["rows"][2]] {
+            let response = exchange(json!({"type":"activate","native_reveal":true,"target_id":row["id"]}));
+            assert_eq!(response["type"], "activated", "{response}");
+        }
+        let lookups = fs::read_to_string(&lookup_log).unwrap();
+        let actions: Vec<Value> = lookups.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(actions.len(), 6, "Unexpected activation events: {lookups}");
+        let check_lookup = |request: &[Value], action: &str, native: &str| {
+            assert_eq!(request.len(), 3, "Expected prepare, Apple Event, and take");
+            let token = request[0]["args"]["token"].as_str().unwrap();
+            assert!(!token.is_empty());
+            assert_eq!(request[0], json!({"action":action,"args":{
+                "phase":"prepare", "token":token, "client_id":"client:mac",
+                "host":"fast-vps", "host_id":"fast", "session_id":"session:fast"
+            }}));
+            assert_eq!(request[1], native, "Unexpected native picker action");
+            assert_eq!(request[2], json!({"action":action,"args":{
+                "phase":"take", "token":token, "client_id":"client:mac"
+            }}));
+        };
+        for request in actions.chunks_exact(3) {
+            check_lookup(request, "interdimux_macos_remote_client", "identify");
+        }
+        assert_ne!(actions[0]["args"]["token"], actions[3]["args"]["token"]);
+        let targets = fs::read_to_string(rejected_switch.with_extension("targets")).unwrap();
+        let selected: Vec<Value> = targets.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(selected, [json!(["window:1234abcd", null]), json!(["window:1234abcd", "block:log"])]);
+
+        let window = &fast_layout["rows"][1]["id"];
+        let pane = &fast_pane["rows"][2]["id"];
+        let prepare = |row: &Value| json!({"type":"prepare_remote_focus","target_id":row});
+        let activate = |row: &Value| json!({"type":"activate","target_id":row});
+        let targets = rejected_switch.with_extension("targets");
+        let reset_logs = || {
+            fs::write(&lookup_log, "").unwrap();
+            fs::write(&targets, "").unwrap();
+        };
+        let wait_for_lookup = |text: &str| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !fs::read_to_string(&lookup_log).unwrap().contains(text) {
+                assert!(Instant::now() < deadline, "No {text} in the lookup log");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let assert_activated = |response: Value, prepared: bool| {
+            assert_eq!(response["type"], "activated", "{response}");
+            assert_eq!(response["prepared_client_used"], prepared, "{response}");
+        };
+
+        // The window and pane share one pending proof. Preparing either is
+        // nonblocking and an immediate Enter on the pane uses the same worker.
+        reset_logs();
+        let hold = rejected_switch.with_extension("hold");
+        fs::write(&hold, "").unwrap();
+        assert_eq!(exchange(prepare(window))["type"], "remote_focus_prepared");
+        wait_for_lookup(r#""background""#);
+        assert_eq!(exchange(prepare(pane))["type"], "remote_focus_prepared");
+        assert!(fs::read_to_string(&targets).unwrap().is_empty());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(25));
+                fs::remove_file(&hold).unwrap();
+            });
+            assert_activated(exchange(activate(pane)), true);
+        });
+        let log = fs::read_to_string(&lookup_log).unwrap();
+        let events: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        check_lookup(&events, "interdimux_macos_prepare_remote_client", "background");
+        let selection = fs::read_to_string(&targets).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(selection.trim()).unwrap(),
+                   json!(["window:1234abcd", "block:log"]));
+
+        // Reopen after the background worker collected a proof, then activate
+        // without highlighting a new row. That proof belongs to the old opening.
+        exchange(local_open.clone());
+        reset_logs();
+        assert_eq!(exchange(prepare(window))["type"], "remote_focus_prepared");
+        wait_for_lookup(r#""phase":"take""#);
+        exchange(local_open.clone());
+        assert!(fs::read_to_string(&targets).unwrap().is_empty());
+        assert_activated(exchange(activate(window)), false);
+        let log = fs::read_to_string(&lookup_log).unwrap();
+        assert_eq!(log.matches(r#""background""#).count(), 1);
+        assert_eq!(log.matches(r#""identify""#).count(), 1);
+        assert_eq!(fs::read_to_string(&targets).unwrap().lines().count(), 1);
+
+        // A denied background Apple Event leaves the foreground lookup on
+        // Enter available, with one selection of the exact requested window.
+        exchange(local_open.clone());
+        reset_logs();
+        fs::write(rejected_switch.with_extension("deny"), "").unwrap();
+        assert_eq!(exchange(prepare(window))["type"], "remote_focus_prepared");
+        wait_for_lookup(r#""background""#);
+        assert_activated(exchange(activate(window)), false);
+        let log = fs::read_to_string(&lookup_log).unwrap();
+        assert_eq!(log.matches(r#""identify""#).count(), 1);
+        let log = fs::read_to_string(&targets).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(log.trim()).unwrap(), json!(["window:1234abcd", null]));
     }
     let preview = exchange(json!({"type":"open","preview_only":true}));
     assert_eq!(preview["remote_pending"], false);

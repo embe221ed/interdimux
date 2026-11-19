@@ -1,11 +1,12 @@
 import AppKit
 import Carbon
 
-/// The resident picker and its helper commands use Rex's host/session objects
-/// and Show command. Address the originating application by PID and birth time.
+/// Resolve host-scoped sessions in the originating app, addressed by PID and birth time.
 enum RemoteSessionAutomation {
     typealias Descriptor = NSAppleEventDescriptor
     typealias Send = (AEEventClass, AEEventID, Descriptor) throws -> Descriptor?
+
+    enum Operation { case show, identifyRemoteClient, prepareRemoteClient }
 
     struct Failure: LocalizedError {
         let message: String
@@ -21,6 +22,7 @@ enum RemoteSessionAutomation {
     static let hostName: AEKeyword = 0x5278484e      // RxHN
     static let suite: AEEventClass = 0x52657853      // RexS
     static let showCommand: AEEventID = 0x53686f77   // Show
+    static let performCommand: AEEventID = 0x50657266 // Perf
     static let missing = "The session is no longer available in this Rex app. Refresh the picker."
     private static let changed = "The Rex host changed. Refresh the picker before switching."
     struct NeedsRemoteCheck: Error {}
@@ -150,8 +152,8 @@ enum RemoteSessionAutomation {
         }
     }
 
-    static func show(host: String, sessionID: String, verifyIdentity: ((String) throws -> Void)? = nil,
-                     send: Send) throws {
+    static func dispatch(_ operation: Operation, host: String, sessionID: String,
+                         verifyIdentity: ((String) throws -> Void)? = nil, send: Send) throws {
         let matching = try records(hostClass, send: send).filter {
             $0.forKeyword(AEKeyword(pName))?.stringValue?.caseInsensitiveCompare(host) == .orderedSame
         }
@@ -166,7 +168,19 @@ enum RemoteSessionAutomation {
               details.forKeyword(remote)?.booleanValue == true,
               details.forKeyword(hostName)?.stringValue == host else { throw Failure(missing) }
         try verifyIdentity?(hostID)
-        _ = try send(suite, showCommand, session)
+        switch operation {
+        case .show:
+            _ = try send(suite, showCommand, session)
+        case .identifyRemoteClient, .prepareRemoteClient:
+            // The caller will select the exact tab through this app's connection.
+            // Showing the session here would first display the app's remembered tab.
+            do {
+                let action = operation == .prepareRemoteClient ? "interdimux_macos_prepare_remote_client" : "interdimux_macos_remote_client"
+                _ = try send(suite, performCommand, Descriptor(string: action))
+            } catch let error as Failure where error.message == missing {
+                throw Failure("Load the native Interdimux picker integration and choose Reload Configuration in Rex to select a remote tab or pane.")
+            }
+        }
     }
 
     static func eventFailure(_ code: Int, detail: String?) -> Failure {
@@ -179,7 +193,7 @@ enum RemoteSessionAutomation {
         case Int(procNotFound), Int(connectionInvalid):
             return Failure("The original Rex app closed. Reopen the picker from Rex.")
         case Int(errAETimeout):
-            return Failure("Rex timed out showing the session. Refresh the picker and try again.")
+            return Failure("Rex automation timed out. Refresh the picker and try again.")
         default: return Failure(detail ?? "Rex automation failed (\(code)).")
         }
     }
@@ -200,7 +214,7 @@ enum RemoteSessionAutomation {
               let birth = request["birth"] as? String, let host = request["host"] as? String,
               let session = request["session_id"] as? String, let physicalID = request["host_id"] as? String
         else { return ["error": "Invalid remote activation request."] }
-        return perform(pid: pid, host: host, session: session, physicalID: physicalID, birth: birth)
+        return perform(.show, pid: pid, host: host, session: session, physicalID: physicalID, birth: birth)
     }
 
     private static func sender(to target: Descriptor, pid: pid_t, birth: String, deadline: TimeInterval) -> Send {
@@ -221,29 +235,36 @@ enum RemoteSessionAutomation {
         }
     }
 
-    private static func perform(pid: pid_t, host: String, session: String, physicalID: String?,
-                                birth: String) -> [String: Any] {
+    private static func perform(_ operation: Operation, pid: pid_t, host: String, session: String,
+                                physicalID: String?, birth: String) -> [String: Any] {
         do {
             guard pid > 0, NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.superlogical.rex",
                   matchesBirth(pid, birth) else { throw Failure(closed) }
             let target = Descriptor(processIdentifier: pid)
-            let deadline = ProcessInfo.processInfo.systemUptime + 12
+            // Highlighting a row must never bring up an Automation permission dialog.
+            if operation == .prepareRemoteClient {
+                guard AEDeterminePermissionToAutomateTarget(target.aeDesc, AEEventClass(kAECoreSuite),
+                          AEEventID(kAEGetData), false) == noErr,
+                      AEDeterminePermissionToAutomateTarget(target.aeDesc, suite, performCommand, false) == noErr
+                else { throw Failure("Rex automation is unavailable for background preparation.") }
+            }
+            let deadline = ProcessInfo.processInfo.systemUptime + (operation == .prepareRemoteClient ? 2 : 12)
             let verify = physicalID.map { expected in
                 { (scriptingID: String) in
                     try verifyHost(host, scriptingID: scriptingID, physicalID: expected, registry: savedHosts())
                 }
             }
-            try show(host: host, sessionID: session, verifyIdentity: verify,
-                     send: sender(to: target, pid: pid, birth: birth, deadline: deadline))
-            return ["shown": true]
+            try dispatch(operation, host: host, sessionID: session, verifyIdentity: verify,
+                         send: sender(to: target, pid: pid, birth: birth, deadline: deadline))
+            return operation == .show ? ["shown": true] : ["identified": true]
         } catch is NeedsRemoteCheck { return ["needs_remote_check": true] }
         catch { return ["error": error.localizedDescription] }
     }
 
-    static func run(_ arguments: [String]) {
+    static func run(_ operation: Operation, arguments: [String]) {
         let result: [String: Any]
         if (4...5).contains(arguments.count), let pid = pid_t(arguments[0]) {
-            result = perform(pid: pid, host: arguments[2], session: arguments[3],
+            result = perform(operation, pid: pid, host: arguments[2], session: arguments[3],
                              physicalID: arguments.count == 5 ? arguments[4] : nil, birth: arguments[1])
         } else { result = ["error": closed] }
         write(result)

@@ -31,15 +31,22 @@ struct OpeningTests {
             return row
         }
         func verify(_ hosts: [Descriptor], id: String = "app-host/session:same",
-                    name: String = "build", remote: Bool = true, shown: Bool,
+                    name: String = "build", remote: Bool = true, succeeds: Bool,
+                    operation: Automation.Operation = .show,
                     verifyIdentity: ((String) throws -> Void)? = nil) throws {
             var events: [AEEventID] = []
             var reveals: [String] = []
             do {
-                try Automation.show(host: "build", sessionID: "session:same", verifyIdentity: verifyIdentity) { suite, command, direct in
+                try Automation.dispatch(operation, host: "build", sessionID: "session:same", verifyIdentity: verifyIdentity) { suite, command, direct in
                     events.append(command)
                     if suite == Automation.suite && command == Automation.showCommand {
                         reveals.append(direct.forKeyword(AEKeyword(keyAEKeyData))?.stringValue ?? "")
+                        return nil
+                    }
+                    if suite == Automation.suite && command == Automation.performCommand {
+                        let expected = operation == .prepareRemoteClient ? "interdimux_macos_prepare_remote_client" : "interdimux_macos_remote_client"
+                        try check(reveals.isEmpty && direct.stringValue == expected,
+                                  "Identifying the remote connection must leave the current session visible")
                         return nil
                     }
                     try check(suite == AEEventClass(kAECoreSuite) && command == AEEventID(kAEGetData),
@@ -59,25 +66,37 @@ struct OpeningTests {
                     return row
                 }
             } catch is Automation.Failure {
-                try check(!shown, "Valid remote reveal failed")
+                try check(!succeeds, "Valid remote operation failed")
             } catch is Automation.NeedsRemoteCheck {
-                try check(!shown, "Show ran before physical identity was established")
+                try check(!succeeds, "Operation ran before physical identity was established")
             }
-            try check(reveals == (shown ? [exactID] : []), "Revealed an incorrect target")
-            if shown { try check(events.count == 3, "Repeated Apple Event validation") }
+            try check(reveals == (succeeds && operation == .show ? [exactID] : []),
+                      "A session Show must only be issued for session selection")
+            try check(events.contains(Automation.performCommand) == (succeeds && operation != .show),
+                      "Exact remote selection must identify the app connection without a session Show")
+            if succeeds {
+                let final = operation == .show ? Automation.showCommand : Automation.performCommand
+                try check(events == [AEEventID(kAEGetData), AEEventID(kAEGetData), final],
+                          "Unexpected remote activation events")
+            }
         }
-        try verify([host("local"), host()], shown: true)
-        try verify([host(), host()], shown: false)
-        try verify([host(), host("BUILD")], shown: false)
-        try verify([host(connected: false)], shown: false)
-        try verify([host("BUILD")], shown: false)
-        try verify([host()], id: "other/session:same", shown: false)
-        try verify([host()], name: "other", shown: false)
-        try verify([host()], remote: false, shown: false)
-        try verify([host()], shown: false) { _ in throw Automation.NeedsRemoteCheck() }
-        try verify([host()], shown: false) { _ in throw Automation.Failure("Replaced host") }
+        try verify([host("local"), host()], succeeds: true)
+        try verify([host("local"), host()], succeeds: true, operation: .identifyRemoteClient)
+        try verify([host("local"), host()], succeeds: true, operation: .prepareRemoteClient)
+        try verify([host()], id: "other/session:same", succeeds: false, operation: .prepareRemoteClient)
+        try verify([host(connected: false)], succeeds: false, operation: .identifyRemoteClient)
+        try verify([host()], id: "other/session:same", succeeds: false, operation: .identifyRemoteClient)
+        try verify([host(), host()], succeeds: false)
+        try verify([host(), host("BUILD")], succeeds: false)
+        try verify([host(connected: false)], succeeds: false)
+        try verify([host("BUILD")], succeeds: false)
+        try verify([host()], id: "other/session:same", succeeds: false)
+        try verify([host()], name: "other", succeeds: false)
+        try verify([host()], remote: false, succeeds: false)
+        try verify([host()], succeeds: false) { _ in throw Automation.NeedsRemoteCheck() }
+        try verify([host()], succeeds: false) { _ in throw Automation.Failure("Replaced host") }
         var verifiedIDs: [String] = []
-        try verify([host()], shown: true) { verifiedIDs.append($0) }
+        try verify([host()], succeeds: true) { verifiedIDs.append($0) }
         try check(verifiedIDs == ["app-host"], "Physical validation did not receive the live scripting ID")
 
         let appID = "C941D699-5C09-4366-AE75-D88B6DFC9F1F"
@@ -167,6 +186,7 @@ struct OpeningTests {
         try previewHandoff()
         try lazyProjectSearch()
         try remoteSessions()
+        try remoteFocusPreparation()
         try residentRemoteCatalog()
         try remoteAutomation()
         try keyboardShortcuts()
@@ -855,6 +875,128 @@ struct OpeningTests {
         try check(RemoteSessionAutomation.readCatalog(["pid": ProcessInfo.processInfo.processIdentifier,
                                                        "birth": "stale"]).isEmpty,
                   "A catalog read accepted a replaced process")
+    }
+
+    private static func remoteFocusPreparation() throws {
+        let picker = PickerApplication()
+        picker.setupPanel()
+        picker.panel.isReleasedWhenClosed = false
+        defer { picker.panel.close() }
+        _ = picker.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
+        try check(picker.context.isEmpty && picker.backend.requests.last?.type == "open",
+                  "Finder reopen must ask the helper to resolve the Mac client")
+        // Exercise window visibility and real table selection without taking keyboard focus.
+        picker.panel.alphaValue = 0
+        picker.panel.ignoresMouseEvents = true
+        picker.panel.orderBack(nil)
+        let table = picker.content.table
+        let rows: [[String: Any]] = [
+            ["id": "local", "kind": "window"],
+            ["id": "remote-session", "kind": "session", "host": "build"],
+            ["id": "remote-tab", "kind": "window", "host": "build", "session_id": "session:one"],
+            ["id": "remote-pane", "kind": "pane", "host": "build", "session_id": "session:one"],
+            ["id": "remote-combined", "kind": "window", "host": "build", "session_id": "session:one", "combined": true],
+            ["id": "stale", "kind": "window", "host": "build", "stale": true],
+            ["id": "ancestor", "kind": "window", "host": "build", "context_only": true],
+            ["id": "other-tab", "kind": "window", "host": "build", "session_id": "session:two"],
+        ] + (0..<40).map { ["id": "local-\($0)", "kind": "window"] }
+        picker.receive(["id": picker.pending, "type": "results", "rows": rows])
+        picker.content.layoutSubtreeIfNeeded()
+        func select(_ index: Int) {
+            table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+            table.scrollRowToVisible(index)
+        }
+        func prepared() -> [String] {
+            picker.backend.requests.filter { $0.type == "prepare_remote_focus" }.compactMap { $0.fields["target_id"] as? String }
+        }
+        func cancellations() -> [String] {
+            picker.backend.requests.filter { $0.type == "cancel_remote_focus" }.compactMap { $0.fields["target_id"] as? String }
+        }
+        for index in [0, 1, 5, 6] {
+            select(index)
+            try check(picker.remoteFocusWork == nil, "A local, session, stale or context-only row scheduled remote preparation")
+        }
+        select(2)
+        let superseded = picker.remoteFocusWork
+        select(3)
+        try check(superseded?.isCancelled == true && prepared().isEmpty,
+                  "Passing over a remote tab should leave only its successor scheduled")
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.16))
+        try check(prepared() == ["remote-pane"], "A settled remote pane must prepare after the helper resolves a Finder launch")
+        picker.receive(["id": picker.backend.serial, "type": "remote_focus_prepared"])
+        picker.updateRemoteFocusPreparation()
+        try check(picker.remoteFocusWork == nil && picker.activation == nil && picker.selectedItem?.id == "remote-pane",
+                  "A preparation acknowledgement changed selection or retriggered the same target")
+        select(4)
+        picker.remoteFocusWork?.perform()
+        try check(prepared() == ["remote-pane", "remote-combined"] && cancellations().isEmpty,
+                  "Moving from a pane to a tab in the same session discarded the pending lookup")
+
+        select(2)
+        let duringQuery = picker.remoteFocusWork
+        picker.content.search.stringValue = "new query"
+        picker.query()
+        duringQuery?.perform()
+        try check(prepared().count == 2 && cancellations() == ["remote-combined"],
+                  "An edited query kept or dispatched a lookup for its old selection")
+        picker.receive(["id": picker.pending, "type": "results", "query": "new query", "rows": rows, "preferred_id": "remote-tab"])
+        select(2)
+        table.scrollRowToVisible(rows.count - 1)
+        picker.remoteFocusWork?.perform()
+        try check(prepared().count == 2, "A selected tab outside the viewport was prepared")
+        table.scrollRowToVisible(2)
+        picker.updateRemoteFocusPreparation()
+        picker.content.scroll.isHidden = true
+        picker.remoteFocusWork?.perform()
+        try check(prepared().count == 2, "A hidden results table prepared its selected tab")
+        picker.content.scroll.isHidden = false
+        table.isEnabled = false
+        picker.updateRemoteFocusPreparation()
+        try check(picker.remoteFocusWork == nil, "A disabled table prepared its selected tab")
+        table.isEnabled = true
+        picker.dashboardVisible = true
+        picker.updateRemoteFocusPreparation()
+        try check(picker.remoteFocusWork == nil, "The dashboard prepared a hidden target")
+        picker.dashboardVisible = false
+        picker.updateRemoteFocusPreparation()
+        picker.remoteFocusWork?.perform()
+        select(7)
+        try check(cancellations().last == "remote-tab", "Switching sessions kept the previous lookup")
+        picker.remoteFocusWork?.perform()
+        select(0)
+        try check(cancellations().last == "other-tab", "Selecting a local row left a remote lookup running")
+        select(2)
+        picker.remoteFocusWork?.perform()
+        select(3)
+        let beforeHide = picker.remoteFocusWork
+        let beforeDismiss = cancellations()
+        picker.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: picker.panel))
+        beforeHide?.perform()
+        try check(beforeHide?.isCancelled == true && cancellations() == beforeDismiss + ["remote-tab"]
+                  && prepared().last == "remote-tab", "Dismissal must cancel both queued and dispatched preparation")
+
+        let oldRequest = picker.pending
+        let beforeFailure = prepared()
+        _ = picker.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
+        picker.panel.orderBack(nil)
+        picker.receive(["id": picker.pending, "type": "error", "message": "Ambiguous Mac client"])
+        picker.receive(["id": oldRequest, "type": "results", "rows": rows, "preferred_id": "remote-tab"])
+        picker.updateRemoteFocusPreparation()
+        picker.accept()
+        try check(prepared() == beforeFailure && picker.remoteFocusWork == nil && picker.activation == nil
+                  && picker.selectedItem == nil, "A failed Finder reopen accepted a previous opening's target")
+
+        picker.open(context: ["client_id": "client:one", "session_id": "session:home"])
+        picker.panel.orderBack(nil)
+        picker.receive(["id": picker.pending, "type": "results", "rows": rows])
+        select(2)
+        picker.remoteFocusWork?.perform()
+        let beforeEnter = cancellations()
+        select(3)
+        picker.accept()
+        try check(cancellations() == beforeEnter && picker.backend.requests.last?.type == "activate"
+                  && picker.backend.requests.last?.fields["target_id"] as? String == "remote-pane",
+                  "Quick Enter on a sibling pane cancelled its shared remote proof")
     }
 
     private static func remoteSessions() throws {

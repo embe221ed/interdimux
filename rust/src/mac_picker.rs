@@ -506,6 +506,7 @@ impl Picker {
         // A failed reopen must not leave activation pointed at the previous
         // app client, even if its old rows remain visible in the frontend.
         self.opened = false;
+        self.remote_catalog.invalidate_focus();
         self.preview_connection = rex::PreviewConnection::Closed;
         self.context = None;
         self.local_app = None;
@@ -656,6 +657,7 @@ impl Picker {
     }
 
     fn refresh_remote_catalog(&mut self, explicit: bool) {
+        if explicit { self.remote_catalog.invalidate_focus(); }
         if self.include_remote {
             self.remote_catalog.poll();
             self.resolve_visits();
@@ -1155,6 +1157,24 @@ impl Picker {
             self.pending_create = None;
         }
         match operation {
+            "cancel_remote_focus" => {
+                if let Some(target_id) = request["target_id"].as_str() {
+                    self.remote_catalog.cancel_focus(target_id);
+                }
+                Ok(json!({"id":id,"type":"remote_focus_cancelled"}))
+            }
+            "prepare_remote_focus" => {
+                let row = request["target_id"].as_str().and_then(|key| self.by_id.get(key))
+                    .map(|&index| &self.rows[index]);
+                if let (Some(row), Some(app), Some(context)) = (row, &self.local_app, &self.context) {
+                    if self.include_remote && !row.remote_stale && matches!(row.kind.as_str(), "window" | "pane") {
+                        if let Some(session) = &row.remote_session {
+                            self.remote_catalog.prepare_focus(&row.id, session, app, context);
+                        }
+                    }
+                }
+                Ok(json!({"id":id,"type":"remote_focus_prepared"}))
+            }
             "remote_update" | "native_catalog" => {
                 let reply = if operation == "native_catalog" {
                     Some((request["token"].as_u64().ok_or("Missing native catalog token")?, &request["catalog"]))
@@ -1410,6 +1430,7 @@ impl Picker {
                 };
                 // Both paths recheck membership before focus. Only successful
                 // switches should affect the next opening's selection.
+                let mut response = json!({"id":id,"type":"activated"});
                 let session_row = if let Some(session) = &row.remote_session {
                     // The resident Mac picker can drive Apple Events itself. Only
                     // its single matching completion may record or retry this visit.
@@ -1419,7 +1440,10 @@ impl Picker {
                         self.pending_remote_reveal = Some((id, session.clone()));
                         return Ok(response);
                     }
-                    remote::activate(session, window_id.as_deref(), block_id.as_deref(), self.local_app.as_ref(), &self.remote_catalog)?;
+                    if let Some(used) = remote::activate(session, window_id.as_deref(), block_id.as_deref(),
+                            self.local_app.as_ref(), context, &mut self.remote_catalog)? {
+                        response["prepared_client_used"] = json!(used);
+                    }
                     session.row_id()
                 } else {
                     rex::activate(context, target)?;
@@ -1427,7 +1451,7 @@ impl Picker {
                 };
                 let client = context.client_id.clone();
                 self.observe_visit(&client, SessionVisit::Row(session_row));
-                Ok(json!({"id":id,"type":"activated"}))
+                Ok(response)
             }
             "action" => {
                 if self.fixture.is_some() {
@@ -1998,6 +2022,11 @@ fn read_fixture(path: &PathBuf) -> Result<Vec<Candidate>, String> {
 }
 
 pub(crate) fn serve(args: &[String]) -> Result<(), String> {
+    if let [mode, pid, birth, host, session, client, host_id, local_server] = args {
+        if mode == "--identify-remote-client" {
+            return remote::identify_client_from_cli(pid, birth, host, session, client, host_id, local_server);
+        }
+    }
     if let [mode, pid, birth, host, session] = args {
         if mode == "--show-session" {
             return remote::reveal_from_cli(pid, birth, host, session);

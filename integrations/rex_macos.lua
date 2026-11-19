@@ -130,6 +130,54 @@ function M.setup(options)
   end
   register("interdimux_macos", "Native macOS Picker", "Search and switch sessions, tabs and panes", "open")
   register("interdimux_macos_dashboard", "Native macOS Dashboard", "Open Interdimux actions and tools", "dashboard")
+
+  -- The app has a different client ID on each server. The helper names the
+  -- destination, then a PID-targeted Apple Event asks this Mac's own connection
+  -- to identify itself there while the originating tab is still displayed.
+  local function register_lookup(name, title)
+    -- A late response for a highlighted row must not replace an explicit
+    -- selection's request on this Mac, even when both lookups overlap.
+    local requests = {}
+    local function identify(ctx, args)
+      if args and args.phase then
+        if not args.client_id or not args.token or args.token == "" then
+          error("Invalid remote picker request.", 0)
+        end
+        if args.phase == "prepare" and args.host and args.host_id and args.session_id then
+          requests[args.client_id] = { token = args.token, host = args.host, host_id = args.host_id,
+            session_id = args.session_id }
+          return
+        end
+        local request = requests[args.client_id]
+        if args.phase == "take" and request and request.token == args.token and request.remote_client then
+          requests[args.client_id] = nil
+          return { client_id = request.remote_client }
+        end
+        error("The remote picker request changed. Reopen the picker.", 0)
+      end
+
+      local request = requests[ctx.client_id]
+      if not request then error("Reopen the picker from the Rex app.", 0) end
+      request.remote_client = nil
+      local server = rex.server(request.host)
+      local status, status_error = server.call("server.status", {})
+      if not status then error(status_error, 0) end
+      if status.host_id ~= request.host_id then error("The Rex host changed. Refresh the picker.", 0) end
+      local attached, attach_error = server.call("session.attach", { session_id = request.session_id })
+      if not attached then error(attach_error, 0) end
+      if not attached.view or attached.view.session_id ~= request.session_id or not attached.client_id then
+        error("The selected Rex session is no longer available. Refresh the picker.", 0)
+      end
+      request.remote_client = attached.client_id
+    end
+    rex.action {
+      name = name, title = title, category = "Interdimux", run = identify,
+      args = { phase = "string?", token = "string?", client_id = "string?", host = "string?",
+               host_id = "string?", session_id = "string?" },
+    }
+  end
+  register_lookup("interdimux_macos_remote_client", "Identify Remote Picker Connection")
+  register_lookup("interdimux_macos_prepare_remote_client", "Prepare Remote Picker Connection")
   rex.bind(options.key or "ctrl+b>f", "interdimux_macos")
   rex.bind(options.dashboard_key or "ctrl+b>g", "interdimux_macos_dashboard")
 end

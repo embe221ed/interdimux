@@ -42,6 +42,8 @@ The picker and dashboard follow Rex's appearance mode and selected light or dark
 
 Press **Enter** on a remote row to open its exact session, tab, or pane. This requires a connected host in the originating Rex Mac app and a version with the AppleScript **show** command (preview.28 or later). The first remote switch can ask for macOS Automation permission. You can manage that permission under **System Settings → Privacy &amp; Security → Automation**. Terminal previews and editing actions are available for local rows.
 
+For remote tabs and panes, load `integrations/rex_macos.lua` on the Mac as shown above, including when launching with `open.sh`. After updating the integration, choose **Reload Configuration** in the Rex app. When a remote tab or pane stays highlighted for 80 ms, the picker can use an existing Automation grant to identify that Mac’s connection to the destination host. Enter verifies the target and connection. An immediate selection or a disconnected client uses the normal lookup as needed. It uses Rex’s **Remote Control** permission to open the chosen session and tab in a single action. If you chose a split pane, it then focuses that pane within the tab.
+
 On the first open, an existing Automation grant lets the picker read connected sessions from the Mac app while the servers are responding. Opening the list never asks for that grant. Each server’s reply replaces the early session rows and supplies its tabs and panes.
 
 For a remote session, the picker asks the originating Mac app to show its exact session object. It checks the connected host against the physical server ID in Rex’s saved host record. When that identity is unavailable, it verifies the host and session through the Rex CLI. A conflicting host identity requires a refresh.
@@ -190,7 +192,7 @@ python3 macos/test_live_actions.py --run-live \
   --client 'client:…' --restore-session 'session:…' --restore-window 'window:…'
 ```
 
-To time remote switches, supply a connected SSH host. This creates two disposable sessions on that host, switches between them in the selected Mac app and restores the original view. The report times when the app first reports the destination and when the helper confirms the switch. It also checks the active tab and focused pane. Screen painting and the keyboard hotkey are outside the measurement.
+To time remote switches, supply a connected SSH host. This creates two disposable sessions on that host, switches between them in the selected Mac app and restores the original view. The report times when the app first reports the destination and when the helper confirms the switch. For tab and pane trials, it first displays a different tab, then invokes **Zoom Pane** in the Mac app to check which pane actually received focus. It restores the split after each check. Screen painting and the keyboard hotkey are outside the measurement.
 
 ```sh
 python3 macos/benchmark_remote_switch.py --run-live --host 'my-host' \
@@ -198,6 +200,19 @@ python3 macos/benchmark_remote_switch.py --run-live --host 'my-host' \
 ```
 
 Add another `--helper` to interleave trials with an earlier bundle. Repeat `--resident` for each build that supports revealing the session inside the running picker. Use `--targets session` to measure just the session switch.
+
+Use `--targets window --check-first-tab` to catch a brief jump to the remembered tab. An independent observer invokes **Zoom Pane** as soon as the Mac reports the destination session and checks which tab received it. This extra action can affect the timing, so omit it when comparing latency.
+
+To compare a previous bundle with a picker that prepares remote focus, use the same explicit tab row in both arms. Each arm selects the second tab after visiting the first tab and again after visiting the second. The order reverses each round.
+
+```sh
+python3 macos/benchmark_remote_switch.py --run-live --host 'my-host' --targets window \
+  --helper before='/path/to/Previous.app/Contents/Helpers/imux' \
+  --helper current='macos/build/Interdimux Picker.app/Contents/Helpers/imux' \
+  --prepare-focus current --compare-remembered-tab --dwell-ms 250 --rounds 5
+```
+
+Only helpers named with `--prepare-focus` receive the native picker's preparation request. The benchmark submits preparation as soon as it finds the selected row. Its dwell includes time spent preparing. The native UI also waits 80 ms for the highlight to settle before submitting that request. Repeat with `--dwell-ms 0` to measure immediate Enter. Each sample records elapsed time from activation to the first observation of the destination session and to the helper's reply. The summary separates the previously remembered and previously inactive tab cases and counts how many activations used the prepared connection.
 
 To measure cold discovery without switching the Mac app, use a host with an existing session. Each sample starts a fresh helper. The report times the first local result and the first actionable row for the exact remote session.
 
