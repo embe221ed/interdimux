@@ -170,6 +170,8 @@ class Processes(unittest.TestCase):
         "  300     1 /path/rex --server=" + ROUTE + " do -e local function layout()",
         "  400     1 /path/imux macos-serve",
         "  401   400 /path/rex --server=" + ROUTE + " do -e local function layout()",
+        "  402   400 /path/rex --autostart=false --server=" + ROUTE + " do -e -- imux:enter-connection v1\nlocal",
+        "  403   400 /path/rex --server=elsewhere do -e -- imux:enter-connection v1",
         "garbage",
     ])
 
@@ -185,12 +187,13 @@ class Processes(unittest.TestCase):
         self.assertEqual(bench.tunnel_pid(self.PS, ROUTE), 100)
         self.assertIsNone(bench.tunnel_pid(self.PS, "/elsewhere.sock"))
         table = self.table([200, 400])
-        self.assertEqual(sorted(table), [201, 202, 203, 204, 205, 206, 401])
+        self.assertEqual(sorted(table), [201, 202, 203, 204, 205, 206, 401, 402, 403])
         self.assertEqual(table[205][0], 200)
         endpoints = (ROUTE, "krootabulon")
         kinds = {pid: bench.process_kind(command, endpoints) for pid, (_, command) in table.items()}
+        # From M-798 the Enter connection is the parked process; another route's is not.
         self.assertEqual(kinds, {201: "parked", 202: None, 203: "parked", 204: "oneshot", 205: "lookup",
-                                 206: "prepare", 401: "parked"})
+                                 206: "prepare", 401: "parked", 402: "parked", 403: None})
         # From M-804 the one-shot script is the focus body wrapped as a function, and
         # an inline lookup is the picker binary started by the helper itself.
         current = ("/path/rex --autostart=false --server=" + ROUTE
@@ -199,6 +202,7 @@ class Processes(unittest.TestCase):
         self.assertEqual(bench.process_kind("/p/InterdimuxPicker --identify-remote-client 7415 b h s", endpoints), "lookup")
         self.assertEqual(bench.own_parked(table, 200, endpoints), [201, 203])
         self.assertEqual(bench.own_parked(table, 200, ("/elsewhere.sock",)), [])
+        self.assertEqual(bench.own_parked(table, 400, endpoints), [401, 402])
 
     def test_route_evidence(self):
         endpoints = (ROUTE, "krootabulon")
@@ -396,7 +400,8 @@ class Helpers(unittest.TestCase):
             enter_after_open_ms, idle_s, prepare_focus, prepare_delay_ms, dwell_ms = [500], 0, [], 80, [0]
         warnings, notes = bench.run_warnings(Args)
         self.assertEqual(len(warnings), 1)
-        self.assertIn("idles out after 45 s", warnings[0])
+        self.assertIn("before M-798", warnings[0])
+        self.assertIn("idled out after 45 s", warnings[0])
         Args.idle_s = 46
         self.assertEqual(bench.run_warnings(Args), ([], []))
         Args.enter_after_open_ms, Args.prepare_focus, Args.dwell_ms = None, ["current"], [0, 80]
@@ -930,8 +935,39 @@ class DryRunTests(unittest.TestCase):
         self.assertIsNone(row.get("error"))
         self.assertEqual((row["parked_created_by_first_open"], row["parked_pids_at_reopen"]), ([], []))
         self.assertIs(row["parked_same_process"], False)
+        self.assertIs(row["parked_carried_from_earlier_trial"], False)
         self.assertEqual(row["ui"]["keystrokes"], 1)
         self.assertNotIn("keystrokes_left", row)
+
+    def test_reopen_cell_counts_an_enter_connection_carried_over_from_an_earlier_trial(self):
+        # From M-798 the Enter connection outlives the trial that started it: one already
+        # kept before the first open, alive at the reopen and at Enter, is "one process
+        # throughout" though the first open created none.
+        real = bench.process_table
+        kept = 2 ** 31 - 1  # never a real pid, so nothing can signal another process
+        route = []
+
+        def with_enter_connection(roots):
+            table = dict(real(roots))
+            for root in roots:
+                table[kept] = (root, "/path/rex --autostart=false --server=%s do -e %s\nlocal"
+                               % (route[0], bench.ENTER_CONNECTION))
+            return table
+        run = DryRun(dry_args(targets=("window",), enter_after_open_ms=[50], reopen_after_s=1.1, rounds=2,
+                              compare_remembered_tab=False, reference=False))
+        route.append(run.fake_remote.route)
+        bench.process_table = with_enter_connection
+        try:
+            rows = [line for line in dry_output(run) if "round" in line]
+        finally:
+            bench.process_table = real
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertIsNone(row.get("error"), row)
+            self.assertEqual((row["parked_created_by_first_open"], row["parked_pids_at_reopen"]), ([], [kept]))
+            self.assertEqual(row["parked_pids_at_enter"], [kept])
+            self.assertIs(row["parked_same_process"], True)
+            self.assertIs(row["parked_carried_from_earlier_trial"], True)
 
     def test_error_reply_is_recorded_and_watched(self):
         bench_window = bench.PERFORM_WINDOW_S

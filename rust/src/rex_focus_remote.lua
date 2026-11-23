@@ -1,9 +1,12 @@
 -- The body of `local function focus(target, conn)`. The one-shot command calls
--- it with rex.args and no connection; a kept connection calls it per line.
+-- it with rex.args and no connection; the Enter connection calls it per line.
 -- `target` names the exact tab or pane and the client id Rust proved:
 -- {host_id, session_id, window_id, block_id, single_pane, client_id, check_attached}.
 -- `conn` exists only on a connection that verified its host itself:
--- {host_id, emit}. Nothing in `target` can stand in for it.
+-- {host_id, emit, attach_on_demand}. Nothing in `target` can stand in for it.
+-- With attach_on_demand the connection holds no session: this script attaches
+-- the target to focus it and names it in conn.attached, which the connection
+-- detaches after the reply.
 -- Failures are returned, never raised, with what they mean for the Mac:
 -- outcome "none" (nothing changed), "unknown" (it may have switched) or
 -- "switched" (the select succeeded and a later step failed).
@@ -91,9 +94,23 @@ local function resolve_destination()
   return true
 end
 
+-- The target session on this connection, for focus. The Enter connection
+-- detaches it after the reply.
+local function attach_view()
+  conn.attached = target.session_id
+  return call("session.attach", { session_id = target.session_id }).view
+end
+
 local verified = conn ~= nil and type(conn.host_id) == "string" and conn.host_id == target.host_id
 local checked, check_error = pcall(function()
-  if not (verified and resolve_destination()) then check_destination() end
+  if verified and resolve_destination() then return end
+  if verified and conn.attach_on_demand then
+    -- A server without target.resolve. The host is verified, and a bootstrap
+    -- would leave this idle connection subscribed to the session's events.
+    check_view(attach_view())
+  else
+    check_destination()
+  end
 end)
 if not checked then return { error = tostring(check_error), outcome = "none" } end
 
@@ -175,7 +192,18 @@ if conn and conn.emit and (not target.block_id or target.single_pane) then
 end
 
 local function focus_selection()
-  if target.block_id and target.single_pane then
+  if conn and conn.attach_on_demand then
+    -- The Enter connection holds no session while idle: attach this one to
+    -- focus it. For a pane of a split tab, the view after the select is the
+    -- membership check.
+    local attached = attach_view()
+    if target.block_id and not target.single_pane then check_view(attached) end
+    if target.block_id then
+      call("session.focus_block", { session_id = target.session_id, block_id = target.block_id })
+    else
+      call("session.focus_window", { session_id = target.session_id, window_id = target.window_id })
+    end
+  elseif target.block_id and target.single_pane then
     -- Its pane was checked before dispatch; this keeps that exact pane even if
     -- the tab was split since the picker opened.
     call("session.focus_block", { session_id = target.session_id, block_id = target.block_id })

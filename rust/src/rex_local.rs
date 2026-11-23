@@ -124,8 +124,9 @@ impl Policy {
 }
 
 /// Sleep-inclusive nanoseconds. Idle and age must count the hours a Mac
-/// spends asleep; `Instant` on macOS (CLOCK_UPTIME_RAW) does not.
-fn monotonic_ns() -> u64 {
+/// spends asleep; `Instant` on macOS (CLOCK_UPTIME_RAW) does not. The remote
+/// Enter connections (M-798) use it for their bounds too.
+pub(crate) fn monotonic_ns() -> u64 {
     #[cfg(target_os = "macos")]
     {
         extern "C" {

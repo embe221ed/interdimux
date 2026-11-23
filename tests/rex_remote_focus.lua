@@ -9,7 +9,7 @@ local body = read(root .. "/rust/src/rex_focus_remote.lua")
 -- The one-shot command wraps the body exactly like this (mac_picker_remote.rs).
 local one_shot = assert(load("local function focus(target, conn)\n" .. body .. "\nend\nreturn focus(rex.args, nil)\n",
                              "=rex_focus_remote"))
--- A kept connection defines the same function and calls it with its own conn.
+-- The Enter connection defines the same function and calls it with its own conn.
 local focus = assert(load("local function focus(target, conn)\n" .. body .. "\nend\nreturn focus\n",
                           "=rex_focus_remote"))()
 
@@ -58,9 +58,11 @@ end
 
 -- Run the script against a fake destination: the one-shot command, or with
 -- `conn` a connection that verified its host (`conn_host_id` overrides that
--- host). `expected` lists the reply's fields; any field not listed must be
--- absent, except `error`, which is matched as a substring. The early line a
--- connection may emit is recorded as the call `emit`.
+-- host; `on_demand` makes it the Enter connection, which holds no session).
+-- `expected` lists the reply's fields; any field not listed must be absent,
+-- except `error`, which is matched as a substring. The early line a connection
+-- may emit is recorded as the call `emit`. Returns the reply, the early line
+-- and the connection.
 local function exercise(opts, expected_calls, expected)
   local args = copy(target)
   for key, value in pairs(opts.args or {}) do args[key] = value end
@@ -134,7 +136,10 @@ local function exercise(opts, expected_calls, expected)
         }}}}
       end
       assert(call_args.session_id == target.session_id)
-      if method == "session.attach" then return {view = selected} end
+      if method == "session.attach" then
+        if opts.attach_error then return nil, opts.attach_error end
+        return {view = performed and opts.view_after_select or selected}
+      end
       if method == "session.focus_block" then assert(call_args.block_id == args.block_id)
       elseif method == "session.focus_window" then assert(call_args.window_id == target.window_id)
       else error("Unexpected API call: " .. method) end
@@ -145,13 +150,13 @@ local function exercise(opts, expected_calls, expected)
     end,
     exec = function() error("The focus script must never start a lookup process") end,
   }
-  local ok, result
+  local ok, result, conn
   if opts.conn then
-    local conn = {host_id = opts.conn_host_id or target.host_id, emit = function(value)
+    conn = {host_id = opts.conn_host_id or target.host_id, emit = function(value)
       calls[#calls + 1] = "emit"
       assert(displayed_window == target.window_id, "The early line came before the Mac switched")
       emitted[#emitted + 1] = value
-    end}
+    end, attach_on_demand = opts.on_demand}
     ok, result = pcall(focus, args, conn)
   else
     ok, result = pcall(one_shot)
@@ -200,7 +205,19 @@ local function exercise(opts, expected_calls, expected)
   elseif result.outcome == "none" then
     assert(#displayed == 0 and displayed_window == "window:origin", "Nothing should have changed in the app")
   end
-  return result, emitted[1]
+  -- The Enter connection detaches whatever this commit attached: every attach
+  -- names the session in conn.attached, and nothing else does.
+  if conn then
+    local attached = false
+    for _, call in ipairs(calls) do attached = attached or call == "attach" end
+    if opts.on_demand then
+      assert((conn.attached ~= nil) == attached, "conn.attached does not match the attach calls")
+      assert(conn.attached == nil or conn.attached == target.session_id)
+    else
+      assert(conn.attached == nil)
+    end
+  end
+  return result, emitted[1], conn
 end
 
 local select = "bootstrap,client.perform"
@@ -417,87 +434,187 @@ exercise({conn = true, args = single}, "target.resolve", {outcome = "none", erro
 exercise({args = single}, "bootstrap", {outcome = "none", error = "pane moved or closed"})
 target.block_id = nil
 
--- The kept layout connection calls focus(request, conn) per line with the host
--- its layout verified, lets focus emit an early line, and tags a raised error.
--- A failure without a perform code is followed by one server.status: when that
--- fails too, this connection is gone (rex do never reconnects), so the reply
--- says connection_lost and Rust ends the slot.
+-- M-798: on the Enter connection (attach_on_demand) nothing holds the session
+-- while idle. The check before dispatch needs no attachment; the focus phase
+-- attaches the target after the select (and after the early line), names it in
+-- conn.attached for the wrapper to detach, and for a pane of a split tab uses
+-- that attach's view as the membership check instead of a second resolve.
+local enter = {conn = true, on_demand = true}
+local function on_demand(changes)
+  local opts = copy(enter)
+  for key, value in pairs(changes or {}) do opts[key] = value end
+  return opts
+end
+local _, enter_line, enter_conn = exercise(on_demand(), resolved .. ",emit,attach,focus_window", done)
+assert(enter_line and enter_conn.attached == target.session_id)
+exercise(on_demand({args = {check_attached = true}}),
+         "target.resolve,client.list,client.perform,emit,attach,focus_window", done_checked)
+-- A failed perform, a failed check and a closed tab attach nothing.
+local _, _, nothing = exercise(on_demand({select_error = "Rex RPC code=timeout"}), resolved,
+                               {code = "timeout", outcome = "unknown", error = "in time"})
+assert(nothing.attached == nil)
+exercise(on_demand({args = {check_attached = true}, clients = {}}), "target.resolve,client.list", not_attached)
+exercise(on_demand({view = closed}), "target.resolve", {outcome = "none", error = "tab no longer exists"})
+-- After the select a failure is "switched", and the session is still detached.
+local _, _, failed = exercise(on_demand({focus_error = "Rex RPC code=not_found: window"}),
+                              resolved .. ",emit,attach,focus_window", switched)
+assert(failed.attached == target.session_id)
+exercise(on_demand({attach_error = "permission denied"}), resolved .. ",emit,attach",
+         {outcome = "switched", error = "permission denied"})
+-- A server without target.resolve: the attach's view checks the tab, never a
+-- bootstrap, which would keep this connection subscribed.
+exercise(on_demand({precheck_error = "Rex RPC code=method_not_found"}),
+         "target.resolve,attach,client.perform,emit,attach,focus_window", done)
+exercise(on_demand({precheck_error = "Rex RPC code=method_not_found", view = closed}), "target.resolve,attach",
+         {outcome = "none", error = "tab no longer exists"})
+target.block_id = "block:target"
+exercise(on_demand({args = single}), resolved .. ",emit,attach,focus_block", done)
+-- A pane of a split tab: no early line; the attach's view confirms the pane.
+exercise(on_demand(), resolved .. ",attach,focus_block", done)
+local moved = {session_id = target.session_id, windows = {
+  {window_id = "window:target", layers = {{blocks = {{block_id = "block:terminal"}}}}}}}
+exercise(on_demand({view_after_select = moved}), resolved .. ",attach",
+         {outcome = "switched", error = "pane moved or closed"})
+exercise(on_demand({view_after_select = {session_id = target.session_id, windows = {view.windows[2]}}}),
+         resolved .. ",attach", {outcome = "switched", error = "tab no longer exists"})
+target.block_id = nil
+
+-- The Enter connection (M-798): it checks its own host with server.status,
+-- emits a ready line, then for each line a pong or one commit. Each commit is
+-- focus(request, conn) with the same verified conn, tagged when it raised,
+-- probed with server.status when it failed without a perform code, and always
+-- followed by {done, detached}: detached is false only when the session focus
+-- attached could not be detached. It never bootstraps or attaches all sessions.
 do
   local connection = read(root .. "/rust/src/rex_remote_connection.lua")
-  local lines = {'{"window_id":"window:target"}', '{"early":true}', '{"raise":true}', "not json",
-                 '{"missing":true}', '{"dead":true}', '{"coded":true}', '{"late_dead":true}'}
-  local written, received, probes = {}, {}, 0
-  local saved_io = io
-  local dead = false
-  rex = {
-    json = {
-      encode = function(value) return value end,
-      decode = function(line)
-        if line == "not json" then error("malformed request") end
-        local key = line:match('^{"([%w_]+)"')
-        if key == "window_id" then return {window_id = "window:target"} end
-        return {[key] = true}
+  local function run(lines, options)
+    options = options or {}
+    local written, received, calls, probes = {}, {}, {}, 0
+    local saved_io = io
+    local dead, detach_fails, whoami_fails = false, false, false
+    rex = {
+      args = options.args or {host_id = "host:remote"},
+      json = {
+        encode = function(value) return value end,
+        decode = function(line)
+          if line == "not json" then error("malformed request") end
+          local key = line:match('^{"([%w_]+)"')
+          if key == "window_id" then return {window_id = "window:target"} end
+          if key == "op" then return {op = line:match('"op":"([%w_]+)"')} end
+          return {[key] = true}
+        end,
+      },
+      call = function(method, call_args)
+        calls[#calls + 1] = method
+        if method == "server.status" then
+          probes = probes + 1
+          if dead then return nil, "reading API control: failed to read frame header: EOF" end
+          return {host_id = options.host_id or "host:remote"}
+        elseif method == "server.whoami" then
+          if whoami_fails then return nil, "EOF" end
+          return {client_id = "client:cli"}
+        elseif method == "session.detach" then
+          assert(call_args.session_id == "session:remote")
+          if detach_fails then return nil, "Rex RPC code=internal" end
+          return {}
+        end
+        error("Unexpected API call: " .. method)
       end,
-    },
-    call = function(method)
-      assert(method == "server.status", "Unexpected API call: " .. method)
-      probes = probes + 1
-      if dead then return nil, "reading API control: failed to read frame header: EOF" end
-      return {host_id = "host:remote"}
-    end,
-  }
-  io = {
-    lines = function() local index = 0; return function() index = index + 1; return lines[index] end end,
-    write = function(value) written[#written + 1] = value end,
-    flush = function() end,
-  }
-  local chunk = assert(load(table.concat({
-    "local function layout() return {host_id = 'host:remote', layouts = {}} end",
-    "local function focus(request, conn)",
-    "  RECEIVED[#RECEIVED + 1] = {request = request, conn = conn, probes = PROBES()}",
-    "  if request.raise then error('attempt to index a nil value') end",
-    "  if request.early then conn.emit({selected = true, focus_pending = true}) end",
-    "  if request.missing then return {error = 'The selected Rex tab no longer exists.', outcome = 'none'} end",
-    "  if request.dead then DEAD(); return {error = 'reading API control: EOF', outcome = 'none'} end",
-    "  if request.coded then return {error = 'Rex RPC code=timeout', code = 'timeout', outcome = 'unknown'} end",
-    "  if request.late_dead then",
-    "    conn.emit({selected = true, focus_pending = true})",
-    "    return {error = 'The session opened, but Rex could not focus the selection: EOF', outcome = 'switched'}",
-    "  end",
-    "  return {selected = true, focused = true}",
-    "end",
-    connection,
-  }, "\n"), "=rex_remote_connection"))
-  RECEIVED, PROBES, DEAD = received, function() return probes end, function() dead = true end
-  local ok, err = pcall(chunk)
-  io = saved_io
-  RECEIVED, PROBES, DEAD = nil, nil, nil
+    }
+    io = options.io or {
+      lines = function() local index = 0; return function() index = index + 1; return lines[index] end end,
+      write = function(value) written[#written + 1] = value end,
+      flush = function() end,
+    }
+    local chunk = assert(load(table.concat({
+      "local function focus(request, conn)",
+      "  RECEIVED[#RECEIVED + 1] = {request = request, conn = conn, probes = PROBES(), attached = conn.attached}",
+      "  if request.raise then error('attempt to index a nil value') end",
+      "  if request.attach or request.stuck then conn.attached = 'session:remote' end",
+      "  if request.stuck then DETACH_FAILS() end",
+      "  if request.early then conn.emit({selected = true, focus_pending = true}) end",
+      "  if request.missing then return {error = 'The selected Rex tab no longer exists.', outcome = 'none'} end",
+      "  if request.dead then DEAD(); return {error = 'reading API control: EOF', outcome = 'none'} end",
+      "  if request.coded then return {error = 'Rex RPC code=timeout', code = 'timeout', outcome = 'unknown'} end",
+      "  if request.late_dead then",
+      "    conn.emit({selected = true, focus_pending = true})",
+      "    return {error = 'The session opened, but Rex could not focus the selection: EOF', outcome = 'switched'}",
+      "  end",
+      "  if request.quiet then WHOAMI_FAILS() end",
+      "  return {selected = true, focused = true}",
+      "end",
+      connection,
+    }, "\n"), "=rex_remote_connection"))
+    RECEIVED, PROBES = received, function() return probes end
+    DEAD, DETACH_FAILS = function() dead = true end, function() detach_fails = true end
+    WHOAMI_FAILS = function() whoami_fails = true end
+    local ok, result = pcall(chunk)
+    io = saved_io
+    RECEIVED, PROBES, DEAD, DETACH_FAILS, WHOAMI_FAILS = nil, nil, nil, nil, nil
+    for _, method in ipairs(calls) do
+      assert(method ~= "session.bootstrap" and method ~= "session.attach_all", "an idle subscription: " .. method)
+    end
+    return ok, result, written, received
+  end
+
+  local ok, err, written, received = run({'{"op":"ping"}', '{"window_id":"window:target"}', '{"early":true}',
+    '{"raise":true}', "not json", '{"attach":true}', '{"missing":true}', '{"stuck":true}', '{"dead":true}',
+    '{"coded":true}', '{"late_dead":true}', '{"quiet":true}', '{"op":"ping"}'})
   assert(ok, tostring(err))
-  assert(#received == 7 and received[1].request.window_id == "window:target")
-  -- The same verified context for every commit, from the layout's own host check.
+  assert(written[1].imux_enter_connection == true and written[1].host_id == "host:remote")
+  assert(written[2].pong == true)
+  -- The same verified context for every commit, with nothing attached at its start.
+  assert(#received == 10)
   for _, entry in ipairs(received) do
-    assert(entry.conn == received[1].conn and entry.conn.host_id == "host:remote" and type(entry.conn.emit) == "function")
+    local conn = entry.conn
+    assert(conn == received[1].conn and conn.host_id == "host:remote" and type(conn.emit) == "function")
+    assert(conn.attach_on_demand == true and entry.attached == nil)
   end
-  assert(written[1].imux_focus_connection == true and written[1].host_id == "host:remote")
-  assert(#written == 11 and written[2].focused == true)
+  -- Each commit's lines, then its done line.
+  local index = 3
+  local function commit(check, detached)
+    local lines = {}
+    while not written[index].done do lines[#lines + 1] = written[index]; index = index + 1 end
+    assert(written[index].detached == detached, "detached at " .. index)
+    index = index + 1
+    check(lines)
+  end
+  commit(function(lines) assert(#lines == 1 and lines[1].focused == true) end, true)
   -- The early line, then the final one, for the same commit.
-  assert(written[3].focus_pending == true and written[3].focused == nil and written[4].focused == true)
-  for _, index in ipairs({5, 6}) do
-    assert(written[index].outcome == "unknown" and written[index].uncaught == true, tostring(index))
-    assert(written[index].connection_lost == nil)
+  commit(function(lines) assert(#lines == 2 and lines[1].focus_pending == true and lines[2].focused == true) end, true)
+  for _, needle in ipairs({"attempt to index", "malformed request"}) do
+    commit(function(lines)
+      assert(#lines == 1 and lines[1].outcome == "unknown" and lines[1].uncaught == true)
+      assert(lines[1].connection_lost == nil and tostring(lines[1].error):find(needle, 1, true))
+    end, true)
   end
-  assert(tostring(written[5].error):find("attempt to index", 1, true))
-  assert(tostring(written[6].error):find("malformed request", 1, true))
-  -- Successes and script errors are never probed; a missing tab is, and the
-  -- connection answers, so the slot stays.
-  assert(received[4].probes == 0 and written[7].outcome == "none" and written[7].connection_lost == nil)
-  assert(received[5].probes == 1)
+  -- The session focus attached is detached after the reply.
+  commit(function(lines) assert(#lines == 1 and lines[1].focused == true) end, true)
+  -- A missing tab is probed, and the connection answers, so the slot stays.
+  commit(function(lines) assert(lines[1].outcome == "none" and lines[1].connection_lost == nil) end, true)
+  -- The session could not be detached: Rust ends the connection.
+  commit(function(lines) assert(lines[1].focused == true) end, false)
   -- The connection itself failed: the same answer, marked.
-  assert(written[8].outcome == "none" and written[8].connection_lost == true)
+  commit(function(lines) assert(lines[1].outcome == "none" and lines[1].connection_lost == true) end, true)
   -- A perform failure with a code is the server's own answer: no probe.
-  assert(written[9].code == "timeout" and written[9].connection_lost == nil)
-  assert(received[6].probes == 2 and received[7].probes == 2)
+  commit(function(lines) assert(lines[1].code == "timeout" and lines[1].connection_lost == nil) end, true)
   -- After an early line, a failed focus on a dead connection is marked too.
-  assert(written[10].focus_pending == true and written[11].outcome == "switched" and written[11].connection_lost == true)
-  assert(probes == 3)
+  commit(function(lines)
+    assert(#lines == 2 and lines[1].focus_pending == true and lines[2].outcome == "switched")
+    assert(lines[2].connection_lost == true)
+  end, true)
+  commit(function(lines) assert(lines[1].focused == true) end, true)
+  -- A ping the server does not answer.
+  assert(written[index].error == "ping failed" and #written == index)
+  assert(received[4].probes == 1 and received[5].probes == 1 and received[6].probes == 2)
+  assert(received[7].probes == 2 and received[8].probes == 3)
+
+  -- Another host behind this endpoint: no connection.
+  local changed, reason, nothing_written = run({}, {host_id = "host:other"})
+  assert(not changed and tostring(reason):find("host changed", 1, true) and #nothing_written == 0)
+  local unnamed, why = run({}, {args = {}})
+  assert(not unnamed and tostring(why):find("host changed", 1, true))
+  -- An older CLI that cannot stream lines says so instead.
+  local legacy_ok, legacy = run({}, {io = {write = function() end}})
+  assert(legacy_ok and legacy.imux_enter_legacy == true)
 end

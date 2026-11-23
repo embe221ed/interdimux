@@ -74,8 +74,13 @@ FLAGS = ("prepared_client_used", "served_by_parked_connection", "prepare_sent", 
          "parked_at_enter", "oneshot_focus", "lookup_started", "parked_same_process", "ui_enter",
          "displayed_check", "marks_valid", "burst_complete", "focus_first_read_matched")
 MISSING = object()
-# The parked connection idles out after 45 s (rust/src/mac_picker_connection.rs:17).
+# Before M-798 the layout-parked connection idled out after 45 s (IDLE, with a 120 s
+# LIFETIME, in bc7c61a's rust/src/mac_picker_connection.rs), so a cold Enter on such a
+# helper needed 46 s of idle. From M-798 the Enter connection stays until 30 min after
+# the last open (4 h at most), so no --idle-s below that gives a newer helper a cold Enter.
 PARKED_IDLE_S = 45
+# The first line of the M-798 Enter connection's script, which ps shows after "do -e".
+ENTER_CONNECTION = "-- imux:enter-connection v1"
 IDLE_FOR_COLD_ENTER_S = PARKED_IDLE_S + 1
 # client.perform timeout_ms in rex_focus_remote.lua (7 s), plus one round trip. Killing
 # the CLI does not retract a perform the server already queued for the app.
@@ -748,7 +753,9 @@ def process_alive(pid):
 def process_kind(command, endpoints):
     """What a helper descendant is doing, from its arguments.
 
-    parked: the layout+focus connection (mac_picker_connection.rs script(), "local function layout()").
+    parked: a kept connection that serves Enter: before M-798 the layout+focus connection
+    ("local function layout()"), from M-798 the Enter connection, whose script starts with its
+    marker line ("-- imux:enter-connection v1", mac_picker_connection.rs script()).
     oneshot: a one-shot focus. From M-804 its script is rex_focus_remote.lua wrapped as
     "local function focus(target, conn)"; before, it started with the file's first line.
     lookup: an Enter-time client lookup (the helper or, from M-804, the picker binary with
@@ -756,7 +763,7 @@ def process_kind(command, endpoints):
     """
     command = command or ""
     via = any(("--server=" + endpoint) in command for endpoint in endpoints if endpoint)
-    if via and " do -e local function layout()" in command:
+    if via and (" do -e local function layout()" in command or " do -e " + ENTER_CONNECTION in command):
         return "parked"
     if via and (" do -e local target = rex.args" in command or " do -e local function focus(target, conn)" in command):
         return "oneshot"
@@ -2083,7 +2090,8 @@ class LiveRun:
                 sleep_until(first + args.reopen_after_s - .3)
                 self.before_open(row, instance)
                 sleep_until(first + args.reopen_after_s)
-                reopen = {"created": sorted(set(after_first) - set(before_first)),
+                reopen = {"before_first": before_first, "after_first": after_first,
+                          "created": sorted(set(after_first) - set(before_first)),
                           "at_reopen": own_parked(process_table([root]), root, self.endpoints())}
                 timing.update(parked_created_by_first_open=reopen["created"], parked_pids_at_reopen=reopen["at_reopen"])
             else:
@@ -2144,9 +2152,14 @@ class LiveRun:
         # A kept connection this trial's own open created, rather than one left by an earlier trial.
         timing["parked_new_since_open"] = len(set(evidence["parked_pids_at_enter"]) - set(self.parked_open))
         if reopen is not None:
-            timing["parked_same_process"] = (len(reopen["created"]) == 1
-                                             and set(reopen["created"]) <= set(reopen["at_reopen"])
-                                             and set(reopen["created"]) <= set(evidence["parked_pids_at_enter"]))
+            # A kept process alive from the first open through the reopen to Enter. Before M-798
+            # the first open's layout read created it; from M-798 the Enter connection outlives the
+            # trial (30 min after each open), so from a helper's second trial on it is carried over.
+            throughout = (set(reopen["after_first"]) & set(reopen["at_reopen"])
+                          & set(evidence["parked_pids_at_enter"]))
+            created = set(reopen["created"])
+            timing["parked_same_process"] = len(throughout) == 1 or (len(created) == 1 and created <= throughout)
+            timing["parked_carried_from_earlier_trial"] = bool(throughout & set(reopen["before_first"]))
         if no_reply:
             # The helper is stuck in this activation: stop it and every process it started.
             timing["killed_after_error"] = self.silence_helper(helper, root, wait=False)
@@ -2395,8 +2408,10 @@ def run_warnings(args):
     """Option combinations that run but measure something other than they suggest."""
     warnings, notes = [], []
     if args.enter_after_open_ms and args.idle_s < IDLE_FOR_COLD_ENTER_S:
-        warnings.append("--enter-after-open-ms with --idle-s below %d: Enter can find the connection parked by the "
-                        "previous trial (it idles out after %d s); read enter_route" % (IDLE_FOR_COLD_ENTER_S, PARKED_IDLE_S))
+        warnings.append("--enter-after-open-ms with --idle-s below %d: on a helper before M-798, Enter can find the "
+                        "connection parked by the previous trial (it idled out after %d s). From M-798 the Enter "
+                        "connection stays 30 min after each open whatever --idle-s is; read enter_route"
+                        % (IDLE_FOR_COLD_ENTER_S, PARKED_IDLE_S))
     if args.prepare_focus and not args.enter_after_open_ms and args.prepare_delay_ms > 0:
         if all(dwell <= args.prepare_delay_ms for dwell in args.dwell_ms):
             warnings.append("every --dwell-ms is at or below --prepare-delay-ms %d, so --prepare-focus sends no "
@@ -2451,7 +2466,7 @@ def main():
     parser.add_argument("--keystroke-ms", type=int, default=70, help="time between typed keystrokes (default 70)")
     parser.add_argument("--idle-s", type=float, default=0,
                         help="before each trial, wait until this many seconds passed since the previous trial; "
-                             "open-then-Enter cells need %d for a cold Enter" % IDLE_FOR_COLD_ENTER_S)
+                             "open-then-Enter cells need %d for a cold Enter on a helper before M-798" % IDLE_FOR_COLD_ENTER_S)
     parser.add_argument("--idle-scope", choices=("helper", "all"), default="helper",
                         help="count --idle-s from the same helper instance's previous use (default) or from any trial")
     parser.add_argument("--instances", type=int, default=1,

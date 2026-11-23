@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 #[path = "mac_picker_connection.rs"]
 mod connection;
-use connection::{socket_identity, Connections, FocusNotice};
+use connection::{socket_identity, EnterConnections, EnterRoute, FocusNotice};
 #[path = "mac_picker_focus.rs"]
 mod focus;
 use focus::{ClientIds, ClientKey, ClientLookup, Found, Miss, Source};
@@ -246,7 +246,7 @@ struct Notice {
 }
 
 /// What happened after an Enter's reply, held for the next open. Shared with
-/// the kept connections, whose focus phase can end after the reply (M-799).
+/// the Enter connections, whose focus phase can end after the reply (M-799).
 #[derive(Clone, Default)]
 pub(super) struct Notices(Arc<Mutex<VecDeque<Notice>>>);
 
@@ -274,7 +274,10 @@ pub(super) struct RemoteCatalog {
     sessions: BTreeMap<Host, Vec<RemoteSession>>,
     worker: Option<Worker>,
     complete_inventory: bool,
-    connections: Connections,
+    /// One kept connection per remote host, for Enter only (M-798).
+    connections: EnterConnections,
+    /// The CLI and the app the Enter connections were last kept for.
+    enter_owner: Option<(PathBuf, LocalApp)>,
     clients: ClientIds,
     /// The refresh generation in which each host label's inventory last answered.
     confirmed: HashMap<String, u64>,
@@ -288,6 +291,8 @@ pub(super) struct RemoteCatalog {
 impl RemoteCatalog {
     pub fn refresh(&mut self, local_host_id: Option<String>, app: Option<&LocalApp>, explicit: bool,
                    native_catalog: bool) {
+        // Before the early return: every open, a quick reopen included, touches them.
+        self.keep_enter_connections(app);
         // Opens share all work. A deliberate refresh needs a fresh inventory,
         // and repeated refreshes can share that inventory while it is pending.
         if self.worker.as_ref().is_some_and(|w| !explicit || (w.explicit && w.discovering_sessions)) {
@@ -300,7 +305,6 @@ impl RemoteCatalog {
         let (sender, receiver) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = cancelled.clone();
-        let connections = self.connections.clone();
         let mut cold_app = app.filter(|_| !self.tried_app_catalog && self.sessions.values().all(Vec::is_empty)).cloned();
         let use_app = cold_app.is_some();
         let native_catalog = if native_catalog {
@@ -319,7 +323,7 @@ impl RemoteCatalog {
                     let _ = thread.join();
                 }
                 if !worker_cancelled.load(Ordering::Relaxed) {
-                    run_refresh(sender, local_host_id.as_deref(), &worker_cancelled, &connections, cold_app);
+                    run_refresh(sender, local_host_id.as_deref(), &worker_cancelled, cold_app);
                 }
             })
         {
@@ -335,6 +339,55 @@ impl RemoteCatalog {
                 thread,
             });
         }
+    }
+
+    /// At every open and refresh with a known app: a connection of another app
+    /// process goes, each host with cached rows keeps its own, and one with
+    /// live rows starts it.
+    fn keep_enter_connections(&mut self, app: Option<&LocalApp>) {
+        // Without the app no remote tab can be switched, so there is nothing to keep warm.
+        let Some(app) = app else { return };
+        self.connections.retain_app(app);
+        self.enter_owner = rex::resolve_binary().ok().map(|binary| (binary, app.clone()));
+        self.ensure_enter_connections();
+    }
+
+    fn ensure_enter_connections(&self) {
+        if let Some((binary, app)) = &self.enter_owner {
+            self.connections.ensure(binary, app, &self.enter_routes());
+        }
+    }
+
+    /// One route per physical host and endpoint with cached rows; declarations
+    /// that share both share it. Only live rows let a connection start: rows
+    /// that went stale (a failed inventory) just keep the one the host has. A
+    /// host declared over SSH needs the forward the app already holds: without
+    /// one, `--server=<label>` would open an SSH connection of its own.
+    fn enter_routes(&self) -> Vec<EnterRoute> {
+        let mut routes: Vec<EnterRoute> = Vec::new();
+        for (host, rows) in &self.sessions {
+            let live = rows.iter().find(|row| !row.stale && !row.info.host_id.is_empty());
+            let Some(row) = live.or_else(|| rows.iter().find(|row| !row.info.host_id.is_empty())) else { continue };
+            let tunnel = row.info.tunnel.clone().filter(|path| is_ssh_tunnel(path));
+            if host.uses_ssh() && tunnel.is_none() {
+                continue;
+            }
+            let endpoint = row.info.endpoint();
+            match routes.iter_mut().find(|route| route.host_id == row.info.host_id && route.endpoint == endpoint) {
+                Some(route) => {
+                    route.hosts.push(host.clone());
+                    route.live |= live.is_some();
+                }
+                None => routes.push(EnterRoute {
+                    host_id: row.info.host_id.clone(),
+                    endpoint: endpoint.to_owned(),
+                    tunnel,
+                    hosts: vec![host.clone()],
+                    live: live.is_some(),
+                }),
+            }
+        }
+        routes
     }
 
     /// At open, once the app is known. Ids of other apps or home clients go.
@@ -501,31 +554,22 @@ impl RemoteCatalog {
                 for host in list.hosts {
                     self.sessions.entry(host).or_default();
                 }
+                // A connection whose declaration is gone or was edited goes.
+                self.connections.retain_routes(self.sessions.keys());
                 changed
             }
-            Update::Sessions(host, Some(mut sessions)) => {
-                if !sessions.is_empty() {
+            Update::Sessions(host, Some(sessions)) => {
+                let answered = !sessions.is_empty();
+                if answered {
                     self.confirmed.insert(host.label.clone(), self.refresh_generation);
                 }
-                let previous = self.sessions.entry(host).or_default();
-                if previous.len() == sessions.len() && previous.iter().zip(&sessions)
-                    .all(|(old, new)| !old.stale && old.info == new.info) {
-                    return false;
+                let changed = self.store_sessions(host, sessions);
+                // A fresh inventory starts the host's Enter connection on a fresh
+                // helper's first open, or one that ended since (M-798).
+                if answered {
+                    self.ensure_enter_connections();
                 }
-                // Session inventory does not change the cached layout. Move
-                // it across a rename, reordering, or reconnection by identity.
-                let mut cached: BTreeMap<_, _> = previous.drain(..).map(|old| {
-                    ((old.info.host_id, old.info.session_id), (old.windows, old.stale, old.layout_stale))
-                }).collect();
-                for session in &mut sessions {
-                    if let Some((windows, stale, layout_stale)) =
-                        cached.remove(&(session.info.host_id.clone(), session.info.session_id.clone())) {
-                        session.layout_stale = layout_stale || (stale && !windows.is_empty());
-                        session.windows = windows;
-                    }
-                }
-                *previous = sessions;
-                true
+                changed
             }
             Update::Sessions(host, None) => {
                 self.complete_inventory = false;
@@ -577,6 +621,28 @@ impl RemoteCatalog {
                 mark_stale(self.sessions.values_mut().flatten())
             }
         }
+    }
+
+    fn store_sessions(&mut self, host: Host, mut sessions: Vec<RemoteSession>) -> bool {
+        let previous = self.sessions.entry(host).or_default();
+        if previous.len() == sessions.len() && previous.iter().zip(&sessions)
+            .all(|(old, new)| !old.stale && old.info == new.info) {
+            return false;
+        }
+        // Session inventory does not change the cached layout. Move
+        // it across a rename, reordering, or reconnection by identity.
+        let mut cached: BTreeMap<_, _> = previous.drain(..).map(|old| {
+            ((old.info.host_id, old.info.session_id), (old.windows, old.stale, old.layout_stale))
+        }).collect();
+        for session in &mut sessions {
+            if let Some((windows, stale, layout_stale)) =
+                cached.remove(&(session.info.host_id.clone(), session.info.session_id.clone())) {
+                session.layout_stale = layout_stale || (stale && !windows.is_empty());
+                session.windows = windows;
+            }
+        }
+        *previous = sessions;
+        true
     }
 
     pub fn sessions(&self) -> impl Iterator<Item = &RemoteSession> {
@@ -653,7 +719,7 @@ impl Drop for RemoteCatalog {
 }
 
 fn run_refresh(sender: Sender<Update>, local_host_id: Option<&str>, cancelled: &AtomicBool,
-               connections: &Connections, cold_app: Option<LocalApp>) {
+               cold_app: Option<LocalApp>) {
     let work = rex::resolve_binary().and_then(|binary| {
         let data = request(
             &binary,
@@ -705,7 +771,7 @@ fn run_refresh(sender: Sender<Update>, local_host_id: Option<&str>, cancelled: &
                 if cancelled.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Some(metadata) = collect_layout(binary, sender, job, sessions, cancelled, connections) {
+                if let Some(metadata) = collect_layout(binary, sender, job, sessions, cancelled) {
                     let _ = metadata_sender.send(metadata);
                 }
             });
@@ -911,13 +977,15 @@ fn refresh_sessions(
     });
 }
 
+/// Always a one-shot read (M-798): a layout read never keeps a connection, so a
+/// slow one can never sit ahead of an Enter, and no session subscription
+/// outlives it.
 fn collect_layout(
     binary: &Path,
     sender: &Sender<Update>,
     job: LayoutJob,
     session_ids: Vec<String>,
     cancelled: &AtomicBool,
-    connections: &Connections,
 ) -> Option<MetadataJob> {
     let deadline = Instant::now() + REFRESH_TIMEOUT;
     let mut layouts = BTreeMap::new();
@@ -927,11 +995,10 @@ fn collect_layout(
             break;
         }
         let args = json!({"host_id":job.host_id, "session_ids":ids}).to_string();
-        let data = connections.layout(binary, &job, &args, deadline, cancelled)
-            .unwrap_or_else(|| request(
-                binary, Some(job.endpoint()), &["do", "-e", LAYOUTS, "--args", &args],
-                remaining, || cancelled.load(Ordering::Relaxed),
-            ));
+        let data = request(
+            binary, Some(job.endpoint()), &["do", "-e", LAYOUTS, "--args", &args],
+            remaining, || cancelled.load(Ordering::Relaxed),
+        );
         let Ok(data) = data else {
             break;
         };
@@ -1378,18 +1445,18 @@ fn one_shot_focus() -> &'static str {
     SCRIPT.get_or_init(|| format!("local function focus(target, conn)\n{FOCUS_REMOTE}\nend\nreturn focus(rex.args, nil)\n"))
 }
 
-/// The previous Enter's focus phase held the host's kept connection until too
+/// The previous Enter's focus phase held the host's Enter connection until too
 /// little of this Enter was left. Nothing was sent.
 const STILL_FOCUSING: &str = "Rex was still finishing the previous switch to this host. Press Enter again.";
 
-/// A commit's reply, read the same way from the kept connection and the one-shot CLI.
+/// A commit's reply, read the same way from the Enter connection and the one-shot CLI.
 struct Commit {
     reply: Value,
     parked: bool,
 }
 
 impl Commit {
-    /// The Mac switched: focused, or, on a kept connection, focusing after this reply.
+    /// The Mac switched: focused, or, on the Enter connection, focusing after this reply.
     fn success(&self) -> bool {
         self.reply["focused"] == true || self.focus_pending()
     }
@@ -1442,6 +1509,17 @@ impl Commit {
     }
 }
 
+/// The Enter connection found its own server link gone (`connection_lost`) and
+/// the commit failed before `client.perform`: outcome none with no perform
+/// code. Nothing was sent, so the one-shot CLI may serve this Enter (M-716,
+/// 2.1(5)). A failed attachment check keeps its own path, the inline lookup.
+fn lost_before_dispatch(reply: &Value) -> bool {
+    reply["connection_lost"] == true
+        && reply["outcome"] == "none"
+        && reply["code"].is_null()
+        && reply["not_attached"] != true
+}
+
 #[derive(Default)]
 struct EnterTiming {
     wait: Duration,
@@ -1486,7 +1564,7 @@ pub(super) fn activate(
 /// on the destination. The id comes from the cache, a running background
 /// lookup, or one inline lookup; every successful lookup is kept. A second
 /// `client.perform` is sent only when nothing can have been delivered (M-716).
-/// On a kept connection a tab or single-pane row replies once the Mac switched;
+/// On the host's Enter connection (M-798) a tab or single-pane row replies once the Mac switched;
 /// focus follows on that connection, and a failure there is a notice.
 #[allow(clippy::too_many_arguments)]
 fn activate_tab(
@@ -1537,12 +1615,12 @@ fn activate_tab(
     }).to_string();
     // Rust keeps the row's name; it never reaches Lua.
     let late = format!("{label} on {host}");
-    let mut commit = catalog.commit_within(binary, session, &args(&client, check), &late, end, &mut timing)?;
+    let mut commit = catalog.commit_within(binary, session, app, &args(&client, check), &late, end, &mut timing)?;
     if commit.not_attached() {
         // Nothing was sent. The lookup attaches the session through the app's own action.
         client = inline(catalog, &mut timing).map_err(ActivationFailure::none)?;
         source = Source::AttachMiss;
-        commit = catalog.commit_within(binary, session, &args(&client, false), &late, end, &mut timing)?;
+        commit = catalog.commit_within(binary, session, app, &args(&client, false), &late, end, &mut timing)?;
     }
     catalog.apply_flags(&key, &session.session_id, &commit);
     if commit.retryable() {
@@ -1563,7 +1641,7 @@ fn activate_tab(
         }
         client = fresh;
         source = Source::Retry;
-        commit = catalog.commit_within(binary, session, &args(&client, false), &late, end, &mut timing)?;
+        commit = catalog.commit_within(binary, session, app, &args(&client, false), &late, end, &mut timing)?;
         catalog.apply_flags(&key, &session.session_id, &commit);
     }
     if !commit.success() && commit.outcome() != "switched" {
@@ -1587,11 +1665,15 @@ fn activate_tab(
 }
 
 impl RemoteCatalog {
-    /// One commit, on a kept connection when there is one, else the one-shot CLI.
-    /// It never starts with less than `commit_min` of the Enter left. `late`
-    /// names the row in a notice for a focus failure after an early reply.
-    fn commit_within(&mut self, binary: &Path, session: &RemoteSessionInfo, args: &str, late: &str, end: Instant,
-                     timing: &mut EnterTiming) -> Result<Commit, ActivationFailure> {
+    /// One commit, on the host's Enter connection when it is ready (or becomes
+    /// ready within 1 s), else the one-shot CLI. The one-shot CLI also serves a
+    /// commit the connection never wrote, or one that failed there before
+    /// dispatch because the connection itself was lost. It never starts with
+    /// less than `commit_min` of the Enter left. `late` names the row in a
+    /// notice for a focus failure after an early reply.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_within(&mut self, binary: &Path, session: &RemoteSessionInfo, app: &LocalApp, args: &str, late: &str,
+                     end: Instant, timing: &mut EnterTiming) -> Result<Commit, ActivationFailure> {
         let started = Instant::now();
         let budget = self.enter_budget;
         if end.saturating_duration_since(started) < budget.commit_min {
@@ -1601,16 +1683,16 @@ impl RemoteCatalog {
         let endpoint = session.endpoint();
         let notice = FocusNotice { notices: self.notices.clone(), label: late.to_owned() };
         let warm = self.sessions.keys().find(|host| host.label == session.host).and_then(|host| {
-            self.connections.activate(binary, host, &session.host_id, endpoint, args, deadline, budget.commit_min,
-                                      notice)
-        });
+            self.connections.activate(binary, host, app, &session.host_id, endpoint, args, deadline,
+                                      budget.commit_min, notice)
+        }).filter(|reply| !reply.as_ref().is_ok_and(lost_before_dispatch));
         let parked = warm.is_some();
         let reply = match warm {
             Some(reply) => reply,
             None => {
                 // Nothing was written, but the commit may have waited behind an
-                // earlier Enter's focus phase on that connection: it starts afresh
-                // only with `commit_min` of the Enter left.
+                // earlier Enter's focus phase on that connection, or for it to
+                // start: it starts afresh only with `commit_min` of the Enter left.
                 let now = Instant::now();
                 if end.saturating_duration_since(now) < budget.commit_min {
                     timing.check_and_perform += started.elapsed();
@@ -1973,7 +2055,7 @@ esac
             assert_ne!(unsafe { kill(pid, 0) }, 0, "probe {pid} survived discovery");
         }
         for (job, ids) in jobs.try_iter() {
-            let meta = collect_layout(&rex, &sender, job, ids, &cancelled, &Connections::default()).unwrap();
+            let meta = collect_layout(&rex, &sender, job, ids, &cancelled).unwrap();
             collect_metadata(&rex, &sender, meta, &cancelled);
         }
         let calls = fs::read_to_string(root.join("calls")).unwrap();
@@ -2455,8 +2537,11 @@ function resolve(pid) { return makeApp(pid); }
     }
 
     /// An Enter against a fake destination `rex` and a counting lookup runner.
-    /// Commits are logged in order, with the route that served each (`parked` or
-    /// `oneshot`); each answer comes from `reply.N` or `reply`.
+    /// Commits are logged in order, with the route that served each (`parked`
+    /// for the Enter connection, or `oneshot`); each answer comes from `reply.N`
+    /// or `reply`. `ready-delay` delays the Enter connection's ready line,
+    /// `legacy` makes it an older CLI, `die.N` ends it after commit N's
+    /// first line, after a pause, and `exit.N` once commit N is done.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     struct Enter {
         dir: PathBuf,
@@ -2497,13 +2582,24 @@ reply() {
 }
 printf '%s %s %s\n' "$3" "$5" "$6" >> "$root/argv"
 case "$7" in
-    "local function layout()"*)
-        # A kept connection: its layout line, then one commit per input line.
-        printf '%s\n' '{"host_id":"host:build","layouts":{},"imux_focus_connection":true}'
+    "-- imux:enter-connection v1"*)
+        # The Enter connection: its ready line, then one commit per input line,
+        # each followed by its done line.
+        echo "$$" >> "$root/enter-pids"
+        [ -f "$root/legacy" ] && { echo '{"imux_enter_legacy":true}'; exit 0; }
+        [ -f "$root/ready-delay" ] && sleep "$(cat "$root/ready-delay")"
+        printf '%s\n' '{"imux_enter_connection":true,"host_id":"host:build"}'
         while IFS= read -r line; do
+            [ "$line" = '{"op":"ping"}' ] && { echo '{"pong":true}'; continue; }
             printf '%s\n' "$line" >> "$root/commits"
             echo parked >> "$root/routes"
+            n=$(wc -l < "$root/commits" | tr -d ' ')
+            if [ -f "$root/die.$n" ]; then
+                head -n 1 "$root/reply.$n"; echo; sleep "$(cat "$root/die.$n")"; exit 1
+            fi
             reply
+            echo '{"done":true,"detached":true}'
+            [ -f "$root/exit.$n" ] && exit 0
         done
         exit 0 ;;
     "local function focus(target, conn)"*) ;;
@@ -2553,15 +2649,20 @@ reply
             ClientKey::new(&self.app, &self.session, &self.context)
         }
 
-        /// Keep a verified connection to the host, as a layout read would.
-        fn park(&mut self) {
+        /// Start the host's Enter connection, as an open would; `park` also waits
+        /// until it is ready.
+        fn start_connection(&mut self) {
             let host = Host { label: "build".into(), id: "build".into(), host_id: "host:build".into(),
                               endpoints: vec!["build".into()] };
             self.catalog.sessions.insert(host.clone(), Vec::new());
-            let job = LayoutJob { host, aliases: Vec::new(), host_id: "host:build".into(), tunnel: None };
-            let layout = self.catalog.connections.layout(&self.rex, &job, "{}", Instant::now() + REFRESH_TIMEOUT,
-                                                         &AtomicBool::new(false));
-            assert!(layout.is_some_and(|layout| layout.is_ok()), "the connection was not kept");
+            let route = EnterRoute { host_id: "host:build".into(), endpoint: "build".into(), tunnel: None,
+                                     hosts: vec![host], live: true };
+            self.catalog.connections.ensure(&self.rex, &self.app, &[route]);
+        }
+
+        fn park(&mut self) {
+            self.start_connection();
+            assert!(self.catalog.connections.wait_ready("host:build"), "the Enter connection did not start");
         }
 
         fn routes(&self) -> Vec<String> {
@@ -2867,7 +2968,7 @@ reply
     }
 
     /// M-799: a commit that waited behind the previous Enter's focus phase on the
-    /// kept connection is not written there with too little time left. It starts
+    /// Enter connection is not written there with too little time left. It starts
     /// afresh on the one-shot CLI only with `commit_min` of the Enter left;
     /// otherwise the Enter fails with outcome none, and nothing was sent.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2942,7 +3043,7 @@ reply
         assert_eq!(enter.routes(), ["parked", "parked", "parked", "parked", "oneshot"]);
     }
 
-    /// M-799: on a kept connection a tab or single-pane row is answered once the
+    /// M-799: on the Enter connection a tab or single-pane row is answered once the
     /// Mac switched; focus follows there, and a failure is the next open's notice.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
@@ -2995,6 +3096,239 @@ reply
         assert_eq!((single["focus_pending"].as_bool(), single["served_by_parked_connection"].as_bool()),
                    (Some(false), Some(false)));
         assert_eq!(enter.commits()[0]["single_pane"], true);
+    }
+
+    /// M-798: an Enter that finds the host's connection still starting waits for
+    /// it on its condition, at most 1 s, and is served by it. One that is still
+    /// starting after that goes one-shot, and the connection never receives that
+    /// commit: exactly one commit across both routes.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn an_enter_waits_at_most_a_second_for_a_starting_connection() {
+        let mut enter = Enter::new("starting");
+        enter.cached("client:old");
+        std::fs::write(enter.dir.join("ready-delay"), "0.3").unwrap();
+        enter.start_connection();
+        let activated = enter.enter().unwrap();
+        assert_eq!(activated["served_by_parked_connection"], true, "{activated}");
+        assert_eq!((enter.commits().len(), enter.routes()), (1, vec!["parked".to_owned()]));
+
+        let mut enter = Enter::new("ready-too-late");
+        enter.cached("client:old");
+        std::fs::write(enter.dir.join("ready-delay"), "1.4").unwrap();
+        enter.start_connection();
+        let started = Instant::now();
+        let activated = enter.enter().unwrap();
+        let waited = started.elapsed();
+        assert_eq!(activated["served_by_parked_connection"], false, "{activated}");
+        assert!(waited >= Duration::from_millis(900), "the Enter did not wait for the connection: {waited:?}");
+        assert!(enter.catalog.connections.wait_ready("host:build"));
+        // Ready now, and it never saw the commit the one-shot CLI sent.
+        assert_eq!((enter.commits().len(), enter.routes()), (1, vec!["oneshot".to_owned()]));
+        assert_eq!(enter.enter().unwrap()["served_by_parked_connection"], true);
+        assert_eq!(enter.routes(), ["oneshot", "parked"]);
+        assert_eq!(std::fs::read_to_string(enter.dir.join("enter-pids")).unwrap().lines().count(), 1);
+    }
+
+    /// M-798: a commit queued behind a focus phase when the connection ends was
+    /// never written, so it runs once on the one-shot CLI; nothing is resent.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_commit_queued_when_the_connection_ends_runs_once_on_the_one_shot_cli() {
+        let mut enter = Enter::new("queued-died");
+        enter.park();
+        enter.cached("client:old");
+        enter.replies(1, &[json!({"selected":true, "focus_pending":true})]);
+        std::fs::write(enter.dir.join("die.1"), "0.3").unwrap();
+        let first = enter.enter().unwrap();
+        assert_eq!((first["focus_pending"].as_bool(), first["served_by_parked_connection"].as_bool()),
+                   (Some(true), Some(true)), "{first}");
+        // Queued while the first focus phase runs; the connection then ends.
+        let second = enter.enter().unwrap();
+        assert_eq!(second["served_by_parked_connection"], false, "{second}");
+        assert_eq!(enter.routes(), ["parked", "oneshot"]);
+        assert_eq!(enter.commits().len(), 2);
+        let until = Instant::now() + Duration::from_secs(3);
+        let notice = loop {
+            if let Some(notice) = enter.catalog.take_notice() {
+                break notice;
+            }
+            assert!(Instant::now() < until, "the lost focus phase left no notice");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(notice.starts_with("Build tab on build: The session opened, but Rex did not confirm"), "{notice}");
+    }
+
+    /// M-798: an older CLI that cannot stream lines keeps no connection, now or
+    /// at the next open, and Enter goes one-shot.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_legacy_cli_keeps_no_connection_and_enter_goes_one_shot() {
+        let mut enter = Enter::new("legacy");
+        enter.cached("client:old");
+        std::fs::write(enter.dir.join("legacy"), "").unwrap();
+        enter.start_connection();
+        assert!(!enter.catalog.connections.wait_ready("host:build"));
+        assert_eq!(enter.enter().unwrap()["served_by_parked_connection"], false);
+        enter.start_connection();
+        assert!(!enter.catalog.connections.wait_ready("host:build"));
+        assert_eq!(enter.routes(), ["oneshot"]);
+        assert_eq!(std::fs::read_to_string(enter.dir.join("enter-pids")).unwrap().lines().count(), 1);
+    }
+
+    /// M-798: the catalog keeps a connection for each host with live rows, from
+    /// a fresh inventory on; a host listing without its declaration closes it.
+    /// Rows of a host declared over SSH need the app's forward.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn inventories_start_enter_connections_and_host_listings_close_them() {
+        let mut enter = Enter::new("catalog");
+        enter.cached("client:old");
+        let list = host_list(&json!({"hosts":[
+            {"label":"build","host_id":"host:build"},
+            {"label":"over-ssh","host_id":"host:ssh","endpoints":["ssh://elsewhere"]},
+            {"label":"quiet","host_id":"host:quiet"}
+        ]}), None).unwrap();
+        let hosts = list.hosts.clone();
+        enter.catalog.apply(Update::Hosts(list));
+        let rows = |host: &Host| read_sessions(host, &json!({"host_id":host.host_id, "sessions":[
+            {"session_id":"session:a"}]}), None).unwrap();
+        // An SSH host without the app's forward gets no route; one with stale
+        // rows only gets one that can keep a connection but never start one.
+        enter.catalog.apply(Update::Sessions(hosts[1].clone(), Some(rows(&hosts[1]))));
+        enter.catalog.apply(Update::Sessions(hosts[2].clone(), Some(rows(&hosts[2]))));
+        enter.catalog.apply(Update::Sessions(hosts[2].clone(), None));
+        let quiet = EnterRoute { host_id: "host:quiet".into(), endpoint: "quiet".into(), tunnel: None,
+                                 hosts: vec![hosts[2].clone()], live: false };
+        assert_eq!(enter.catalog.enter_routes(), [quiet.clone()]);
+        // The app becomes known; the next fresh inventory keeps connections from here on.
+        enter.catalog.enter_owner = Some((enter.rex.clone(), enter.app.clone()));
+        enter.catalog.apply(Update::Sessions(hosts[0].clone(), Some(rows(&hosts[0]))));
+        let routes = enter.catalog.enter_routes();
+        assert_eq!(routes, [EnterRoute { host_id: "host:build".into(), endpoint: "build".into(), tunnel: None,
+                                         hosts: vec![hosts[0].clone()], live: true }, quiet]);
+        assert!(enter.catalog.connections.wait_ready("host:build"));
+        assert!(!enter.catalog.connections.wait_ready("host:quiet"));
+        // The same inventory again only touches it.
+        enter.catalog.apply(Update::Sessions(hosts[0].clone(), Some(rows(&hosts[0]))));
+        assert_eq!(enter.enter().unwrap()["served_by_parked_connection"], true);
+        assert_eq!(std::fs::read_to_string(enter.dir.join("enter-pids")).unwrap().lines().count(), 1);
+        // A complete listing that no longer declares the host closes it.
+        enter.catalog.apply(Update::Hosts(host_list(&json!({"hosts":[{"label":"quiet","host_id":"host:quiet"}]}),
+                                                    None).unwrap()));
+        assert!(!enter.catalog.connections.wait_ready("host:build"));
+    }
+
+    /// M-798: one failed inventory never closes a working Enter connection. A
+    /// host's own timeout, then a failed discovery, leave its rows stale; the
+    /// next opens touch the same process, and it still serves Enter.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_failed_inventory_keeps_the_hosts_enter_connection() {
+        let mut enter = Enter::new("stale-rows");
+        enter.cached("client:old");
+        enter.catalog.enter_owner = Some((enter.rex.clone(), enter.app.clone()));
+        let list = host_list(&json!({"hosts":[{"label":"build","host_id":"host:build"}]}), None).unwrap();
+        let host = list.hosts[0].clone();
+        enter.catalog.apply(Update::Hosts(list));
+        let rows = read_sessions(&host, &json!({"host_id":"host:build", "sessions":[{"session_id":"session:a"}]}),
+                                 None).unwrap();
+        enter.catalog.apply(Update::Sessions(host.clone(), Some(rows.clone())));
+        assert!(enter.catalog.connections.wait_ready("host:build"));
+        for failure in [Update::Sessions(host.clone(), None), Update::DiscoveryFailed] {
+            enter.catalog.apply(failure);
+            assert!(enter.catalog.sessions().all(|row| row.stale));
+            // What the next open's refresh does first.
+            enter.catalog.ensure_enter_connections();
+            assert!(enter.catalog.connections.wait_ready("host:build"), "stale rows closed the connection");
+        }
+        assert_eq!(enter.enter().unwrap()["served_by_parked_connection"], true);
+        enter.catalog.apply(Update::Sessions(host, Some(rows)));
+        assert_eq!(enter.enter().unwrap()["served_by_parked_connection"], true);
+        assert_eq!(enter.routes(), ["parked", "parked"]);
+        assert_eq!(std::fs::read_to_string(enter.dir.join("enter-pids")).unwrap().lines().count(), 1);
+    }
+
+    /// M-798: when the Enter connection's own server link is gone, the commit
+    /// fails before `client.perform`, and the same Enter is served once on the
+    /// one-shot CLI (2.1(5)). After the perform, a lost link stays terminal.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_connection_lost_before_dispatch_is_served_one_shot_in_the_same_enter() {
+        let mut enter = Enter::new("lost");
+        enter.park();
+        enter.cached("client:old");
+        enter.reply(1, json!({"error":"reading API control: failed to read frame header: EOF", "outcome":"none",
+                              "connection_lost":true}));
+        let activated = enter.enter().unwrap();
+        assert_eq!((activated["served_by_parked_connection"].as_bool(), activated["client_source"].as_str()),
+                   (Some(false), Some("cache")), "{activated}");
+        assert_eq!(enter.routes(), ["parked", "oneshot"]);
+        let commits = enter.commits();
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0], commits[1], "the resend is the same commit");
+        assert!(enter.lookups().is_empty());
+
+        // The perform may have reached the Mac: unknown, and nothing is resent.
+        enter.park();
+        enter.reply(3, json!({"error":"reading API control: EOF", "outcome":"unknown", "connection_lost":true}));
+        assert_eq!(enter.enter().unwrap_err().outcome, Some("unknown"));
+        // A classified perform answer with a code is the server's own: never resent either.
+        enter.park();
+        enter.reply(4, json!({"error":"Rex RPC code=refused", "code":"refused", "outcome":"none",
+                              "connection_lost":true}));
+        assert_eq!(enter.enter().unwrap_err().outcome, Some("none"));
+        assert_eq!(enter.routes(), ["parked", "oneshot", "parked", "parked"]);
+        assert_eq!(enter.catalog.take_notice(), None);
+    }
+
+    /// M-798: a connection whose process ended while idle takes no byte of the
+    /// next commit, so that Enter goes one-shot: one commit per Enter.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn an_enter_connection_that_exited_while_idle_sends_the_next_enter_one_shot() {
+        let mut enter = Enter::new("exited");
+        enter.park();
+        enter.cached("client:old");
+        std::fs::write(enter.dir.join("exit.1"), "").unwrap();
+        assert_eq!(enter.enter().unwrap()["served_by_parked_connection"], true);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(enter.enter().unwrap()["served_by_parked_connection"], false);
+        assert_eq!(enter.routes(), ["parked", "oneshot"]);
+        assert_eq!(enter.commits().len(), 2);
+    }
+
+    /// Two declarations of one host through one forward share its route.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn declarations_sharing_a_forward_share_one_enter_route() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("imux-fwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let socket = dir.join("0123456789abcdef.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let list = host_list(&json!({"hosts":[
+            {"label":"krootabulon","host_id":"host:k","endpoints":["ssh://k"]},
+            {"label":"k-alias","host_id":"host:k","endpoints":["ssh://k"]}
+        ]}), None).unwrap();
+        let hosts = list.hosts.clone();
+        let mut catalog = RemoteCatalog::default();
+        catalog.apply(Update::Hosts(list));
+        for host in &hosts {
+            let mut rows = read_sessions(host, &json!({"host_id":"host:k","sessions":[{"session_id":"session:a"}]}),
+                                         None).unwrap();
+            rows[0].info.tunnel = Some(socket.clone());
+            catalog.apply(Update::Sessions(host.clone(), Some(rows)));
+        }
+        let routes = catalog.enter_routes();
+        assert_eq!(routes.len(), 1, "{routes:?}");
+        assert_eq!((routes[0].endpoint.as_str(), routes[0].tunnel.as_deref()), (socket.to_str().unwrap(), Some(&*socket)));
+        let mut labels: Vec<_> = routes[0].hosts.iter().map(|host| host.label.as_str()).collect();
+        labels.sort_unstable();
+        assert_eq!(labels, ["k-alias", "krootabulon"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

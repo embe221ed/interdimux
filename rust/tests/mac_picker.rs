@@ -22,6 +22,8 @@ fn native_picker_publishes_fast_hosts_while_slow_hosts_are_pending() {
 case " $* " in
     *' hosts list --json '*)
         printf '%s\n' '{"hosts":[{"host":{"label":"slow-vps","host_id":"slow","endpoints":["ssh://slow"]}},{"host":{"label":"fast-vps","host_id":"fast"}}]}' ;;
+    # No Enter connection (M-798): every remote Enter here is a one-shot commit.
+    *'imux:enter-connection'*) exit 3 ;;
     *' --server=slow-vps api call session.bootstrap '*)
         echo 'Rex RPC code=method_not_found' >&2; exit 1 ;;
     *' --server=slow-vps '*)
@@ -428,6 +430,8 @@ case " $* " in
         echo '{"server_status":{"host_id":"fast"},"attach_all":{"sessions":[{"session_id":"session:a","label":"Alpha"},{"session_id":"session:b","label":"Beta"}]}}' ;;
     *' --server=fast-vps '*'com.superlogical.terminal.title'*)
         echo '{"host_id":"fast","metadata":{}}' ;;
+    # No Enter connection (M-798): these Enters are one-shot commits.
+    *'imux:enter-connection'*) exit 3 ;;
     *' --server=fast-vps '*'session.attach_all'*)
         echo '{"host_id":"fast","layouts":{"session:a":[{"window_id":"window:a","label":"Alpha tab","panes":[{"block_id":"block:a1","label":"one","terminal":true,"focused":true},{"block_id":"block:a2","label":"two","terminal":true}]}],"session:b":[{"window_id":"window:b","label":"Beta tab","panes":[{"block_id":"block:b1","label":"one","terminal":true,"focused":true},{"block_id":"block:b2","label":"two","terminal":true}]}]}}' ;;
     *' --server=fast-vps '*'session.focus_window'*)
@@ -685,7 +689,7 @@ esac
     fs::remove_dir_all(temp).unwrap();
 }
 
-/// M-799: on the connection kept from a layout read, a tab row and a single-pane
+/// M-799: on the host's Enter connection (M-798), a tab row and a single-pane
 /// row are answered as soon as the Mac switched. Focus follows on that
 /// connection; a failure there reaches the next open once, and is never resent.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -709,12 +713,15 @@ case " $* " in
         echo '{"server_status":{"host_id":"fast"},"attach_all":{"sessions":[{"session_id":"session:a","label":"Alpha"}]}}' ;;
     *' --server=fast-vps '*'com.superlogical.terminal.title'*)
         echo '{"host_id":"fast","metadata":{}}' ;;
-    *' --server=fast-vps '*'imux_focus_connection'*)
-        # The kept connection: its layout, then the answer's lines for each commit, in one write.
-        printf '%s\n' "${layout%\}},\"imux_focus_connection\":true}"
+    *' --server=fast-vps '*'imux:enter-connection'*)
+        # The Enter connection: its ready line, then the answer's lines for each
+        # commit in one write, and the commit's done line.
+        printf '%s\n' '{"imux_enter_connection":true,"host_id":"fast"}'
         while IFS= read -r line; do
+            [ "$line" = '{"op":"ping"}' ] && { echo '{"pong":true}'; continue; }
             printf '%s\n' "$line" >> "$root/commits"
             cat "$root/answer"
+            echo '{"done":true,"detached":true}'
         done ;;
     *' --server=fast-vps '*'session.attach_all'*)
         printf '%s\n' "$layout" ;;
@@ -831,12 +838,203 @@ esac
     let notice = notice.unwrap();
     assert!(notice.as_str().unwrap().starts_with("Split tab on fast-vps: The session opened"), "{notice}");
     assert!(serve.exchange(local.clone()).get("notice").is_none());
-    // Nothing was resent, and the kept connection still serves Enter.
+    // Nothing was resent, and the Enter connection still serves Enter.
     assert_eq!(commits().len(), 4);
     answer(&[focused]);
     assert!(!activate(&mut serve, &pane));
     assert_eq!(commits().len(), 5);
     serve.close();
+    fs::remove_dir_all(temp).unwrap();
+}
+
+/// M-798: a fresh inventory starts one Enter connection per host; an Enter
+/// while it is still starting waits for it and is served by it; reopening only
+/// touches it; and a layout read, now always a one-shot process, never sits
+/// ahead of an Enter: one blocked in a reopen's refresh does not delay it.
+/// Every open keeps it, even one that shares a refresh still running: a
+/// connection that ended meanwhile is started again by that open.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_enter_connection_serves_enter_while_starting_and_while_a_layout_read_blocks() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let temp = std::env::temp_dir().join(format!("imux-enter-connection-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp);
+    fs::create_dir(&temp).unwrap();
+    let rex = temp.join("rex");
+    fs::write(&rex, r#"#!/bin/sh
+root=$IMUX_TEST_ROOT
+for payload do :; done
+case " $* " in
+    *' hosts list --json '*)
+        echo '{"hosts":[{"label":"fast-vps","host_id":"fast"}]}' ;;
+    *' --server=fast-vps api call session.bootstrap '*)
+        echo '{"server_status":{"host_id":"fast"},"attach_all":{"sessions":[{"session_id":"session:a","label":"Alpha"}]}}' ;;
+    *' --server=fast-vps '*'com.superlogical.terminal.title'*)
+        echo '{"host_id":"fast","metadata":{}}' ;;
+    *' --server=fast-vps '*'imux:enter-connection'*)
+        echo "$$" >> "$root/enter-pids"
+        while [ -e "$root/enter-hold" ]; do sleep 0.02; done
+        echo '{"imux_enter_connection":true,"host_id":"fast"}'
+        while IFS= read -r line; do
+            [ "$line" = '{"op":"ping"}' ] && { echo '{"pong":true}'; continue; }
+            printf '%s\n' "$line" >> "$root/commits"
+            echo '{"selected":true,"focused":true}'
+            # enter-drop: the session stayed attached, so the helper ends this connection.
+            if [ -e "$root/enter-drop" ]; then
+                echo '{"done":true,"detached":false}'
+            else
+                echo '{"done":true,"detached":true}'
+            fi
+        done ;;
+    *' --server=fast-vps '*'session.attach_all'*)
+        # A layout read: one-shot, and held while layout-hold exists.
+        echo "$$" >> "$root/layout-pids"
+        if [ -e "$root/layout-hold" ]; then
+            : > "$root/layout-blocked"
+            while [ -e "$root/layout-hold" ]; do sleep 0.02; done
+        fi
+        echo '{"host_id":"fast","layouts":{"session:a":[{"window_id":"window:a","label":"Alpha tab","panes":[{"block_id":"block:a1","label":"one","terminal":true,"focused":true},{"block_id":"block:a2","label":"two","terminal":true}]}]}}' ;;
+    *' --server=fast-vps '*'return focus(rex.args, nil)'*)
+        echo oneshot >> "$root/oneshot"
+        echo '{"selected":true,"focused":true}' ;;
+    *' --server=picker-home api call client.action '*)
+        printf '%s\n' "$payload" >> "$root/lookup"
+        case "$payload" in
+            *'"phase":"prepare"'*) echo '{"result":{}}' ;;
+            *'"phase":"take"'*) echo '{"result":{"client_id":"client:on-fast"}}' ;;
+            *) exit 2 ;;
+        esac ;;
+    *' --server=fast-vps '*) exit 3 ;;
+    *)
+        source=$(cat)
+        snapshot='{"version":1,"local_host_id":"local","sessions":[{"session_id":"session:local","label":"Local workspace"}],"views":{"session:local":{"windows":[]}}}'
+        case "$source" in
+            *'return {clients=clients,snapshot='*)
+                printf '{"clients":{"clients":[{"client_id":"client:mac","info":{"kind":"app","platform":"macos"},"principal":{"kind":"peer","transport":"unix","pid":%s}}]},"snapshot":%s}\n' "$IMUX_TEST_APP_PID" "$snapshot" ;;
+            *) echo "$snapshot" ;;
+        esac ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&rex, fs::Permissions::from_mode(0o700)).unwrap();
+    let contents = temp.join("Test Picker.app/Contents");
+    fs::create_dir_all(contents.join("MacOS")).unwrap();
+    fs::create_dir_all(contents.join("Helpers")).unwrap();
+    let helper = contents.join("Helpers/imux");
+    fs::copy(env!("CARGO_BIN_EXE_imux"), &helper).unwrap();
+    let app = contents.join("MacOS/InterdimuxPicker");
+    fs::write(&app, r#"#!/bin/sh
+[ "$#" -eq 5 ] && [ "$2" = "$IMUX_TEST_APP_PID" ] && [ "$4" = fast-vps ] && [ "$5" = session:a ] || exit 2
+case "$1" in
+    --prepare-remote-client|--identify-remote-client) echo '{"identified":true}' ;;
+    *) exit 2 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = Command::new(&helper);
+    command.env("INTERDIMUX_LOCAL_CONNECTION", "off")
+        .env("HOME", &temp)
+        .env("INTERDIMUX_REX_BIN", &rex)
+        .env("REX_SERVER", "picker-home")
+        .env("IMUX_TEST_ROOT", &temp)
+        .env("IMUX_TEST_APP_PID", std::process::id().to_string())
+        .env("INTERDIMUX_SHOW_DIRS", "off");
+    let read = |name: &str| fs::read_to_string(temp.join(name)).unwrap_or_default();
+    let count = |name: &str| read(name).lines().count();
+    let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    let alive = |pid: i32| unsafe { kill(pid, 0) } == 0;
+    let local = json!({"type":"open","context":{"client_id":"client:mac","session_id":"session:local"}});
+    let hold = temp.join("enter-hold");
+    fs::write(&hold, "").unwrap();
+    let mut serve = Serve::spawn(command);
+    serve.exchange(local.clone());
+    let mut tab = Value::Null;
+    until("the remote tab and the prefilled id", &mut || {
+        serve.exchange(json!({"type":"remote_update"}));
+        let rows = serve.exchange(json!({"type":"query","query":"","scope":"window"}))["rows"].clone();
+        if let Some(row) = rows.as_array().unwrap().iter().find(|row| row["host"] == "fast-vps" && row["kind"] == "window") {
+            tab = row["id"].clone();
+        }
+        !tab.is_null() && read("lookup").contains(r#""phase":"take""#)
+    });
+    // The inventory started the Enter connection; it is still connecting.
+    assert_eq!(count("enter-pids"), 1);
+    let release = {
+        let hold = hold.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            fs::remove_file(hold).unwrap();
+        })
+    };
+    let started = Instant::now();
+    let activated = serve.exchange(json!({"type":"activate","target_id":tab}));
+    release.join().unwrap();
+    assert_eq!(activated["type"], "activated", "{activated}");
+    assert_eq!(activated["served_by_parked_connection"], true, "{activated}");
+    assert!(started.elapsed() >= Duration::from_millis(250), "the Enter did not wait for the connection");
+    assert_eq!((count("commits"), count("oneshot")), (1, 0));
+
+    // Let this open's refresh finish, so the reopen starts its own layout read.
+    until("the first refresh", &mut || serve.exchange(json!({"type":"remote_update"}))["pending"] == false);
+    fs::write(temp.join("layout-hold"), "").unwrap();
+    serve.exchange(local.clone());
+    until("the reopen's blocked layout read", &mut || {
+        serve.exchange(json!({"type":"remote_update"}));
+        temp.join("layout-blocked").exists()
+    });
+    let started = Instant::now();
+    let activated = serve.exchange(json!({"type":"activate","target_id":tab}));
+    let waited = started.elapsed();
+    assert_eq!(activated["type"], "activated", "{activated}");
+    assert_eq!(activated["served_by_parked_connection"], true, "{activated}");
+    assert!(waited < Duration::from_secs(1), "the blocked layout read delayed Enter: {waited:?}");
+    assert_eq!((count("commits"), count("oneshot")), (2, 0));
+    // One process so far: the reopen only touched it.
+    assert_eq!(count("enter-pids"), 1);
+
+    // The connection ends after this Enter (its session stayed attached), while
+    // the reopen's refresh is still blocked. The next open shares that refresh,
+    // yet it starts a new connection before the refresh's early return.
+    fs::write(temp.join("enter-drop"), "").unwrap();
+    let activated = serve.exchange(json!({"type":"activate","target_id":tab}));
+    assert_eq!(activated["served_by_parked_connection"], true, "{activated}");
+    let first: i32 = read("enter-pids").trim().parse().unwrap();
+    until("the ended Enter connection to exit", &mut || !alive(first));
+    fs::remove_file(temp.join("enter-drop")).unwrap();
+    assert!(temp.join("layout-hold").exists());
+    serve.exchange(local.clone());
+    until("the open to start a new Enter connection", &mut || count("enter-pids") == 2);
+    let activated = serve.exchange(json!({"type":"activate","target_id":tab}));
+    assert_eq!(activated["served_by_parked_connection"], true, "{activated}");
+    assert_eq!((count("commits"), count("oneshot")), (4, 0));
+    fs::remove_file(temp.join("layout-hold")).unwrap();
+    until("the second refresh", &mut || serve.exchange(json!({"type":"remote_update"}))["pending"] == false);
+    // Each layout read was its own process; the new Enter connection serves on.
+    serve.exchange(local.clone());
+    assert_eq!(serve.exchange(json!({"type":"activate","target_id":tab}))["served_by_parked_connection"], true);
+    assert!(count("layout-pids") >= 2);
+    let layouts: Vec<_> = read("layout-pids").lines().map(str::to_owned).collect();
+    let enter = read("enter-pids");
+    assert_eq!(enter.lines().count(), 2, "{enter}");
+    assert!(!layouts.iter().any(|pid| enter.lines().any(|line| line == pid)));
+    serve.close();
+    // The helper's exit ends its Enter connection.
+    let pid: i32 = enter.lines().last().unwrap().parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive(pid) {
+        assert!(Instant::now() < deadline, "the Enter connection outlived the helper");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     fs::remove_dir_all(temp).unwrap();
 }
 

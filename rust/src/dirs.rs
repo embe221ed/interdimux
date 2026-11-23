@@ -205,6 +205,14 @@ impl BoundedCommand {
         }
     }
 
+    /// `read_line` under a new deadline: a line that follows a reply, such as
+    /// the Enter connection's trailing `done` line.
+    #[cfg(feature = "macos-picker")]
+    pub(crate) fn read_line_until(&mut self, deadline: Instant, cancelled: impl Fn() -> bool) -> io::Result<Vec<u8>> {
+        self.deadline = deadline;
+        self.read_line(cancelled)
+    }
+
     /// Commit one bounded command line. A closed pipe before the first byte
     /// permits a cold retry. Once any input went through, report the outcome.
     /// Unread output from before the request writes nothing: a reply must
