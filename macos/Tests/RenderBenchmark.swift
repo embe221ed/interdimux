@@ -52,7 +52,8 @@ struct RenderBenchmark {
             let start = ProcessInfo.processInfo.systemUptime
             rows.count = count
             if mode == "note" {
-                view.table.noteNumberOfRowsChanged()
+                // The picker's own update path (M-807: no row fade).
+                PickerTableUpdate.noteRowCountChange(view.table, fade: false)
                 view.table.enumerateAvailableRowViews { rowView, index in
                     guard (0..<count).contains(index), rowView.numberOfColumns > 0,
                           let cell = rowView.view(atColumn: 0) as? PickerCell else { return }

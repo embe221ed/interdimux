@@ -140,6 +140,26 @@ final class PickerTable: NSTableView {
     }
 }
 
+/// Tells a table its row count changed (M-807). `noteNumberOfRowsChanged()`
+/// keeps the visible row views (reloadData tears them down), but on its own
+/// AppKit inserts rows at alpha 0 and fades them in, and fades removed rows
+/// out, over about 0.2 s. Inside a zero-duration group, inserted rows are
+/// opaque in the frame that adds them and removed rows go at once. `fade`
+/// keeps AppKit's fade, for an A/B check on the same build.
+enum PickerTableUpdate {
+    static func noteRowCountChange(_ table: NSTableView, fade: Bool) {
+        guard !fade else {
+            table.noteNumberOfRowsChanged()
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            context.allowsImplicitAnimation = false
+            table.noteNumberOfRowsChanged()
+        }
+    }
+}
+
 final class PickerRow: NSTableRowView {
     override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
     override func drawSelection(in dirtyRect: NSRect) {

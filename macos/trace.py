@@ -31,6 +31,22 @@ local/remote x hidden/visible at Enter x build: the times from Enter
 (`hidden_ms`, `marker_ms`, `resigned_key_ms`, `reply_ms`), the helper's
 `timing.<stage>` for the reply, and counts of outcomes, hand-offs, route
 flags and client sources.
+
+`--event row_fade` reads the row fade probe (M-807; `defaults write
+dev.interdimux.picker RowFadeProbe -bool YES`, independent of `Trace`),
+per RowInsertFade setting (`fade` / `no fade`) x panel state at the update
+(`visible` / `hidden`; a prewarm or late rows after a dismissal update a
+hidden panel, where AppKit's fade never advances) x build. Each record is
+one update that grew the list: the first inserted row view's `alpha` and
+layer `opacity` at the first commit after the update (`.0`, the first
+frame submitted) and 16, 33, 100 and 250 ms after it, a kept row's
+`control_alpha` and `control_opacity`, and `at_ms`, when each sample
+actually ran. A row's opacity in a sample is the lower of its alpha and
+its layer opacity (a null is ignored), since an animated fade can move
+either one. `opaque_ms` is the first sample at full opacity. Counts:
+`faded_first_frame` (below 1 in the first frame), `never_opaque` (below 1
+at every sample), `no_row_view` (no inserted row view to sample) and
+`control_changed` (a kept row below 1).
 """
 import argparse
 from collections import Counter
@@ -58,6 +74,14 @@ TIMING_ORDER = ("wait", "lookup", "check_and_perform", "focus")
 SWITCH_FLAGS = ("handed_off", "prepared_client_used", "served_by_parked_connection", "focus_pending")
 SWITCH_GROUP_KEYS = ("kind", "remote", "hidden", "build")
 SWITCH_LABELS = {"remote": ("remote", "local"), "hidden": ("hidden", "visible")}
+# Row fade probe records (M-807): per-sample values flattened as
+# `<value>.<nominal ms>`, grouped by the RowInsertFade setting, whether the
+# panel was visible at the update, and build.
+ROW_FADE_VALUES = ("alpha", "opacity", "control_alpha", "control_opacity", "at_ms")
+ROW_FADE_STAGES = ("opaque_ms", "inserted", "existing")
+ROW_FADE_FLAGS = ("faded_first_frame", "never_opaque", "no_row_view", "control_changed")
+ROW_FADE_GROUP_KEYS = ("fade", "visible", "build")
+ROW_FADE_LABELS = {"fade": ("fade", "no fade"), "visible": ("visible", "hidden")}
 
 
 def number(value):
@@ -87,8 +111,47 @@ def read_records(directory, event="open"):
     return records
 
 
+def fade_samples(record):
+    """A row_fade record's samples as (nominal ms, sample), in time order."""
+    taken = []
+    for sample in record.get("samples") if isinstance(record.get("samples"), list) else []:
+        if isinstance(sample, dict) and number(sample.get("ms")) is not None:
+            taken.append((int(sample["ms"]), sample))
+    return sorted(taken, key=lambda item: item[0])
+
+
+def shown(sample, row=""):
+    """How opaque a row was in one sample: the lower of its view's alpha and
+    its layer's presentation opacity, ignoring a null; None when neither was
+    sampled. `row` is "" for the inserted row and "control_" for the kept one."""
+    values = [number(sample.get(row + key)) for key in ("alpha", "opacity")]
+    values = [value for value in values if value is not None]
+    return min(values) if values else None
+
+
+def fade_flags(record):
+    """The row_fade counts one record contributes to."""
+    taken = fade_samples(record)
+    rows = [shown(sample) for _, sample in taken]
+    seen = [value for value in rows if value is not None]
+    first = rows[0] if rows and taken[0][0] == 0 else None
+    controls = [shown(sample, "control_") for _, sample in taken]
+    return {"faded_first_frame": first is not None and first < 1,
+            "never_opaque": bool(seen) and all(value < 1 for value in seen),
+            "no_row_view": not seen,
+            "control_changed": any(value is not None and value < 1 for value in controls)}
+
+
 def samples(record, event="open"):
     """Every numeric stage of one record, including helper and derived stages."""
+    if event == "row_fade":
+        values = {key: number(record.get(key)) for key in ("inserted", "existing")}
+        for ms, sample in fade_samples(record):
+            for key in ROW_FADE_VALUES:
+                values[f"{key}.{ms}"] = number(sample.get(key))
+        opaque = [ms for ms, sample in fade_samples(record) if (shown(sample) or 0) >= 1]
+        values["opaque_ms"] = opaque[0] if opaque else None
+        return {key: value for key, value in values.items() if value is not None}
     if event == "switch":
         values = {key: number(record.get(key)) for key in SWITCH_STAGES}
         timing = record.get("timing_ms")
@@ -125,7 +188,10 @@ def stage_order(keys):
                      key=lambda key: (HELPER_ORDER.index(key[7:]) if key[7:] in HELPER_ORDER else len(HELPER_ORDER), key))
     timing = sorted((key for key in keys if key.startswith("timing.")),
                     key=lambda key: (TIMING_ORDER.index(key[7:]) if key[7:] in TIMING_ORDER else len(TIMING_ORDER), key))
-    known = OPEN_STAGES + tuple(helpers) + DERIVED + PREWARM_STAGES + SIZES + SWITCH_STAGES + tuple(timing)
+    fade = sorted((key for key in keys if key.split(".")[0] in ROW_FADE_VALUES and key.split(".")[-1].isdigit()),
+                  key=lambda key: (ROW_FADE_VALUES.index(key.split(".")[0]), int(key.split(".")[-1])))
+    known = (OPEN_STAGES + tuple(helpers) + DERIVED + PREWARM_STAGES + SIZES + SWITCH_STAGES + tuple(timing)
+             + ROW_FADE_STAGES + tuple(fade))
     return [key for key in known if key in keys] + sorted(key for key in keys if key not in known)
 
 
@@ -141,6 +207,11 @@ def summarize(records, event="open", exclude=()):
     for key in stage_order(collected):
         ordered = sorted(collected[key])
         stages[key] = {"n": len(ordered), "p50": percentile(ordered, 50), "p95": percentile(ordered, 95)}
+    if event == "row_fade":
+        # A probe record has no outcome: only its fade counts.
+        flags = [fade_flags(record) for record in records]
+        return {"n": len(records), "stages": stages,
+                "counts": {flag: sum(item[flag] for item in flags) for flag in ROW_FADE_FLAGS}}
     counts = {"outcome": dict(sorted(Counter(str(record.get("outcome")) for record in records).items()))}
     if event == "switch":
         for flag in SWITCH_FLAGS:
@@ -165,13 +236,17 @@ def label(value):
 def group_keys(event):
     if event == "switch":
         return SWITCH_GROUP_KEYS
+    if event == "row_fade":
+        return ROW_FADE_GROUP_KEYS
     return PREWARM_GROUP_KEYS if event == "prewarm" else GROUP_KEYS
 
 
 def group_label(event, key, value):
-    """A group value; switch flags read as remote/local and hidden/visible."""
-    if event == "switch" and key in SWITCH_LABELS and isinstance(value, bool):
-        return SWITCH_LABELS[key][0 if value else 1]
+    """A group value; switch flags read as remote/local and hidden/visible,
+    the row fade setting as fade/no fade."""
+    labels = SWITCH_LABELS if event == "switch" else ROW_FADE_LABELS if event == "row_fade" else {}
+    if key in labels and isinstance(value, bool):
+        return labels[key][0 if value else 1]
     return label(value)
 
 
@@ -214,6 +289,9 @@ def table(summary, indent="  "):
     for key, stage in summary["stages"].items():
         lines.append(f"{indent}{key:<26}{stage['n']:>6}{format_value(stage['p50']):>12}{format_value(stage['p95']):>12}")
     counts = summary["counts"]
+    if "outcome" not in counts:
+        lines.append(indent + " ".join(f"{flag}={counts[flag]}" for flag in ROW_FADE_FLAGS))
+        return lines
     outcomes = " ".join(f"{name}={count}" for name, count in counts["outcome"].items())
     lines.append(f"{indent}outcomes: {outcomes or 'none'}")
     if "client_source" in counts:
@@ -232,7 +310,8 @@ def table(summary, indent="  "):
 def render(result, directory):
     lines = [f"Picker trace ({result['event']}): {result['records']} records from {directory}"]
     if not result["records"]:
-        lines.append("No records. Enable with: defaults write dev.interdimux.picker Trace -bool YES")
+        flag = "RowFadeProbe" if result["event"] == "row_fade" else "Trace"
+        lines.append(f"No records. Enable with: defaults write dev.interdimux.picker {flag} -bool YES")
         return "\n".join(lines)
     lines.append("Builds: " + ", ".join(result["builds"]))
     lines.append("")

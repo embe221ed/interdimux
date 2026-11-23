@@ -145,6 +145,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     private var appearanceObservation: NSKeyValueObservation?
     // Tests replace these closures; only a real launch reads the defaults domain.
     var settings = PickerSettings()
+    /// The row count update (M-807); tests wrap it to see which path ran.
+    var noteRowCountChange: (NSTableView, Bool) -> Void = PickerTableUpdate.noteRowCountChange(_:fade:)
     lazy var trace = PickerOpenTracer(enabled: { [weak self] in self?.settings.traceEnabled() == true })
     lazy var switchTrace = PickerSwitchTracer(enabled: { [weak self] in self?.settings.traceEnabled() == true }, shared: trace)
     // The direct entry the Rex action's `imux macos-poke` writes to (M-805).
@@ -2013,11 +2015,17 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     private func updateTable() {
         // Preserve AppKit's visible row hierarchy when the result count changes.
         // reloadData tears it down even when most of the rows are unchanged.
-        if content.table.numberOfRows != items.count { content.table.noteNumberOfRowsChanged() }
+        // Without AppKit's row fade (M-807) unless RowInsertFade is set.
+        let previousCount = content.table.numberOfRows
+        let fade = previousCount != items.count && settings.rowInsertFade()
+        if previousCount != items.count { noteRowCountChange(content.table, fade) }
         content.table.enumerateAvailableRowViews { rowView, index in
             guard self.items.indices.contains(index), rowView.numberOfColumns > 0,
                   let cell = rowView.view(atColumn: 0) as? PickerCell else { return }
             cell.configure(self.items[index], tree: self.tree[index], separatesGroup: index > 0 && self.tree[index].depth == 0)
+        }
+        if items.count > previousCount && settings.rowFadeProbe() {
+            PickerRowFadeProbe.start(table: content.table, existing: previousCount, fade: fade, tracer: trace)
         }
     }
 

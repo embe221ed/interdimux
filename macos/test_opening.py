@@ -71,7 +71,7 @@ def run(controller_source=None):
             raise SystemExit(result.returncode)
         # A stray NSApp.terminate (say, Cmd+Q quitting again) would exit 0
         # early: every suite must have reported, the last one included.
-        for passed in ("Prewarm checks passed", "Opening checks passed"):
+        for passed in ("Prewarm checks passed", "Row fade checks passed", "Opening checks passed"):
             assert passed in result.stdout, "the opening checks ended before: " + passed
 
 

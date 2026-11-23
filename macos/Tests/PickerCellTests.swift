@@ -171,7 +171,7 @@ struct PickerCellTests {
                 return PickerItem(["id": "target-\(generation)-\(target)", "kind": "pane",
                                    "title": "Target \(generation)/\(target)", "path": "/workspace/\(generation)/\(target)"])!
             }
-            if previousCount != count { view.table.noteNumberOfRowsChanged() }
+            if previousCount != count { PickerTableUpdate.noteRowCountChange(view.table, fade: false) }
             for index in rows.items.indices {
                 (view.table.view(atColumn: 0, row: index, makeIfNecessary: false) as? PickerCell)?.configure(rows.items[index], tree: rows.tree, separatesGroup: false)
             }

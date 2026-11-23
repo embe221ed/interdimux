@@ -219,6 +219,86 @@ class TraceDumpTests(unittest.TestCase):
         self.assertNotIn("cached_rows", text)
         self.assertEqual(json.loads(self.dump("--json"))["records"], 1)
 
+    def test_row_fade_records(self):
+        # M-807: one probe record per update that grew the list, in the same
+        # files; grouped by the RowInsertFade setting, panel visibility and build.
+        def fade(second, fade, alphas, build=NEW, controls=None, opacities=None, control_opacities=None,
+                 visible=True, **fields):
+            controls = controls or [1.0] * len(alphas)
+            opacities = opacities or alphas
+            control_opacities = control_opacities or controls
+            taken = [{"ms": ms, "at_ms": ms + 0.5, "alpha": alpha, "opacity": opacity,
+                      "control_alpha": control, "control_opacity": control_opacity}
+                     for ms, alpha, opacity, control, control_opacity
+                     in zip((0, 16, 33, 100, 250), alphas, opacities, controls, control_opacities)]
+            base = {"v": 1, "event": "row_fade", "t": f"2026-11-25T10:00:{second:02d}.000Z", "build": build,
+                    "fade": fade, "visible": visible, "inserted": 40, "existing": 6, "samples": taken}
+            base.update(fields)
+            return base
+        self.write("picker-trace.1.jsonl", [fade(1, True, [0.0, 0.0, 0.15, 0.65, 1.0], OLD)])
+        self.write("picker-trace.jsonl", [
+            record(5),
+            fade(2, False, [1.0] * 5),
+            fade(3, False, [1.0] * 5, inserted=3, existing=0, controls=[None] * 5),
+            fade(4, True, [0.0, 0.0, 0.15, 0.4, 0.88]),
+            fade(5, True, [None] * 5),
+            fade(6, True, [0.0, 1.0, 1.0, 1.0, 1.0], controls=[1.0, 0.5, 1.0, 1.0, 1.0],
+                 samples_note="ignored"),
+            # Only alpha: a missing opacity falls back to it.
+            fade(7, False, [1.0], samples=["bad", {"ms": None}, {"ms": 0, "alpha": 1.0}]),
+            # A fade carried by the presentation layer while the model alpha
+            # is already 1, for the inserted row and for the kept one.
+            fade(8, True, [1.0] * 5, opacities=[0.0, 0.6, 1.0, 1.0, 1.0],
+                 control_opacities=[1.0, 0.7, 1.0, 1.0, 1.0]),
+            # A hidden panel (a prewarm): AppKit's fade never advances there.
+            fade(9, True, [0.0] * 5, visible=False),
+        ])
+        result = json.loads(self.dump("--json", "--event", "row_fade"))
+        self.assertEqual(result["records"], 9)
+        self.assertEqual(result["builds"], [OLD, NEW])
+        self.assertNotIn("helper_open_by_build", result)
+        overall = result["all"]
+        stages = overall["stages"]
+        self.assertEqual(list(stages)[:3], ["opaque_ms", "inserted", "existing"])
+        self.assertEqual([key for key in stages if key.startswith("alpha.")],
+                         ["alpha.0", "alpha.16", "alpha.33", "alpha.100", "alpha.250"])
+        self.assertEqual([key for key in stages if key.endswith(".16")],
+                         ["alpha.16", "opacity.16", "control_alpha.16", "control_opacity.16", "at_ms.16"])
+        self.assertEqual(stages["alpha.0"], {"n": 8, "p50": 0.0, "p95": 1.0})
+        self.assertEqual(stages["opacity.0"], {"n": 7, "p50": 0.0, "p95": 1.0})
+        # Never opaque within 250 ms and no row view leave no opaque_ms.
+        self.assertEqual(stages["opaque_ms"], {"n": 6, "p50": 0, "p95": 250})
+        self.assertEqual(stages["at_ms.16"]["p50"], 16.5)
+        self.assertEqual(overall["counts"], {"faded_first_frame": 5, "never_opaque": 2, "no_row_view": 1,
+                                             "control_changed": 2})
+        groups = {(group["fade"], group["visible"], group["build"]): group for group in result["groups"]}
+        self.assertEqual(set(groups), {("fade", "visible", NEW), ("fade", "visible", OLD),
+                                       ("no fade", "visible", NEW), ("fade", "hidden", NEW)})
+        self.assertEqual(groups[("no fade", "visible", NEW)]["n"], 3)
+        self.assertEqual(groups[("no fade", "visible", NEW)]["counts"]["faded_first_frame"], 0)
+        self.assertEqual(groups[("no fade", "visible", NEW)]["stages"]["opaque_ms"], {"n": 3, "p50": 0, "p95": 0})
+        visible = groups[("fade", "visible", NEW)]
+        self.assertEqual(visible["n"], 4)
+        self.assertEqual(visible["counts"], {"faded_first_frame": 3, "never_opaque": 1,
+                                             "no_row_view": 1, "control_changed": 2})
+        # Opaque by alpha from the first frame, but its layer reached 1 only at 33 ms.
+        self.assertEqual(visible["stages"]["opaque_ms"], {"n": 2, "p50": 16, "p95": 33})
+        self.assertEqual(groups[("fade", "hidden", NEW)]["counts"], {"faded_first_frame": 1, "never_opaque": 1,
+                                                                    "no_row_view": 0, "control_changed": 0})
+        self.assertNotIn("opaque_ms", groups[("fade", "hidden", NEW)]["stages"])
+        self.assertEqual(groups[("fade", "visible", OLD)]["stages"]["opaque_ms"], {"n": 1, "p50": 250, "p95": 250})
+        text = self.dump("--event", "row_fade")
+        self.assertIn("\nno fade · visible · " + NEW + " (n=3)\n", text)
+        self.assertIn("\nfade · hidden · " + NEW + " (n=1)\n", text)
+        self.assertIn("faded_first_frame=3 never_opaque=1 no_row_view=1 control_changed=2", text)
+        for absent in ("outcomes", "cached_rows", "panel_key", "unknown"):
+            self.assertNotIn(absent, text)
+        # Open records are unaffected, and an empty probe log names its own flag.
+        self.assertEqual(json.loads(self.dump("--json"))["records"], 1)
+        for path in self.directory.iterdir():
+            path.unlink()
+        self.assertIn("RowFadeProbe -bool YES", self.dump("--event", "row_fade"))
+
     def test_text_report_and_empty_directory(self):
         self.assertIn("No records", self.dump())
         self.fixture()

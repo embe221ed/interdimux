@@ -6,6 +6,20 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+TABLE_UPDATE_SHIM = """import AppKit
+
+enum PickerTableUpdate {
+    static func noteRowCountChange(_ table: NSTableView, fade: Bool) {
+        guard !fade else { table.noteNumberOfRowsChanged(); return }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            context.allowsImplicitAnimation = false
+            table.noteNumberOfRowsChanged()
+        }
+    }
+}
+"""
+
 
 def main():
     root = Path(__file__).resolve().parent
@@ -33,6 +47,12 @@ def main():
             if not path.exists() and name not in ("PickerView.swift", "PickerPreviewView.swift"):
                 path = root / "Sources" / name
             sources.append(path)
+        # Picker views from before M-807 lack the shared table update; time
+        # them on the same zero-duration path as the current views.
+        if "enum PickerTableUpdate" not in sources[names.index("PickerView.swift")].read_text():
+            shim = Path(directory) / "PickerTableUpdate.swift"
+            shim.write_text(TABLE_UPDATE_SHIM)
+            sources.append(shim)
         sources += [root / "Tests/RenderBenchmarkSupport.swift", root / "Tests" / benchmark]
         subprocess.run(["xcrun", "swiftc", "-O", "-whole-module-optimization", *map(str, sources),
                         "-framework", "AppKit", "-o", str(binary)], check=True)

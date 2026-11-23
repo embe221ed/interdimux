@@ -13,9 +13,18 @@ import os
 /// (tests, benchmarks, captures, fixtures) keeps the disabled default.
 struct PickerSettings {
     var traceEnabled: () -> Bool = { false }
+    /// M-807: keep AppKit's fade of inserted and removed rows (`RowInsertFade`).
+    /// Off by default, so rows are opaque in the frame that adds them; on, it
+    /// restores the old behaviour on the same build for an A/B recording.
+    var rowInsertFade: () -> Bool = { false }
+    /// M-807: write a `row_fade` record of inserted rows' alpha after each
+    /// update that grew the list (`RowFadeProbe`). Independent of `Trace`.
+    var rowFadeProbe: () -> Bool = { false }
 
     static var standard: PickerSettings {
-        PickerSettings(traceEnabled: { UserDefaults.standard.bool(forKey: "Trace") })
+        PickerSettings(traceEnabled: { UserDefaults.standard.bool(forKey: "Trace") },
+                       rowInsertFade: { UserDefaults.standard.bool(forKey: "RowInsertFade") },
+                       rowFadeProbe: { UserDefaults.standard.bool(forKey: "RowFadeProbe") })
     }
 
     /// Benchmark, capture and fixture runs never trace.
@@ -100,7 +109,7 @@ final class KeyAgeReader {
 }
 
 /// The picker's one trace file, shared by every picker process and event kind
-/// (`open`, `prewarm` and `switch`; `row_fade` later). Each record is a
+/// (`open`, `prewarm`, `switch` and `row_fade`). Each record is a
 /// single `write(2)` of a whole line on a freshly opened O_APPEND descriptor,
 /// so a record always lands in the current file even after another process
 /// rotated it. Past 4 MiB the file becomes `picker-trace.1.jsonl` under a lock.
@@ -185,6 +194,8 @@ final class PickerTraceLog {
         case let object as [String: Any]:
             let fields = object.keys.sorted().map { ($0, object[$0]) }
             return line(fields).flatMap { String(data: $0.dropLast(), encoding: .utf8) } ?? "null"
+        case let array as [Any]:
+            return "[" + array.map { Self.value($0) }.joined(separator: ",") + "]"
         default:
             return "null"
         }
@@ -312,6 +323,103 @@ final class PickerSwitchTracer {
         }
         record.values["timing_ms"] = (reply["timing_ms"] as? [String: Any]).map(PickerOpenTracer.helperStages)
         shared.log.append(Self.keys.map { ($0, record.values[$0]) })
+    }
+}
+
+/// M-807's alpha probe (`defaults write dev.interdimux.picker RowFadeProbe
+/// -bool YES`). After a table update that grew the list, it samples the first
+/// inserted row view's `alphaValue` and its layer's presentation opacity, and
+/// the same two values of one row view that was already there, as a control:
+/// at the first commit after the update (`ms` 0, the first frame submitted),
+/// then 16, 33, 100 and 250 ms after the update. `at_ms` is when each sample
+/// ran, since a busy main thread delays it; `null` means no such row view (or
+/// no presentation layer) existed then. `visible` says whether the panel was
+/// ordered in and not hidden by alpha at the first sample taken: a prewarm or
+/// late rows after a dismissal update a hidden panel, where AppKit's fade
+/// never advances. One `row_fade` record in the open trace's file, with
+/// counts and alphas only.
+final class PickerRowFadeProbe {
+    static let keys = ["v", "event", "t", "build", "fade", "visible", "inserted", "existing", "samples"]
+    static let sampleKeys: Set<String> = ["ms", "at_ms", "alpha", "opacity", "control_alpha", "control_opacity"]
+    static let delaysMS = [16, 33, 100, 250]
+
+    private weak var table: NSTableView?
+    private weak var insertedRow: NSTableRowView?
+    private weak var controlRow: NSTableRowView?
+    private let existing: Int
+    private let startedAt: TimeInterval
+    private let uptime: () -> TimeInterval
+    private let write: ([(String, Any?)]) -> Void
+    private var values: [String: Any]
+    private var samples: [Int: [String: Any]] = [:]
+    private var written = false
+
+    private init(table: NSTableView, existing: Int, fade: Bool, build: String?,
+                 uptime: @escaping () -> TimeInterval, write: @escaping ([(String, Any?)]) -> Void) {
+        self.table = table
+        self.existing = existing
+        self.uptime = uptime
+        self.write = write
+        startedAt = uptime()
+        values = ["v": 1, "event": "row_fade", "t": PickerOpenTracer.timestamp(Date()), "fade": fade,
+                  "inserted": max(0, table.numberOfRows - existing), "existing": existing]
+        values["build"] = build
+    }
+
+    /// Call right after the update that grew `table` from `existing` rows.
+    /// The samples hold the probe until the last one writes the record.
+    static func start(table: NSTableView, existing: Int, fade: Bool, tracer: PickerOpenTracer) {
+        let log = tracer.log
+        let probe = PickerRowFadeProbe(table: table, existing: existing, fade: fade, build: tracer.build,
+                                       uptime: tracer.uptime, write: { log.append($0) })
+        // The update has already made row views for the visible rows; follow
+        // those. Rows without one yet are picked at the first sample that finds one.
+        probe.resolveRows()
+        PickerCommitObserver.next { probe.sample(0) }
+        for delay in delaysMS {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay)) { probe.sample(delay) }
+        }
+    }
+
+    private func sample(_ ms: Int) {
+        guard !written else { return }
+        resolveRows()
+        if values["visible"] == nil { values["visible"] = Self.panelVisible(table?.window) }
+        func alpha(_ view: NSView?) -> Any { view.map { PickerOpenTracer.round(Double($0.alphaValue), 3) } ?? NSNull() }
+        func opacity(_ view: NSView?) -> Any {
+            view?.layer?.presentation().map { PickerOpenTracer.round(Double($0.opacity), 3) } ?? NSNull()
+        }
+        samples[ms] = ["ms": ms, "at_ms": PickerOpenTracer.round((uptime() - startedAt) * 1000),
+                       "alpha": alpha(insertedRow), "opacity": opacity(insertedRow),
+                       "control_alpha": alpha(controlRow), "control_opacity": opacity(controlRow)]
+        // The last delay writes, even if a busy run loop skipped the commit sample.
+        guard ms == Self.delaysMS.last else { return }
+        written = true
+        values["samples"] = samples.keys.sorted().compactMap { samples[$0] }
+        write(Self.keys.map { ($0, values[$0]) })
+    }
+
+    /// Ordered in and not hidden by alpha (a switch hides the panel that way).
+    /// `isVisible` changes at the order-front itself; `occlusionState` comes
+    /// later from the window server, so it could still say hidden at the
+    /// first commit of an open, and is not used.
+    static func panelVisible(_ window: NSWindow?) -> Bool {
+        guard let window else { return false }
+        return window.isVisible && window.alphaValue > 0
+    }
+
+    /// The lowest inserted row and the lowest kept row that have row views.
+    private func resolveRows() {
+        guard let table, insertedRow == nil || controlRow == nil else { return }
+        let count = table.numberOfRows
+        var inserted: (row: Int, view: NSTableRowView)?
+        var control: (row: Int, view: NSTableRowView)?
+        table.enumerateAvailableRowViews { view, row in
+            if row >= existing, row < count, row < inserted?.row ?? Int.max { inserted = (row, view) }
+            if row < existing, row < count, row < control?.row ?? Int.max { control = (row, view) }
+        }
+        if insertedRow == nil { insertedRow = inserted?.view }
+        if controlRow == nil { controlRow = control?.view }
     }
 }
 

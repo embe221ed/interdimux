@@ -266,6 +266,7 @@ struct OpeningTests {
         try openTrace()
         try socketTriggers()
         try prewarmChecks()
+        try rowInsertFade()
         try previewHandoff()
         try lazyProjectSearch()
         try remoteSessions()
@@ -786,10 +787,15 @@ struct OpeningTests {
                   && warm.openingServer == nil && warm.openingItems.map(\.id) == ids && warm.openingTree.count == ids.count
                   && warm.openingTotal == ids.count && warm.dashboardSummary.sessions == 2,
                   "The prewarm reply did not fill the opening cache")
-        var rowViews = 0
-        warm.content.table.enumerateAvailableRowViews { _, _ in rowViews += 1 }
+        var rowViews = 0, transparentRows = 0
+        warm.content.table.enumerateAvailableRowViews { view, _ in
+            rowViews += 1
+            if view.alphaValue < 1 { transparentRows += 1 }
+        }
         try check(warm.content.table.numberOfRows == warm.openingItems.count && rowViews > 0,
                   "The prewarm built no table rows or row views: \(warm.content.table.numberOfRows) rows, \(rowViews) views")
+        // M-807: AppKit's default insert would leave them at alpha 0 in the hidden panel.
+        try check(transparentRows == 0, "The prewarm built \(transparentRows) transparent row views")
         try check(testPanelPresentations == presented && !warm.panel.isVisible && !warm.loading
                   && warm.content.status.stringValue == statusBefore, "The prewarm reply touched the panel")
         var trace = records(warm, 1)
@@ -981,6 +987,216 @@ struct OpeningTests {
         try check(signalTerminations == 1, "SIGTERM must quit through terminateApp, once: \(signalTerminations)")
         try screens.verify()
         print("Prewarm checks passed: --prewarm prewarms at once and schedules no timer, other launches schedule it, automation runs ignore a prewarm, one preview_only open with an empty context, nothing shown or armed, repeated prewarm by call/socket/URL and launch timer are no-ops, cache and row views built offscreen, prewarm record and privacy, first press shows cached rows traced as prewarmed, another client or an older helper reuses nothing, silent error and helper loss, a press during the collection stops the helper once, Cmd+Q hides picker and dashboard, Cmd+K's Quit ends the process even while rows arrive, row menus offer no Quit, a hidden app is unhidden before the panel shows, SIGTERM quits through terminateApp")
+    }
+
+    /// M-807: an update that changes the row count runs without AppKit's row
+    /// fade. Inserted rows are opaque at once, removed row views go at once,
+    /// and rows already present keep their row views and opacity. The panel
+    /// is never ordered in, as for the prewarm (M-809), which is where AppKit's
+    /// default path leaves inserted rows transparent. RowInsertFade must reach
+    /// the table update as `fade`; what AppKit then does with it is printed,
+    /// not checked, since offscreen fade timing is unreliable.
+    private static func rowInsertFade() throws {
+        var template = Array("/tmp/imux-row-fade-XXXXXX".utf8CString)
+        guard let made = mkdtemp(&template) else { throw TestFailure(description: "Cannot create a trace directory") }
+        let root = URL(fileURLWithPath: String(cString: made), isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var pickers: [PickerApplication] = []
+        defer { for picker in pickers { picker.panel.orderOut(nil); picker.panel.close() } }
+        let build = "20261123T120000Z"
+        // The `fade` each picker's count changes passed to the table update.
+        var updates: [ObjectIdentifier: [Bool]] = [:]
+        func makePicker(_ name: String, fade: Bool = false, probe: Bool = false) -> PickerApplication {
+            let picker = PickerApplication()
+            picker.settings.rowInsertFade = { fade }
+            picker.settings.rowFadeProbe = { probe }
+            let id = ObjectIdentifier(picker), real = picker.noteRowCountChange
+            picker.noteRowCountChange = { table, fade in
+                updates[id, default: []].append(fade)
+                real(table, fade)
+            }
+            picker.trace.log = PickerTraceLog(directory: root.appendingPathComponent(name))
+            picker.trace.build = build
+            picker.setupPanel()
+            picker.panel.isReleasedWhenClosed = false
+            pickers.append(picker)
+            return picker
+        }
+        // A new query per reply, as typing and deleting query text do.
+        func deliver(_ picker: PickerApplication, _ count: Int, query: String) {
+            if picker.content.search.stringValue != query {
+                picker.content.search.stringValue = query
+                picker.query()
+            }
+            let rows = (0..<count).map { ["id": "session:secret-\($0)", "kind": "session",
+                                          "title": "Secret \($0)", "path": "/Users/secret/\($0)"] }
+            picker.receive(["id": picker.pending, "type": "results", "rows": rows, "query": query,
+                            "matched": count, "total": count, "shown_matches": count])
+            picker.content.layoutSubtreeIfNeeded()
+        }
+        func rowViews(_ picker: PickerApplication) -> [Int: NSTableRowView] {
+            var views: [Int: NSTableRowView] = [:]
+            picker.content.table.enumerateAvailableRowViews { view, row in views[row] = view }
+            return views
+        }
+        // Row views still in the table, including any AppKit keeps to fade out.
+        func attachedRowViews(_ picker: PickerApplication) -> Int {
+            picker.content.table.subviews.filter { $0 is NSTableRowView && !$0.isHidden }.count
+        }
+        func spin(_ seconds: TimeInterval) { RunLoop.current.run(until: Date(timeIntervalSinceNow: seconds)) }
+
+        // The fixed path, the default.
+        let picker = makePicker("fixed")
+        try check(!PickerSettings().rowInsertFade() && !PickerSettings().rowFadeProbe(),
+                  "The row fade or its probe is on by default")
+        picker.open(context: ["client_id": "client:one"])
+        deliver(picker, 6, query: "")
+        let first = rowViews(picker)
+        try check(picker.content.table.numberOfRows == 6 && first.count == 6 && first.values.allSatisfy { $0.alphaValue == 1 },
+                  "The first rows were not opaque at once: \(first.mapValues(\.alphaValue))")
+        deliver(picker, 46, query: "secret")
+        var grown = rowViews(picker)
+        let inserted = grown.filter { $0.key >= 6 }
+        try check(picker.content.table.numberOfRows == 46 && inserted.count > 0
+                  && grown.values.allSatisfy { $0.alphaValue == 1 },
+                  "Rows inserted by a 6 → 46 update were not opaque at once: \(grown.mapValues(\.alphaValue))")
+        try check(first.allSatisfy { grown[$0.key] === $0.value && $0.value.alphaValue == 1 },
+                  "Rows present before the update lost their row views or their opacity")
+        spin(0.05)
+        grown = rowViews(picker)
+        try check(grown.values.allSatisfy { $0.alphaValue == 1 } && first.values.allSatisfy { $0.alphaValue == 1 },
+                  "A row's opacity changed after the update: \(grown.mapValues(\.alphaValue))")
+        deliver(picker, 3, query: "secret 1")
+        let shrunk = rowViews(picker)
+        try check(picker.content.table.numberOfRows == 3 && picker.items.count == 3
+                  && Set(shrunk.keys) == [0, 1, 2] && attachedRowViews(picker) == 3
+                  && shrunk.values.allSatisfy { $0.alphaValue == 1 },
+                  "Removed rows stayed in the table: \(attachedRowViews(picker)) row views for 3 rows")
+        try check(updates[ObjectIdentifier(picker)] == [false, false, false],
+                  "The default count changes did not take the path without the fade: \(updates[ObjectIdentifier(picker)] ?? [])")
+
+        // RowInsertFade restores AppKit's fade: every count change, growing or
+        // shrinking, takes the plain noteNumberOfRowsChanged path. What AppKit
+        // does with it is informational: it documents the behaviour the
+        // default removes, and is not reliable offscreen.
+        let faded = makePicker("fade", fade: true)
+        faded.open(context: ["client_id": "client:one"])
+        deliver(faded, 6, query: "")
+        deliver(faded, 46, query: "secret")
+        let fadedInserted = rowViews(faded).filter { $0.key >= 6 }.values
+        let transparent = fadedInserted.filter { $0.alphaValue < 1 }.count
+        deliver(faded, 3, query: "secret 1")
+        let lingering = attachedRowViews(faded) - rowViews(faded).count
+        try check(updates[ObjectIdentifier(faded)] == [true, true, true],
+                  "RowInsertFade did not reach the table update: \(updates[ObjectIdentifier(faded)] ?? [])")
+        print("Row fade (informational): with RowInsertFade, \(transparent) of \(fadedInserted.count) inserted row views below alpha 1 at once, \(lingering) removed row views kept after shrinking")
+
+        // The probe: one row_fade record per update that grew the list.
+        func records(_ picker: PickerApplication, _ count: Int) -> (raw: String, parsed: [[String: Any]]) {
+            var text = ""
+            var parsed: [[String: Any]] = []
+            let end = Date().addingTimeInterval(3)
+            repeat {
+                spin(0.02)
+                picker.trace.log.drain()
+                text = (try? String(contentsOf: picker.trace.log.currentFile, encoding: .utf8)) ?? ""
+                parsed = text.split(separator: "\n").map { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] ?? [:] }
+            } while parsed.count < count && Date() < end
+            return (text, parsed)
+        }
+        func samples(_ record: [String: Any]) -> [[String: Any]] { record["samples"] as? [[String: Any]] ?? [] }
+        func values(_ samples: [[String: Any]], _ key: String) -> [Double?] {
+            samples.map { ($0[key] as? NSNumber)?.doubleValue }
+        }
+        let probed = makePicker("probe", probe: true)
+        probed.open(context: ["client_id": "client:one"])
+        deliver(probed, 6, query: "")
+        spin(0.3)
+        deliver(probed, 46, query: "secret")
+        // Mark the first inserted row, so the record shows which row was
+        // sampled: the fixed path never animates, so the mark stays.
+        let marked = rowViews(probed)[6]
+        try check(marked != nil, "The 6 → 46 update made no row view for row 6")
+        marked?.alphaValue = 0.25
+        spin(0.3)
+        // Neither a shrink nor an unchanged count writes a record.
+        deliver(probed, 3, query: "secret 1")
+        deliver(probed, 3, query: "secret 2")
+        spin(0.3)
+        let probe = records(probed, 2)
+        try check(probe.parsed.count == 2, "Expected one row_fade record per growing update: \(probe.raw)")
+        for record in probe.parsed {
+            // The test panel is never ordered in, as for a prewarm.
+            try check(Set(record.keys) == Set(PickerRowFadeProbe.keys) && record["v"] as? Int == 1
+                      && record["event"] as? String == "row_fade" && record["build"] as? String == build
+                      && record["fade"] as? Bool == false && record["visible"] as? Bool == false
+                      && (record["t"] as? String)?.hasSuffix("Z") == true,
+                      "A row_fade record lost its fields: \(record)")
+            let taken = samples(record)
+            try check(taken.map { ($0["ms"] as? NSNumber)?.intValue } == [0, 16, 33, 100, 250]
+                      && taken.allSatisfy { Set($0.keys) == PickerRowFadeProbe.sampleKeys },
+                      "A row_fade record has the wrong samples: \(taken)")
+            let at = values(taken, "at_ms").compactMap { $0 }
+            // Within rounding: a dispatch timer never fires before its deadline.
+            try check(at.count == 5 && zip(at.dropFirst(), [16.0, 33, 100, 250]).allSatisfy { $0 >= $1 - 0.5 },
+                      "A sample ran before its delay: \(at)")
+        }
+        let opening = probe.parsed[0], growth = probe.parsed[1]
+        try check((opening["inserted"] as? Int, opening["existing"] as? Int) == (6, 0)
+                  && samples(opening).allSatisfy { $0["control_alpha"] is NSNull && $0["control_opacity"] is NSNull },
+                  "The first rows' record is wrong (no row was there to compare): \(opening)")
+        try check(values(samples(opening), "alpha").allSatisfy { $0 == 1 }
+                  && values(samples(opening), "opacity").allSatisfy { $0 == 1 },
+                  "The probe saw a first row below full opacity on the fixed path: \(opening)")
+        // Row 6 carries the mark, the kept row 0 does not: the probe followed
+        // the first inserted row and a kept one, and read both values of each.
+        try check((growth["inserted"] as? Int, growth["existing"] as? Int) == (40, 6)
+                  && values(samples(growth), "alpha").allSatisfy { $0 == 0.25 }
+                  && values(samples(growth), "opacity").allSatisfy { $0 == 0.25 }
+                  && values(samples(growth), "control_alpha").allSatisfy { $0 == 1 }
+                  && values(samples(growth), "control_opacity").allSatisfy { $0 == 1 },
+                  "The probe did not sample the first inserted row and a kept one: \(growth)")
+        // The panel state the record reports, for a shown window and a hidden one.
+        final class ShownWindow: NSWindow { override var isVisible: Bool { true } }
+        let shown = ShownWindow(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10), styleMask: .borderless,
+                                backing: .buffered, defer: true)
+        shown.isReleasedWhenClosed = false
+        defer { shown.close() }
+        let hidden = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 10, height: 10), styleMask: .borderless,
+                              backing: .buffered, defer: true)
+        hidden.isReleasedWhenClosed = false
+        defer { hidden.close() }
+        let shownVisible = PickerRowFadeProbe.panelVisible(shown)
+        shown.alphaValue = 0
+        try check(shownVisible && !PickerRowFadeProbe.panelVisible(shown) && !PickerRowFadeProbe.panelVisible(hidden)
+                  && !PickerRowFadeProbe.panelVisible(nil),
+                  "The probe misreports whether the panel was visible")
+        try check(!probe.raw.contains("secret") && !probe.raw.contains("Secret") && !probe.raw.contains("client:one"),
+                  "A row_fade record holds row content or a client id: \(probe.raw)")
+
+        // The probe records which path ran; the fade's alphas are informational.
+        let probedFade = makePicker("probe-fade", fade: true, probe: true)
+        probedFade.open(context: ["client_id": "client:one"])
+        deliver(probedFade, 6, query: "")
+        deliver(probedFade, 46, query: "secret")
+        spin(0.4)
+        let fadeProbe = records(probedFade, 2)
+        try check(fadeProbe.parsed.count == 2
+                  && fadeProbe.parsed.allSatisfy { $0["fade"] as? Bool == true && $0["visible"] as? Bool == false },
+                  "The probe did not record RowInsertFade: \(fadeProbe.raw)")
+        print("Row fade (informational): probe alphas with RowInsertFade:",
+              values(samples(fadeProbe.parsed[1]), "alpha").map { $0.map { String($0) } ?? "null" }.joined(separator: " "))
+
+        // No probe without its flag: nothing is written at all.
+        let quiet = makePicker("quiet")
+        quiet.open(context: ["client_id": "client:one"])
+        deliver(quiet, 6, query: "")
+        deliver(quiet, 46, query: "secret")
+        spin(0.3)
+        quiet.trace.log.drain()
+        try check(!FileManager.default.fileExists(atPath: quiet.trace.log.directory.path),
+                  "The row fade probe wrote without its flag")
+        print("Row fade checks passed: inserted rows opaque at once (0 → 6, 6 → 46), kept row views and opacity, removed rows gone at once, count changes take the path without the fade by default and the fade path with RowInsertFade, one row_fade probe record per growing update with five samples of the first inserted row and a kept row (alpha and opacity), hidden panel recorded as not visible, no row content, nothing without the flag")
     }
 
     /// M-805: the socket transport reaches the same open() as the Apple
