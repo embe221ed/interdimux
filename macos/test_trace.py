@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Check the trace dump against synthetic trace files; never reads the real log."""
+import importlib.util
+import io
+import json
+from contextlib import redirect_stdout
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).resolve().parent / "trace.py"
+spec = importlib.util.spec_from_file_location("picker_trace", SCRIPT)
+trace = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(trace)
+
+OLD, NEW = "20261124T091000Z", "20261125T080000Z"
+
+
+def record(second, build=NEW, **fields):
+    base = {"v": 1, "event": "open", "t": f"2026-11-25T08:{second // 60:02d}:{second % 60:02d}.000Z", "build": build,
+            "surface": "picker", "transport": "apple_event", "origin": "key", "press": f"abc-{second}",
+            "process_state": "warm", "key_age_ms": 60.0, "key_age_note": None, "key_read_lag_ms": 0.01,
+            "open_ms": 3.0, "frame_ms": 9.0, "panel_key": True, "cached_rows": True,
+            "round_trip_ms": 76.0, "rx_ms": 75.0, "queued_ms": 1.0, "helper_elapsed_ms": 70.0,
+            "helper": {"client_snapshot": 68.0, "open": 69.0, "total": 70.0, "helper_first_open": False},
+            "reply_bytes": 17000, "row_count": 34, "rows_changed": False, "rows_ms": 84.0, "outcome": "rows"}
+    base.update(fields)
+    return base
+
+
+class TraceDumpTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(tempfile.mkdtemp(prefix="imux-trace-dump-"))
+
+    def tearDown(self):
+        for path in self.directory.iterdir():
+            path.unlink()
+        self.directory.rmdir()
+
+    def write(self, name, lines):
+        (self.directory / name).write_text("".join(
+            (line if isinstance(line, str) else json.dumps(line)) + "\n" for line in lines))
+
+    def dump(self, *arguments):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(trace.main(["--dir", str(self.directory), *arguments]), 0)
+        return output.getvalue()
+
+    def fixture(self):
+        # The rotated file holds the older build; one of its records is newer
+        # than a current-file record, so ordering must follow `t`, not files.
+        self.write("picker-trace.1.jsonl", [
+            record(1, OLD, process_state="cold", key_age_ms=None, key_age_note="over_2s", frame_ms=40.0,
+                   cached_rows=False, rows_changed=True, helper={"client_snapshot": 90.0, "open": 91.0, "total": 91.0}),
+            record(2, OLD, round_trip_ms=80.0, rx_ms=78.0, queued_ms=2.0, helper_elapsed_ms=74.0),
+            "not json",
+            "{\"v\":1,\"event\":\"open\"",
+            "[1, 2]",
+            record(20, OLD, panel_key=False),
+        ])
+        self.write("picker-trace.jsonl", [
+            record(10, process_state="cold", transport="socket", outcome="busy", open_ms=None, frame_ms=None,
+                   cached_rows=None, round_trip_ms=None, rx_ms=None, queued_ms=None, helper_elapsed_ms=None,
+                   helper=None, reply_bytes=None, row_count=None, rows_changed=None, rows_ms=None),
+            {"v": 2, "event": "open", "t": "2026-11-25T08:00:11.000Z"},
+            {"v": 1, "event": "prewarm", "t": "2026-11-25T08:00:12.000Z", "prewarm_ms": 5.0},
+            # Missing fields entirely, and a non-numeric value where a number belongs.
+            {"v": 1, "event": "open", "t": "2026-11-25T08:00:30.000Z", "build": NEW, "outcome": "error",
+             "frame_ms": "fast", "lua_ms": True},
+            record(40, key_age_ms=None, key_age_note="origin", origin="cli", lua_ms=0.84, rows_changed=True),
+            record(50, frame_ms=12.0, rows_ms=100.0),
+        ])
+
+    def test_summary_orders_files_by_time_and_skips_malformed_lines(self):
+        self.fixture()
+        records = trace.read_records(self.directory)
+        self.assertEqual([item.get("press", "no press") for item in records],
+                         ["abc-1", "abc-2", "abc-10", "abc-20", "no press", "abc-40", "abc-50"])
+        result = json.loads(self.dump("--json"))
+        self.assertEqual(result["records"], 7)
+        self.assertEqual(result["builds"], [OLD, NEW])
+        overall = result["all"]
+        self.assertEqual(overall["counts"]["outcome"], {"busy": 1, "error": 1, "rows": 5})
+        self.assertEqual((overall["counts"]["cached_rows"], overall["counts"]["rows_changed"],
+                          overall["counts"]["panel_key_false"]), (4, 2, 1))
+        stages = overall["stages"]
+        # Key age keeps only stored values: two records have null key ages.
+        self.assertEqual(stages["key_age_ms"], {"n": 4, "p50": 60.0, "p95": 60.0})
+        # frame_ms samples 40, 9, 9, 9, 12 (the string is skipped): nearest rank.
+        self.assertEqual(stages["frame_ms"], {"n": 5, "p50": 9.0, "p95": 40.0})
+        self.assertEqual(stages["lua_ms"], {"n": 1, "p50": 0.84, "p95": 0.84})
+        # Derived: round trip - queued - helper elapsed, and round trip - rx.
+        self.assertEqual(stages["transport_ms"]["n"], 5)
+        self.assertEqual(stages["transport_ms"]["p50"], 5.0)
+        self.assertEqual(stages["parse_hop_ms"], {"n": 5, "p50": 1.0, "p95": 2.0})
+        self.assertEqual((stages["reply_bytes"]["n"], stages["row_count"]["p50"]), (5, 34))
+        # Two builds: helper.total is not compared across them; helper.open is per build.
+        self.assertNotIn("helper.total", stages)
+        self.assertNotIn("helper.helper_first_open", stages)
+        self.assertEqual(stages["helper.open"]["n"], 5)
+        self.assertEqual(result["helper_open_by_build"][OLD], {"n": 3, "p50": 69.0, "p95": 91.0})
+        self.assertEqual(result["helper_open_by_build"][NEW], {"n": 2, "p50": 69.0, "p95": 69.0})
+        groups = {(group["process_state"], group["transport"], group["build"]): group for group in result["groups"]}
+        self.assertEqual(set(groups), {("cold", "apple_event", OLD), ("warm", "apple_event", OLD),
+                                       ("cold", "socket", NEW), ("unknown", "unknown", NEW),
+                                       ("warm", "apple_event", NEW)})
+        self.assertEqual(groups[("cold", "socket", NEW)]["counts"]["outcome"], {"busy": 1})
+        self.assertEqual(groups[("cold", "apple_event", OLD)]["stages"]["helper.total"]["p50"], 91.0)
+        self.assertEqual(list(stages)[:3], ["key_age_ms", "key_read_lag_ms", "lua_ms"])
+
+    def test_last_keeps_the_newest_records_and_one_build_keeps_total(self):
+        self.fixture()
+        result = json.loads(self.dump("--json", "--last", "2"))
+        self.assertEqual(result["records"], 2)
+        self.assertEqual(result["builds"], [NEW])
+        self.assertIn("helper.total", result["all"]["stages"])
+        self.assertNotIn("helper_open_by_build", result)
+        self.assertEqual(result["all"]["stages"]["rows_ms"], {"n": 2, "p50": 84.0, "p95": 100.0})
+
+    def test_fewer_than_requested_and_other_events(self):
+        self.write("picker-trace.jsonl", [record(5), {"v": 1, "event": "prewarm", "t": "x", "prewarm_ms": 5.0}])
+        self.assertEqual(json.loads(self.dump("--json"))["records"], 1)
+        prewarm = json.loads(self.dump("--json", "--event", "prewarm"))
+        self.assertEqual(prewarm["all"]["stages"], {"prewarm_ms": {"n": 1, "p50": 5.0, "p95": 5.0}})
+
+    def test_text_report_and_empty_directory(self):
+        self.assertIn("No records", self.dump())
+        self.fixture()
+        text = self.dump()
+        self.assertIn("7 records", text)
+        self.assertIn("helper.total is left out across builds", text)
+        self.assertIn("cold · socket · " + NEW + " (n=1)", text)
+        self.assertIn("outcomes: busy=1 error=1 rows=5", text)
+        # The command line works with the standard library alone.
+        completed = subprocess.run([sys.executable, "-I", str(SCRIPT), "--dir", str(self.directory), "--last", "200"],
+                                   capture_output=True, text=True, check=True)
+        self.assertIn("All records (n=7)", completed.stdout)
+
+    def test_percentile_is_nearest_rank(self):
+        values = list(range(1, 21))
+        self.assertEqual((trace.percentile(values, 50), trace.percentile(values, 95)), (10, 19))
+        self.assertEqual((trace.percentile([7], 50), trace.percentile([7], 95)), (7, 7))
+
+
+if __name__ == "__main__":
+    unittest.main()

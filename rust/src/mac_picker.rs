@@ -437,6 +437,8 @@ struct Picker {
     create_generation: u64,
     pending_create: Option<(String, String)>,
     open_timing_ms: Value,
+    // True until this process has served its first successful open (cold helper).
+    first_open: bool,
     dashboard: Value,
     terminal_tools_available: bool,
     action_filter: String,
@@ -495,6 +497,7 @@ impl Picker {
             create_generation: 0,
             pending_create: None,
             open_timing_ms: json!({}),
+            first_open: true,
             dashboard: dashboard::counts(&[], 0),
             terminal_tools_available: false,
             action_filter: String::new(),
@@ -604,7 +607,9 @@ impl Picker {
             self.prefill_clients();
         }
         self.opened = true;
-        self.open_timing_ms["total"] = json!(millis(started));
+        // Time inside open() only. `total` is stamped after the results are
+        // built (handle), so compare `open` across builds, not `total`.
+        self.open_timing_ms["open"] = json!(millis(started));
         Ok(())
     }
 
@@ -1122,8 +1127,18 @@ impl Picker {
             .as_str()
             .ok_or("Request type must be a string")?;
         if operation == "open" {
+            // Only an open that succeeds is served: after a failed first open
+            // (Rex unreachable, no app client yet) the next one is still cold.
+            let first_open = self.first_open;
             self.open(request)?;
-            return self.results(id, started);
+            self.first_open = false;
+            self.open_timing_ms["helper_first_open"] = json!(first_open);
+            let mut response = self.results(id, started)?;
+            // Covers results building too, unlike `open` (M-802, M-728).
+            let total = json!(millis(started));
+            self.open_timing_ms["total"] = total.clone();
+            response["open_timing_ms"]["total"] = total;
+            return Ok(response);
         }
         if operation == "open_preview" {
             // The capture worker has a separate Rex connection. Validate its
@@ -1660,6 +1675,30 @@ fn millis(started: Instant) -> f64 {
     started.elapsed().as_secs_f64() * 1000.0
 }
 
+/// CLOCK_UPTIME_RAW in nanoseconds: the clock the app stamps `sent_ns` with.
+#[cfg(target_os = "macos")]
+fn uptime_ns() -> Option<u64> {
+    const CLOCK_UPTIME_RAW: u32 = 8;
+    extern "C" {
+        fn clock_gettime_nsec_np(clock_id: u32) -> u64;
+    }
+    // SAFETY: a pure libc clock read; it returns 0 only for an invalid id.
+    Some(unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }).filter(|&now| now > 0)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn uptime_ns() -> Option<u64> {
+    None
+}
+
+/// How long a request waited between the app's write and this read, in ms
+/// rounded to 0.01. Omitted without a `sent_ns`, or with one in the future.
+fn queued_ms(request: &Value, received_ns: Option<u64>) -> Option<f64> {
+    let sent = request.get("sent_ns")?.as_u64()?;
+    let waited = received_ns?.checked_sub(sent)?;
+    Some((waited as f64 / 10_000.0).round() / 100.0)
+}
+
 fn snapshot_rows(snapshot: &Snapshot) -> Vec<Candidate> {
     snapshot_rows_timed(snapshot, &mut json!({}))
 }
@@ -2107,6 +2146,7 @@ fn run_protocol(
         let count = bounded
             .read_until(b'\n', &mut line)
             .map_err(|e| format!("Cannot read picker request: {e}"))?;
+        let received_ns = uptime_ns();
         if count == 0 {
             return Ok(());
         }
@@ -2114,7 +2154,13 @@ fn run_protocol(
             json!({"id":null,"type":"error","message":"Picker request exceeds 64 KiB"})
         } else {
             match serde_json::from_slice::<Value>(&line) {
-                Ok(request) => picker.request(&request),
+                Ok(request) => {
+                    let mut response = picker.request(&request);
+                    if let Some(queued) = queued_ms(&request, received_ns) {
+                        response["queued_ms"] = json!(queued);
+                    }
+                    response
+                }
                 Err(error) => {
                     json!({"id":null,"type":"error","message":format!("Invalid request JSON: {error}")})
                 }

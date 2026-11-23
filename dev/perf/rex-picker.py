@@ -60,7 +60,7 @@ def run(helper, fixture, directory, cycles):
     # only. Titles, order, matches, scopes, actions and selected IDs must agree.
     digest = hashlib.sha256()
     for response in [opened, *expected]:
-        for key in ("elapsed_ms", "open_timing_ms"):
+        for key in ("elapsed_ms", "open_timing_ms", "queued_ms"):
             response.pop(key, None)
         digest.update(json.dumps(response, sort_keys=True).encode())
     return {"startup_ms": startup, "samples_ms": samples, "response_digest": digest.hexdigest()}

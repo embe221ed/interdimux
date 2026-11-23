@@ -183,6 +183,7 @@ struct OpeningTests {
     private static func run() throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         NSApp.finishLaunching()
+        try openTrace()
         try previewHandoff()
         try lazyProjectSearch()
         try remoteSessions()
@@ -549,6 +550,462 @@ struct OpeningTests {
                       "\(theme.name): confirmation theme refresh disturbed picker state")
         }
         print("Opening checks passed: lazy project search, unchanged cached frame across shuffled catalogs, previous-session selection, deferred Enter, navigation/typing and controller/sheet themes")
+    }
+
+    // The opt-in open trace (M-802). Every file lives in a private /tmp
+    // directory and every flag comes through injected settings, so nothing
+    // reads or writes the real defaults domain or ~/Library/Logs.
+    private static func openTrace() throws {
+        typealias Age = PickerKeyAge
+        func near(_ value: Double?, _ expected: Double) -> Bool { value.map { abs($0 - expected) < 0.001 } == true }
+        // Key age: kept only for key/palette within 2 s. The read lag is
+        // subtracted, never limited, so slow cold reads keep their value.
+        let kept = Age.evaluate(ageSeconds: 0.080, readLagSeconds: 0.0001, origin: "key")
+        try check(near(kept.ageMS, 79.9) && kept.note == nil, "A fresh hotkey age was not kept")
+        let lagged = Age.evaluate(ageSeconds: 0.160, readLagSeconds: 0.060, origin: "palette")
+        try check(near(lagged.ageMS, 100) && lagged.note == nil && near(lagged.readLagMS, 60),
+                  "A 60 ms read lag with a valid age must be kept")
+        let typed = Age.evaluate(ageSeconds: 0.010, readLagSeconds: 0.020, origin: "key")
+        try check(typed.ageMS == nil && typed.note == "later_key" && near(typed.readLagMS, 20),
+                  "A key-down after the handler must be reported as later_key")
+        try check(Age.evaluate(ageSeconds: 2.5, readLagSeconds: 0, origin: "key").note == "over_2s"
+                  && Age.evaluate(ageSeconds: 2.5, readLagSeconds: 0, origin: "key").ageMS == nil,
+                  "An age above 2 s must be dropped as over_2s")
+        try check(near(Age.evaluate(ageSeconds: 2.0, readLagSeconds: 0, origin: "key").ageMS, 2000),
+                  "Exactly 2 s is still a valid key age")
+        for origin in ["cli", "other", nil] as [String?] {
+            let result = Age.evaluate(ageSeconds: 0.05, readLagSeconds: 0, origin: origin)
+            try check(result.ageMS == nil && result.note == "origin", "Origin \(origin ?? "nil") must not keep a key age")
+        }
+
+        // Telemetry: strict formats, hostile values dropped one by one.
+        func telemetry(_ query: String) -> PickerTriggerTelemetry {
+            PickerTriggerTelemetry(queryItems: URLComponents(string: "interdimux-picker://open?" + query)?.queryItems ?? [])
+        }
+        try check(telemetry("origin=key&press=6741f2a3c-17&lua_ms=0.84")
+                  == PickerTriggerTelemetry(origin: "key", press: "6741f2a3c-17", luaMS: 0.84), "Valid telemetry was dropped")
+        try check(telemetry("origin=other&press=0-0&lua_ms=9999.999999").luaMS == 9999.999999, "Valid bounds were dropped")
+        for hostile in ["origin=KEY", "origin=key%20", "origin=shell", "origin=key&origin=palette", "origin=",
+                        "press=6741F2A3-17", "press=-17", "press=abc-", "press=abc-1-2", "press=ab%2Fc-1",
+                        "press=" + String(repeating: "a", count: 25) + "-1", "press=a-1234567890", "press=a-1&press=a-1",
+                        "lua_ms=-1", "lua_ms=10000", "lua_ms=12345.6", "lua_ms=1e3", "lua_ms=nan", "lua_ms=inf",
+                        "lua_ms=0x10", "lua_ms=1.", "lua_ms=.5", "lua_ms=1.2345678", "lua_ms=%2B1"] {
+            try check(telemetry(hostile) == PickerTriggerTelemetry(), "Hostile telemetry was kept: \(hostile)")
+        }
+
+        var template = Array("/tmp/imux-trace-XXXXXX".utf8CString)
+        guard let made = mkdtemp(&template) else { throw TestFailure(description: "Cannot create a trace directory") }
+        let root = URL(fileURLWithPath: String(cString: made), isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func lines(_ file: URL) -> [String] {
+            ((try? String(contentsOf: file, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+        }
+        func permissions(_ url: URL) -> Int {
+            ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.posixPermissions] as? NSNumber)?.intValue ?? -1
+        }
+
+        // Writer: ordered JSON, whole lines, 0600 files in a 0700 directory,
+        // one rotated file, oversized records dropped.
+        try check(PickerTraceLog.line([("a", 1), ("b", 2.5), ("c", true), ("d", nil), ("e", "q\"/x"),
+                                       ("f", ["z": 1, "a": false] as [String: Any]), ("g", Double.nan)])
+                  == Data("{\"a\":1,\"b\":2.5,\"c\":true,\"d\":null,\"e\":\"q\\\"/x\",\"f\":{\"a\":false,\"z\":1},\"g\":null}\n".utf8),
+                  "Trace lines must keep field order and JSON types")
+        let writer = PickerTraceLog(directory: root.appendingPathComponent("writer"))
+        // About 100 bytes per record: one rotation after 11 of 20 records.
+        writer.rotateBytes = 1000
+        writer.append([("v", 1), ("blob", String(repeating: "x", count: 5000))])
+        func probe(_ range: Range<Int>) {
+            for index in range { writer.append([("v", 1), ("event", "probe"), ("n", index), ("pad", String(repeating: "p", count: 60))]) }
+            writer.drain()
+        }
+        func numbers(_ file: URL) -> [Int] {
+            lines(file).compactMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] }
+                .compactMap { ($0["n"] as? NSNumber)?.intValue }
+        }
+        probe(0..<20)
+        let rotated = numbers(writer.rotatedFile), current = numbers(writer.currentFile)
+        try check(rotated == Array(0..<11) && current == Array(11..<20),
+                  "Rotation lost, split or duplicated records: \(rotated) \(current)")
+        try check(!(lines(writer.rotatedFile) + lines(writer.currentFile)).contains { $0.contains("blob") },
+                  "A record over 4 KiB was written")
+        try check(permissions(writer.directory) == 0o700 && permissions(writer.currentFile) == 0o600
+                  && permissions(writer.rotatedFile) == 0o600, "Trace files must be private to the user")
+        // A second rotation replaces the older file; the newest records stay.
+        probe(20..<22)
+        try check(numbers(writer.rotatedFile) == Array(11..<22) && numbers(writer.currentFile).isEmpty,
+                  "A second rotation must replace the older file")
+
+        // build.sh writes `date -u +%Y%m%dT%H%M%SZ`; anything else is no build id.
+        try check(PickerOpenTracer.validBuild("20261123T092530Z")
+                  && !["", "2026-11-23", "20261123T092530", "20261123x092530Z", "20261123T09253aZ", "/Users/x/build"]
+                    .contains(where: PickerOpenTracer.validBuild), "Build ids must be UTC stamps only")
+        // The production wiring: off until the app installs `.standard`, and
+        // benchmark, capture and fixture runs never install it.
+        try check(PickerSettings().traceEnabled() == false, "Tracing must be off by default")
+        try check(PickerSettings.allowsTrace(["/Applications/Interdimux Picker.app/Contents/MacOS/Interdimux Picker"])
+                  && PickerSettings.allowsTrace(["picker", "--dashboard"]), "A real launch must allow tracing")
+        for flag in ["--benchmark-output", "--benchmark-open-output", "--capture", "--fixture"] {
+            try check(!PickerSettings.allowsTrace(["picker", flag, "/tmp/x"]), "\(flag) runs must never trace")
+        }
+        func bundle(_ name: String, stamp: Data?) throws -> Bundle {
+            let resources = root.appendingPathComponent("\(name).app/Contents/Resources", isDirectory: true)
+            try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+            if let stamp { try stamp.write(to: resources.appendingPathComponent("build-stamp")) }
+            guard let bundle = Bundle(url: resources.deletingLastPathComponent().deletingLastPathComponent()) else {
+                throw TestFailure(description: "Cannot open the \(name) test bundle")
+            }
+            return bundle
+        }
+        // build.sh writes `date -u +%Y%m%dT%H%M%SZ` plus a newline.
+        let stamped = try bundle("Stamped", stamp: Data("20261123T092530Z\n".utf8))
+        try check(PickerOpenTracer.bundleBuild(stamped) == "20261123T092530Z", "The bundle's build id was not read")
+        for (name, stamp) in [("PathStamp", Data("/Users/secret/build\n".utf8)),
+                              ("LargeStamp", Data(("20261123T092530Z" + String(repeating: " ", count: 64)).utf8)),
+                              ("EmptyStamp", Data()), ("NoStamp", nil)] as [(String, Data?)] {
+            let unstamped = try bundle(name, stamp: stamp)
+            try check(PickerOpenTracer.bundleBuild(unstamped) == nil, "\(name) must give no build id")
+        }
+
+        // Records written by the real controller hooks.
+        let fixedBuild = "20261124T091000Z"
+        var continuous: UInt64 = 1_000_000_000_000
+        final class Signposts {
+            var events: [(name: String, id: UInt64)] = []
+            /// One open's signposts, in order: ids in the order of their Trigger.
+            var opens: [[String]] {
+                events.filter { $0.name == "event Trigger" }.map { trigger in events.filter { $0.id == trigger.id }.map(\.name) }
+            }
+            /// The Trigger comes first, and every interval begun is ended once, after its begin.
+            static func balanced(_ open: [String]) -> Bool {
+                var running: Set<String> = [], begun: Set<String> = []
+                for event in open.dropFirst() {
+                    let name = String(event.split(separator: " ")[1])
+                    if event.hasPrefix("begin ") {
+                        guard begun.insert(name).inserted else { return false }
+                        running.insert(name)
+                    } else if event.hasPrefix("end ") {
+                        guard running.remove(name) != nil else { return false }
+                    } else { return false }
+                }
+                return open.first == "event Trigger" && running.isEmpty
+            }
+        }
+        func makePicker(_ name: String, enabled: Bool = true, warm: Bool = true, panel: Bool = true,
+                        signposts: Signposts = Signposts()) -> PickerApplication {
+            let picker = PickerApplication()
+            picker.settings.traceEnabled = { enabled }
+            picker.trace.log = PickerTraceLog(directory: root.appendingPathComponent(name))
+            picker.trace.keyAge = KeyAgeReader(warm: warm) { 0.500 }
+            picker.trace.build = fixedBuild
+            picker.trace.continuousNow = { continuous }
+            picker.trace.signpostObserver = { signposts.events.append((name: $0, id: $1)) }
+            if panel {
+                picker.setupPanel()
+                picker.panel.isReleasedWhenClosed = false
+            }
+            return picker
+        }
+        let context = "client_id=client%3Asecret&session_id=session%3Aalpha&window_id=window%3Aalpha&block_id=block%3Aalpha"
+        func press(_ picker: PickerApplication, _ telemetry: String, host: String = "open", context supplied: String? = nil) {
+            let event = NSAppleEventDescriptor(eventClass: AEEventClass(kInternetEventClass), eventID: AEEventID(kAEGetURL),
+                                               targetDescriptor: nil, returnID: AEReturnID(kAutoGenerateReturnID),
+                                               transactionID: AETransactionID(kAnyTransactionID))
+            event.setParam(NSAppleEventDescriptor(string: "interdimux-picker://\(host)?\(supplied ?? context)&\(telemetry)"),
+                           forKeyword: keyDirectObject)
+            picker.openURL(event, withReplyEvent: NSAppleEventDescriptor.null())
+        }
+        let rows: [[String: Any]] = [
+            ["id": "session:alpha", "kind": "session", "title": "Secret Alpha", "path": "/Users/secret/alpha", "current": true],
+            ["id": "session:alpha/tab", "kind": "window", "title": "Secret tab", "parent_id": "session:alpha", "path": "/Users/secret/alpha"],
+            ["id": "session:beta", "kind": "session", "title": "Secret Beta", "path": "/Users/secret/beta"],
+        ]
+        func reply(_ picker: PickerApplication, query: String = "", type: String = "results", extra: [[String: Any]] = []) {
+            let rows = rows + extra
+            picker.receive(["id": picker.pending, "type": type, "message": "Secret failure in /Users/secret",
+                            "query": query, "scope": "all", "search_field": "all", "action_filter": "",
+                            "preferred_id": "session:beta", "matched": rows.count, "total": rows.count,
+                            "shown_matches": rows.count, "rows": rows, "dashboard": ["sessions": 2],
+                            "imux_rx_ns": clock_gettime_nsec_np(CLOCK_UPTIME_RAW), "imux_rx_bytes": 1234,
+                            "queued_ms": 0.21, "elapsed_ms": 0.75,
+                            "open_timing_ms": ["client_snapshot": 0.5, "open": 0.7, "total": 0.74,
+                                               "helper_first_open": true, "label": "session:alpha"] as [String: Any]])
+        }
+        func records(_ picker: PickerApplication, _ count: Int) -> (raw: [String], parsed: [[String: Any]]) {
+            // Spin until the commit observers fire, then drain the writer.
+            var raw: [String] = []
+            let end = Date().addingTimeInterval(3)
+            repeat {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+                picker.trace.log.drain()
+                raw = lines(picker.trace.log.currentFile)
+            } while raw.count < count && Date() < end
+            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            picker.trace.log.drain()
+            raw = lines(picker.trace.log.currentFile)
+            return (raw, raw.map { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] ?? [:] })
+        }
+        func number(_ record: [String: Any], _ key: String) -> Double? { (record[key] as? NSNumber)?.doubleValue }
+        func isNull(_ record: [String: Any], _ key: String) -> Bool { record[key] is NSNull }
+        let secrets = ["session:alpha", "session%3Aalpha", "client:secret", "client%3Asecret", "window:alpha",
+                       "block:alpha", "Secret", "/Users/secret", "session:beta", "krootabulon-test",
+                       "session:remote", "session%3Aremote", "window:remote", "block:remote"]
+
+        let signposts = Signposts()
+        let picker = makePicker("picker", signposts: signposts)
+        defer { picker.panel.close() }
+        // A fresh open: every documented key, in order, with outcome rows.
+        press(picker, "origin=key&press=6741f2a3c-1&lua_ms=0.84")
+        reply(picker)
+        var (raw, parsed) = records(picker, 1)
+        try check(parsed.count == 1, "Expected exactly one open record, got \(raw)")
+        let first = parsed[0]
+        try check(Set(first.keys) == Set(PickerOpenTrace.keys), "Open record keys differ: \(first.keys.sorted())")
+        let positions = PickerOpenTrace.keys.compactMap { raw[0].range(of: "\"\($0)\":")?.lowerBound }
+        try check(positions.count == PickerOpenTrace.keys.count && positions == positions.sorted(),
+                  "Open record keys are not in the documented order")
+        try check(number(first, "v") == 1 && first["event"] as? String == "open" && first["build"] as? String == fixedBuild
+                  && (first["t"] as? String)?.hasSuffix("Z") == true && first["surface"] as? String == "picker"
+                  && first["transport"] as? String == "apple_event" && first["origin"] as? String == "key"
+                  && first["press"] as? String == "6741f2a3c-1" && number(first, "lua_ms") == 0.84,
+                  "Trigger fields were not recorded: \(raw[0])")
+        try check(first["process_state"] as? String == "cold" && (number(first, "process_age_ms") ?? 0) > 0
+                  && number(first, "idle_s").map { abs($0 - (number(first, "process_age_ms") ?? 0) / 1000) < 0.2 } == true
+                  && first["long_idle"] as? Bool == false,
+                  "A first trigger must be cold and idle since process start: \(raw[0])")
+        try check((number(first, "key_age_ms") ?? -1) > 0 && (number(first, "key_age_ms") ?? 999) <= 500
+                  && isNull(first, "key_age_note") && (number(first, "key_read_lag_ms") ?? -1) >= 0,
+                  "A warm key read must keep the hotkey age: \(raw[0])")
+        try check((number(first, "open_ms") ?? -1) >= 0 && (number(first, "frame_ms") ?? -1) >= (number(first, "open_ms") ?? 0)
+                  && first["panel_key"] as? Bool == false && first["cached_rows"] as? Bool == false,
+                  "Frame fields were not recorded: \(raw[0])")
+        try check((number(first, "rx_ms") ?? -1) >= 0 && (number(first, "round_trip_ms") ?? -1) >= (number(first, "rx_ms") ?? 0)
+                  && number(first, "queued_ms") == 0.21 && number(first, "helper_elapsed_ms") == 0.75
+                  && number(first, "reply_bytes") == 1234 && number(first, "row_count") == 3,
+                  "Reply fields were not recorded: \(raw[0])")
+        let helper = first["helper"] as? [String: Any] ?? [:]
+        try check(Set(helper.keys) == ["client_snapshot", "open", "total", "helper_first_open"]
+                  && helper["helper_first_open"] as? Bool == true && number(helper, "total") == 0.74,
+                  "Helper stages must keep numbers and booleans only: \(helper)")
+        try check(first["rows_changed"] as? Bool == true && (number(first, "rows_ms") ?? -1) >= (number(first, "open_ms") ?? 0)
+                  && first["outcome"] as? String == "rows", "A fresh open must finish as rows: \(raw[0])")
+
+        // A cached open whose fresh rows equal the cached ones still finishes.
+        continuous += 1_000_000_000
+        press(picker, "origin=palette&press=6741f2a3c-2")
+        try check(picker.openingFrameHadRows, "The cached-open fixture showed no cached rows")
+        reply(picker)
+        (raw, parsed) = records(picker, 2)
+        try check(parsed.count == 2 && parsed[1]["outcome"] as? String == "rows" && parsed[1]["rows_changed"] as? Bool == false
+                  && parsed[1]["cached_rows"] as? Bool == true && parsed[1]["process_state"] as? String == "warm"
+                  && number(parsed[1], "idle_s") == 1 && parsed[1]["long_idle"] as? Bool == false
+                  && parsed[1]["origin"] as? String == "palette" && isNull(parsed[1], "lua_ms"),
+                  "A cached open with identical rows must finish as rows: \(raw)")
+
+        // Dashboard opens finish on the commit after the fresh counts.
+        continuous += 3_700_000_000_000
+        press(picker, "origin=key&press=6741f2a3c-3", host: "dashboard")
+        reply(picker)
+        (raw, parsed) = records(picker, 3)
+        try check(parsed.count == 3 && parsed[2]["surface"] as? String == "dashboard" && parsed[2]["outcome"] as? String == "rows"
+                  && parsed[2]["cached_rows"] as? Bool == false,
+                  "A dashboard open must finish as rows: \(raw)")
+        try check(number(parsed[2], "idle_s") == 3700 && parsed[2]["long_idle"] as? Bool == true,
+                  "An open after an hour of sleep-inclusive idle must be flagged: \(raw)")
+
+        // A refused open is busy and sends nothing.
+        let sentBefore = picker.backend.requests.count
+        picker.activation = 99
+        press(picker, "origin=key&press=6741f2a3c-4")
+        picker.activation = nil
+        (raw, parsed) = records(picker, 4)
+        try check(parsed.count == 4 && parsed[3]["outcome"] as? String == "busy" && picker.backend.requests.count == sentBefore,
+                  "An open refused during an activation must record busy: \(raw)")
+
+        // A second trigger before the reply supersedes the first.
+        press(picker, "origin=key&press=6741f2a3c-5")
+        press(picker, "origin=key&press=6741f2a3c-6")
+        reply(picker)
+        (raw, parsed) = records(picker, 6)
+        try check(parsed.count == 6 && parsed[4]["outcome"] as? String == "superseded" && parsed[4]["press"] as? String == "6741f2a3c-5"
+                  && parsed[5]["outcome"] as? String == "rows" && parsed[5]["press"] as? String == "6741f2a3c-6",
+                  "A superseded open must be recorded once: \(raw)")
+
+        // An open() without a trigger of its own (the benchmark loop) ends the
+        // pending record as superseded and records nothing for itself.
+        press(picker, "origin=key&press=6741f2a3c-60")
+        picker.open(context: ["client_id": "client:secret", "session_id": "session:alpha"])
+        reply(picker)
+        (raw, parsed) = records(picker, 7)
+        try check(parsed.count == 7 && parsed[6]["outcome"] as? String == "superseded"
+                  && parsed[6]["press"] as? String == "6741f2a3c-60" && isNull(parsed[6], "round_trip_ms"),
+                  "A stray open must supersede the pending record without joining it: \(raw)")
+
+        // Losing focus before the reply dismisses; an error reply is an error.
+        press(picker, "origin=key&press=6741f2a3c-7")
+        picker.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: picker.panel))
+        reply(picker)
+        press(picker, "origin=key&press=6741f2a3c-8")
+        reply(picker, type: "error")
+        (raw, parsed) = records(picker, 9)
+        try check(parsed.count == 9 && parsed[7]["outcome"] as? String == "dismissed"
+                  && parsed[8]["outcome"] as? String == "error" && number(parsed[8], "round_trip_ms") != nil,
+                  "Dismissed and error opens must be recorded: \(raw)")
+
+        // Hostile telemetry is dropped and the trigger still opens.
+        let opensBefore = picker.backend.requests.filter { $0.type == "open" }.count
+        press(picker, "origin=evil%26x&press=ZZ-1&lua_ms=-4")
+        reply(picker)
+        (raw, parsed) = records(picker, 10)
+        try check(parsed.count == 10 && picker.backend.requests.filter({ $0.type == "open" }).count == opensBefore + 1
+                  && isNull(parsed[9], "origin") && isNull(parsed[9], "press") && isNull(parsed[9], "lua_ms")
+                  && isNull(parsed[9], "key_age_ms") && parsed[9]["key_age_note"] as? String == "origin"
+                  && parsed[9]["outcome"] as? String == "rows",
+                  "Hostile telemetry must be dropped without refusing the trigger: \(raw)")
+        // An oversized trigger is refused before it opens anything.
+        press(picker, "pad=" + String(repeating: "x", count: 16 * 1024))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        try check(picker.backend.requests.filter({ $0.type == "open" }).count == opensBefore + 1,
+                  "A trigger over 16 KiB must be ignored")
+
+        // Signposts: one Trigger per traced trigger, and every interval begun
+        // is ended exactly once, including on the busy, superseded, dismissed
+        // and error paths that end them early.
+        let opens = signposts.opens
+        try check(opens.count == parsed.count && opens.allSatisfy(Signposts.balanced),
+                  "Signpost intervals were left open or ended twice: \(opens)")
+        let full = ["Handler", "HelperReply", "FirstCommit", "RowsCommit"].flatMap { ["begin \($0)", "end \($0)"] }
+        try check(opens[0].count == 9 && Set(opens[0]) == Set(full + ["event Trigger"]),
+                  "A fresh open must emit all four intervals once: \(opens[0])")
+        try check(opens[3] == ["event Trigger", "begin Handler", "end Handler"], "A busy open must end its Handler only: \(opens[3])")
+
+        // Esc (dismiss) before the reply, then the other two transports.
+        let transports = makePicker("transports")
+        defer { transports.panel.close() }
+        press(transports, "origin=key&press=2-1")
+        // A normal-level panel that is not key takes dismiss()'s handed-off
+        // return, so the test never activates a running Rex app.
+        transports.panel.level = .normal
+        transports.dismiss()
+        reply(transports)
+        _ = transports.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
+        reply(transports)
+        (raw, parsed) = records(transports, 2)
+        try check(parsed.count == 2 && parsed[0]["outcome"] as? String == "dismissed" && isNull(parsed[0], "round_trip_ms")
+                  && isNull(parsed[0], "rows_ms"), "Esc before the reply must record dismissed without reply timings: \(raw)")
+        try check(parsed[1]["transport"] as? String == "reopen" && parsed[1]["surface"] as? String == "picker"
+                  && isNull(parsed[1], "origin") && isNull(parsed[1], "press") && isNull(parsed[1], "key_age_ms")
+                  && parsed[1]["key_age_note"] as? String == "origin" && parsed[1]["outcome"] as? String == "rows",
+                  "A Finder reopen must record its transport: \(raw)")
+        let launch = makePicker("launch")
+        defer { launch.panel.close() }
+        launch.launchTimerFired(dashboard: true)
+        reply(launch)
+        launch.launchTimerFired(dashboard: false)
+        (raw, parsed) = records(launch, 1)
+        try check(parsed.count == 1 && parsed[0]["transport"] as? String == "launch_timer"
+                  && parsed[0]["surface"] as? String == "dashboard" && parsed[0]["process_state"] as? String == "cold"
+                  && parsed[0]["outcome"] as? String == "rows" && launch.backend.requests.filter({ $0.type == "open" }).count == 1,
+                  "The launch timer must trace one open, and none once an open happened: \(raw)")
+
+        // A remote origin and a host row: no host label reaches the record.
+        let remote = makePicker("remote")
+        defer { remote.panel.close() }
+        press(remote, "origin=key&press=3-1", context: "client_id=client%3Asecret&origin_server=krootabulon-test"
+              + "&origin_session_id=session%3Aremote&origin_window_id=window%3Aremote&origin_block_id=block%3Aremote")
+        reply(remote, extra: [["id": "session:remote", "kind": "session", "title": "Secret Remote", "host": "krootabulon-test",
+                               "subtitle": "krootabulon-test", "session_id": "session:remote", "path": "/Users/secret/remote"]])
+        (raw, parsed) = records(remote, 1)
+        try check(parsed.count == 1 && parsed[0]["outcome"] as? String == "rows" && number(parsed[0], "row_count") == 4,
+                  "A remote-origin open must be recorded: \(raw)")
+
+        // A reply after switching to the directory scope, or after typing,
+        // ends the record early but keeps the reply timings.
+        let directory = makePicker("directory")
+        defer { directory.panel.close() }
+        press(directory, "origin=key&press=1-1")
+        directory.changeScope(directory.content.scopes[5])
+        reply(directory)
+        (raw, parsed) = records(directory, 1)
+        try check(parsed.count == 1 && parsed[0]["outcome"] as? String == "directory" && number(parsed[0], "round_trip_ms") != nil,
+                  "A reply during the directory scope must record directory: \(raw)")
+        let typing = makePicker("typing")
+        defer { typing.panel.close() }
+        press(typing, "origin=key&press=1-1")
+        typing.content.search.stringValue = "abc"
+        typing.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: typing.content.search))
+        reply(typing)
+        (raw, parsed) = records(typing, 1)
+        try check(parsed.count == 1 && parsed[0]["outcome"] as? String == "typed_before_rows"
+                  && number(parsed[0], "round_trip_ms") != nil && number(parsed[0], "row_count") == 3,
+                  "Typing before rows must record typed_before_rows with reply timings: \(raw)")
+
+        // A cold process reads the key age behind the warm-up, off the main
+        // thread. The reads wait on a gate, so the record must wait too.
+        let gate = DispatchSemaphore(value: 0)
+        let readLock = NSLock()
+        var reads = 0, mainReads = 0
+        let cold = makePicker("cold", warm: false)
+        defer { cold.panel.close() }
+        cold.trace.keyAge = KeyAgeReader(warm: false) {
+            readLock.lock(); reads += 1; if Thread.isMainThread { mainReads += 1 }; readLock.unlock()
+            // Each read leaves the gate open for the next one.
+            if gate.wait(timeout: .now() + 2) == .success { gate.signal() }
+            return 0.500
+        }
+        cold.trace.keyAge.warmUp()
+        press(cold, "origin=key&press=1-1")
+        reply(cold)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        cold.trace.log.drain()
+        try check(lines(cold.trace.log.currentFile).isEmpty, "The record did not wait for the cold key read")
+        gate.signal()
+        (raw, parsed) = records(cold, 1)
+        readLock.lock(); let coldReads = (reads, mainReads); readLock.unlock()
+        try check(parsed.count == 1 && (number(parsed[0], "key_age_ms") ?? -1) > 0 && (number(parsed[0], "key_read_lag_ms") ?? 0) >= 200
+                  && parsed[0]["outcome"] as? String == "rows", "A cold key read must be kept with its lag: \(raw)")
+        try check(coldReads == (2, 0), "Cold key reads must run behind the warm-up, off the main thread: \(coldReads)")
+
+        // A cold URL launch hops to the main queue until finishLaunching has
+        // built the panel. Trigger and Handler start before the hop, like open_ms.
+        let launchSignposts = Signposts()
+        let launching = makePicker("launching", panel: false, signposts: launchSignposts)
+        defer { launching.panel?.close() }
+        press(launching, "origin=key&press=4-1")
+        try check(launchSignposts.events.map(\.name) == ["event Trigger", "begin Handler"],
+                  "A cold URL must start its signposts at arrival: \(launchSignposts.events)")
+        Thread.sleep(forTimeInterval: 0.05)
+        launching.setupPanel()
+        launching.panel.isReleasedWhenClosed = false
+        let hopped = Date().addingTimeInterval(2)
+        while launching.backend.requests.isEmpty && Date() < hopped { RunLoop.current.run(until: Date().addingTimeInterval(0.005)) }
+        try check(launching.backend.requests.map(\.type) == ["open"], "The deferred cold open did not run")
+        reply(launching)
+        (raw, parsed) = records(launching, 1)
+        try check(parsed.count == 1 && parsed[0]["outcome"] as? String == "rows" && (number(parsed[0], "open_ms") ?? 0) >= 50
+                  && launchSignposts.opens.count == 1 && Signposts.balanced(launchSignposts.opens[0]),
+                  "A cold URL's open must be timed from arrival: \(raw) \(launchSignposts.opens)")
+
+        // Off: no file and no directory.
+        let disabled = makePicker("disabled", enabled: false)
+        defer { disabled.panel.close() }
+        press(disabled, "origin=key&press=1-1")
+        reply(disabled)
+        _ = records(disabled, 1)
+        try check(!FileManager.default.fileExists(atPath: disabled.trace.log.directory.path),
+                  "A disabled trace created files")
+
+        // Privacy, over every record file written above.
+        let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?
+            .compactMap { $0 as? URL }.filter { $0.pathExtension == "jsonl" } ?? []
+        try check(files.count >= 9, "Expected every picker's trace file, found \(files.map(\.path))")
+        for file in files {
+            for line in lines(file) {
+                for secret in secrets where line.contains(secret) {
+                    throw TestFailure(description: "The trace leaked \(secret): \(line)")
+                }
+            }
+        }
+        print("Open trace checks passed: key-age rule, telemetry formats, writer rotation, flag wiring, build id, open/cached/dashboard/busy/superseded/dismissed/error/directory/typed records, Esc, reopen, launch timer, signposts, long idle, gated cold key read, cold URL arrival, privacy incl. host labels, disabled")
     }
 
     private static func themePolling() throws {

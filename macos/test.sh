@@ -9,7 +9,7 @@ if [[ $(uname -s) != Darwin ]]; then
 fi
 
 failed=0
-for suite in backend dialogs launcher tree responses preview geometry navigation selection opening rex_theme theme dashboard picker_cell benchmark_remote_switch; do
+for suite in backend dialogs launcher tree responses preview geometry navigation selection opening rex_theme theme dashboard picker_cell benchmark_remote_switch trace; do
   printf '\nNative picker checks: %s\n' "$suite"
   if ! python3 "$macos_dir/test_$suite.py"; then
     failed=1

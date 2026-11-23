@@ -103,8 +103,16 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     private var currentTheme: RexTheme?
     private var themeTimer: Timer?
     private var appearanceObservation: NSKeyValueObservation?
+    // Tests replace these closures; only a real launch reads the defaults domain.
+    var settings = PickerSettings()
+    lazy var trace = PickerOpenTracer(enabled: { [weak self] in self?.settings.traceEnabled() == true })
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        if PickerSettings.allowsTrace(CommandLine.arguments) {
+            settings = .standard
+            // Before any URL event: the first key-age read costs 30-80 ms.
+            trace.keyAge.warmUp()
+        }
         NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(openURL(_:withReplyEvent:)), forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL))
     }
 
@@ -128,8 +136,15 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         // Launch Services delivers URL events just after launch. Avoid a second
         // collection for that URL, while supporting opening the app from Finder.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            guard let self, !self.hasOpened else { return }
-            self.open(context: [:], dashboard: arguments.contains("--dashboard"))
+            self?.launchTimerFired(dashboard: arguments.contains("--dashboard"))
+        }
+    }
+
+    /// A launch with no URL event (Finder, `open -a`) opens on its own.
+    func launchTimerFired(dashboard: Bool) {
+        guard !hasOpened else { return }
+        trace.trigger(transport: "launch_timer", surface: dashboard ? "dashboard" : "picker") {
+            open(context: [:], dashboard: dashboard)
         }
     }
 
@@ -245,7 +260,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     @objc func openURL(_ event: NSAppleEventDescriptor, withReplyEvent reply: NSAppleEventDescriptor) {
-        guard let value = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue,
+        let handlerAt = ProcessInfo.processInfo.systemUptime
+        guard let value = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue, value.utf8.count <= 16 * 1024,
               let url = URLComponents(string: value), url.scheme == "interdimux-picker",
               ["open", "dashboard"].contains(url.host ?? "") else { return }
         let showDashboard = url.host == "dashboard"
@@ -254,18 +270,28 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             "origin_server", "origin_session_id", "origin_window_id", "origin_block_id"].contains(item.name) {
             if let value = item.value, !value.isEmpty { supplied[item.name] = value }
         }
-        if panel == nil {
-            DispatchQueue.main.async { [weak self] in self?.open(context: supplied, dashboard: showDashboard) }
-        } else { open(context: supplied, dashboard: showDashboard) }
+        let telemetry = PickerTriggerTelemetry(queryItems: url.queryItems ?? [])
+        // Signposts start before a cold launch's hop, like the record's times.
+        let arrival = trace.arrive(transport: "apple_event", origin: telemetry.origin, at: handlerAt)
+        let start = { [weak self] in
+            guard let self else { return }
+            self.trace.trigger(transport: "apple_event", surface: showDashboard ? "dashboard" : "picker",
+                               telemetry: telemetry, arrival: arrival) {
+                self.open(context: supplied, dashboard: showDashboard)
+            }
+        }
+        if panel == nil { DispatchQueue.main.async(execute: start) } else { start() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { open(context: [:]) }
+        if !flag { trace.trigger(transport: "reopen", surface: "picker") { open(context: [:]) } }
         return true
     }
 
-    func open(context supplied: [String: String], dashboard showDashboard: Bool = false) {
-        guard activation == nil, actionRequest == nil, dashboardRequest == nil, !presentingDialog else { return }
+    /// False when an activation, action, dashboard request or dialog refuses it.
+    @discardableResult
+    func open(context supplied: [String: String], dashboard showDashboard: Bool = false) -> Bool {
+        guard activation == nil, actionRequest == nil, dashboardRequest == nil, !presentingDialog else { return false }
         cancelProjectSearch()
         stopRemoteUpdates()
         projectSearchVisible = true
@@ -300,6 +326,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         do {
             try backend.start()
             pending = backend.send("open", fields: ["context": context, "native_catalog": true])
+            trace.sent(request: pending, sentNS: backend.lastSentNS)
             nativeCatalogOrigin = pending
             openingRequest = pending
         } catch { startupError = "Could not start the search helper: \(error.localizedDescription)" }
@@ -382,7 +409,9 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             panel.displayIfNeeded()
             openingFrameMS = (ProcessInfo.processInfo.systemUptime - startedAt) * 1000
         }
+        trace.opened(cachedRows: openingFrameHadRows) { [weak self] in self?.panel.isKeyWindow == true }
         if let startupError { showError(startupError) }
+        return true
     }
 
     private func cachedSessionID(server: String?, sessionID: String?) -> String? {
@@ -511,6 +540,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         let receivedAt = ProcessInfo.processInfo.systemUptime
         let id = (message["id"] as? NSNumber)?.intValue ?? -1
         let type = message["type"] as? String ?? ""
+        trace.reply(id: id, message: message)
         defer { updateRemoteSessions() }
         if let prepared = previewPreparation, prepared.id == id {
             previewPreparation = nil
@@ -656,8 +686,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             directoryDeep = newDeep
             content.setDirectoryLocation(path: newBase, deep: newDeep)
         }
-        if scope == "directory" && !directoriesLoaded { loadDirectories(); return }
-        if resultQuery != content.search.stringValue || resultScope != scope || resultField != searchField || resultAction != (targetRoute?.operation ?? "") { query(); return }
+        if scope == "directory" && !directoriesLoaded { trace.finish(.directory, reply: id); loadDirectories(); return }
+        if resultQuery != content.search.stringValue || resultScope != scope || resultField != searchField || resultAction != (targetRoute?.operation ?? "") { trace.finish(.typedBeforeRows, reply: id); query(); return }
         let previous = content.table.selectedRow >= 0 && content.table.selectedRow < items.count ? items[content.table.selectedRow].id : nil
         let preserveOpening = openingReply && openingFrameHadRows && !dashboardVisible
             && resultQuery.isEmpty && resultScope == "all" && resultField == "all" && resultAction.isEmpty
@@ -665,7 +695,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         let previousViewport = content.scroll.contentView.bounds.origin
         let fresh = (message["rows"] as? [[String: Any]] ?? []).compactMap(PickerItem.init)
         let updated = preserveOrder ? PickerTreeLayout.preservingOrder(of: items, in: fresh) : fresh
-        if updated != items {
+        let rowsChanged = updated != items
+        if rowsChanged {
             let structureChanged = updated.count != items.count || zip(updated, items).contains {
                 $0.id != $1.id || $0.parentID != $1.parentID
             }
@@ -749,6 +780,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             content.emptyTitle.stringValue = scope == "attention" && attention == 0 ? "No agents need attention" : "No matching \(resultNoun)s"
             content.emptyDetail.stringValue = scope == "attention" ? "Only agents waiting for your approval or input appear here. ⌘R refreshes their status." : scope == "directory" ? "Try Search deeper, browse another folder, or open a folder with ⌘O." : checkingRemote ? remoteEmptyHint : noMatchingHint
         }
+        trace.rowsApplied(reply: id, changed: rowsChanged)
         let preparedAt = ProcessInfo.processInfo.systemUptime
         // This measures through native layout/display submission, not physical
         // monitor presentation. Never report it as GPU or end-to-end latency.
@@ -1624,6 +1656,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         if activation != nil || actionRequest != nil || dashboardRequest != nil || presentingDialog { return }
         if swapSource != nil { cancelSwap(); return }
         if returnToDashboard && dashboardOrigin { self.returnToDashboard(); return }
+        trace.finish(.dismissed)
         projectSearchVisible = false
         cancelProjectSearch()
         stopRemoteUpdates()
@@ -1659,6 +1692,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     func windowDidResignKey(_ notification: Notification) {
         // Clicking another app dismisses without stealing focus back from it.
         if !benchmarking && openBenchmarkOutput == nil && activation == nil && actionRequest == nil && dashboardRequest == nil && !presentingDialog {
+            trace.finish(.dismissed)
             projectSearchVisible = false
             cancelProjectSearch()
             stopRemoteUpdates()
@@ -1670,6 +1704,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     func showError(_ message: String) {
+        trace.finish(.error)
         panel.level = .floating
         cancelProjectSearch()
         cancelOpeningSelection()

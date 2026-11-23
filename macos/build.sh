@@ -53,7 +53,9 @@ MACOSX_DEPLOYMENT_TARGET=13.0 xcrun swiftc -O \
 cp "$helper" "$bundle/Contents/Helpers/imux"
 cp "$macos_dir/Info.plist" "$bundle/Contents/Info.plist"
 plutil -lint "$bundle/Contents/Info.plist" >/dev/null
-touch "$bundle/Contents/Resources/build-stamp"
+# open.sh compares the stamp's mtime with the sources; the content is a UTC
+# build id that the open trace records to tell builds apart without a path.
+date -u +%Y%m%dT%H%M%SZ > "$bundle/Contents/Resources/build-stamp"
 
 # Only replace the generated bundle after both compilers have succeeded.
 if [[ -e "$app" ]]; then mv "$app" "$stage/previous.app"; fi

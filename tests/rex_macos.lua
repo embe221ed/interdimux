@@ -26,10 +26,24 @@ local blocks = {
   { window_id = "wrong-window", block_id = "unknown-placement", placement = "unknown" },
 }
 local start_error, local_list_error
+-- The order of Rex calls and process starts within one action.
+local events = {}
+-- Telemetry follows the context keys, last and in order: origin, press, lua_ms.
+local function split_telemetry(url)
+  local base, origin, press, lua_ms = url:match("^(.-)&origin=(%l+)&press=([%x]+%-%d+)&lua_ms=(%d+%.%d%d)$")
+  if not base then
+    base, origin, press = url:match("^(.-)&origin=(%l+)&press=([%x]+%-%d+)$")
+  end
+  assert(base, "trigger telemetry must come last, in order: " .. url)
+  assert(not press:find("%u"), "press tokens are lowercase hex")
+  return base, { origin = origin, press = press, lua_ms = lua_ms }
+end
+local function strip_telemetry(url) return (split_telemetry(url)) end
 rex = {
   action = function(definition) actions[definition.name] = definition end,
   bind = function(key, name) bindings[key] = name end,
   call = function(method, args)
+    events[#events + 1] = method
     if method == "session.list_blocks" then
       assert(args.session_id == expected_session)
       block_calls = block_calls + 1
@@ -45,11 +59,13 @@ rex = {
   end },
   exec = setmetatable({
     start = function(command, options)
+      events[#events + 1] = "start"
       if start_error then return nil, start_error end
       started = { command = command, options = options }
       return {}
     end,
   }, { __call = function(_, command, options)
+    events[#events + 1] = "exec"
     local_list_calls = local_list_calls + 1
     assert(table.concat(command, "|") == '/path/to/rex|--autostart=false|--color=never|--timeout=1s|api|call|client.list|{"kinds":["app"]}')
     assert(options.env.REX_SERVER == false and options.env.REX_SESSION == false and options.timeout == 2)
@@ -71,10 +87,13 @@ local function check_action(name, host)
   expected_session = "session"
   blocks[2].window_id, blocks[2].block_id = "exact-window", "origin-pane"
   local origin = { client_id = "app", session_id = "session", block_id = "origin-pane" }
+  events = {}
   action.run(origin)
   local app = root .. "/macos/build/Interdimux Picker.app"
-  assert(table.concat(started.command, "|") == "/usr/bin/open|-g|-a|" .. app
-    .. "|interdimux-picker://" .. host .. "?client_id=app&session_id=session&window_id=exact-window&block_id=origin-pane")
+  assert(table.concat(started.command, "|", 1, 4) == "/usr/bin/open|-g|-a|" .. app
+    and strip_telemetry(started.command[5])
+      == "interdimux-picker://" .. host .. "?client_id=app&session_id=session&window_id=exact-window&block_id=origin-pane")
+  assert(events[#events] == "start" and #events == 3, "the trigger start must be the action's last step")
   assert(#checked_files == 3 and list_calls == 1 and block_calls == 1 and local_list_calls == 0,
     "hotkey must only inspect the bundle and use existing Rex calls, without a blocking child process")
   assert(started.options.detach and started.options.stdout == false and started.options.stderr == false)
@@ -114,7 +133,7 @@ local function check_action(name, host)
   blocks[2].window_id, blocks[2].block_id = "window:+/東京", hostile_block
   action.run { client_id = "app", session_id = hostile, block_id = hostile_block }
   local values, count = {}, 0
-  for key, value in started.command[5]:gmatch("[?&]([^=]+)=([^&]+)") do
+  for key, value in strip_telemetry(started.command[5]):gmatch("[?&]([^=]+)=([^&]+)") do
     count = count + 1
     values[key] = value:gsub("%%(%x%x)", function(hex) return string.char(tonumber(hex, 16)) end)
   end
@@ -126,17 +145,17 @@ local function check_action(name, host)
   checked_files, list_calls, block_calls, local_list_calls, started = {}, 0, 0, 0, nil
   local remote = { client_id = "app", server = "dev & build", session_id = "session:remote", block_id = "block:/é" }
   action.run(remote)
-  assert(started.command[5] == "interdimux-picker://" .. host
+  assert(strip_telemetry(started.command[5]) == "interdimux-picker://" .. host
     .. "?client_id=app&origin_server=dev%20%26%20build&origin_session_id=session%3Aremote&origin_block_id=block%3A%2F%C3%A9")
   assert(#checked_files == 3 and list_calls == 0 and block_calls == 0 and local_list_calls == 1,
     "a remote-origin launch must not issue any host-routed API calls")
   remote.window_id = "window:remote tab"
   action.run(remote)
-  assert(started.command[5]:match("&origin_window_id=window%%3Aremote%%20tab$"),
+  assert(strip_telemetry(started.command[5]):match("&origin_window_id=window%%3Aremote%%20tab$"),
     "a known remote tab must round-trip without an additional API lookup")
   remote.block_id, remote.window_id = nil, nil
   action.run(remote)
-  assert(started.command[5] == "interdimux-picker://" .. host
+  assert(strip_telemetry(started.command[5]) == "interdimux-picker://" .. host
     .. "?client_id=app&origin_server=dev%20%26%20build&origin_session_id=session%3Aremote"
     and list_calls == 0 and block_calls == 0,
     "a remote palette with only a session must launch without waiting for the host")
@@ -188,6 +207,84 @@ assert(local_list_calls == 0, "a key verified in a local tab must be reusable fr
 integration.setup(config)
 actions.interdimux_macos.run(remote_key)
 assert(local_list_calls == 1, "reloading the configuration must clear the verified caller")
+
+-- Trigger telemetry for the picker's open trace (M-802).
+local real_clock = os.clock
+local function launch_with(origin, action)
+  started = nil
+  local ctx = { origin = origin, client_id = "app", session_id = "session", block_id = "origin-pane" }
+  ;(action or actions.interdimux_macos).run(ctx)
+  local _, telemetry = split_telemetry(started.command[5])
+  return telemetry
+end
+local function clock_sequence(values)
+  local index = 0
+  return function()
+    index = index + 1
+    return assert(values[index], "os.clock was called more often than expected")
+  end
+end
+-- The load token is hex os.time() followed by hex floor(os.clock() * 1e6).
+local function setup_token(suffix)
+  local before = os.time()
+  integration.setup(config)
+  local after = os.time()
+  local tokens = {}
+  for second = before, after do tokens[string.format("%x", second) .. suffix] = true end
+  return tokens
+end
+os.clock = clock_sequence({ 5 })
+local tokens = setup_token("4c4b40")
+local origins = {}
+for _, origin in ipairs({ "key", "palette", "cli" }) do
+  os.clock = clock_sequence({ 1.000, 1.0042 })
+  local telemetry = launch_with(origin)
+  assert(telemetry.origin == origin and telemetry.lua_ms == "4.20",
+    "telemetry must name the caller kind and the action's own time")
+  origins[#origins + 1] = telemetry
+end
+for _, origin in ipairs({ false, "KEY", "key&x=1", "mcp", {} }) do
+  os.clock = clock_sequence({ 1, 1 })
+  local telemetry = launch_with(origin or nil)
+  assert(telemetry.origin == "other" and telemetry.lua_ms == "0.00", "unknown callers must be reported as other")
+  origins[#origins + 1] = telemetry
+end
+local token = origins[1].press:match("^(%x+)%-1$")
+assert(token and tokens[token], "the load token must combine os.time and os.clock in hex: " .. origins[1].press)
+for index, telemetry in ipairs(origins) do
+  assert(telemetry.press == token .. "-" .. index, "press must count launches in one configuration load")
+end
+os.clock = clock_sequence({ 1, 1.5 })
+local dashboard = launch_with("key", actions.interdimux_macos_dashboard)
+assert(dashboard.press == token .. "-" .. (#origins + 1) and dashboard.lua_ms == "500.00",
+  "both actions share one press counter")
+-- Implausible clock deltas are omitted; so is a missing os.clock.
+for _, sequence in ipairs({ { 2, 1 }, { 1, 11 } }) do
+  os.clock = clock_sequence(sequence)
+  assert(launch_with("key").lua_ms == nil, "an implausible lua_ms must be omitted")
+end
+os.clock = nil
+local missing = launch_with("key")
+assert(missing.lua_ms == nil and missing.press == token .. "-" .. (#origins + 4), "a missing os.clock omits lua_ms")
+-- A reload makes a new token (os.time alone without os.clock) and restarts n.
+tokens = setup_token("")
+local reloaded = launch_with("key")
+local new_token = reloaded.press:match("^(%x+)%-1$")
+assert(new_token and tokens[new_token] and reloaded.lua_ms == nil,
+  "a configuration reload must start a new token and count from 1: " .. reloaded.press)
+-- A clock that cannot be read never keeps the actions from registering.
+os.clock = function() error("clock unavailable") end
+actions.interdimux_macos = nil
+integration.setup(config)
+os.clock = nil
+assert(actions.interdimux_macos and launch_with("key").press == "0-1", "a failed token must fall back to 0")
+os.clock = real_clock
+-- A failed start reports its error, and nothing runs after the trigger start.
+start_error, events = "cannot start launcher", {}
+assert(not pcall(actions.interdimux_macos.run, { origin = "key", client_id = "app", session_id = "session", block_id = "origin-pane" }))
+assert(events[#events] == "start", "nothing may run after the trigger start")
+start_error = nil
+
 dofile(root .. "/integrations/rex_macos.lua").setup {
   root = root, key = "ctrl+b>u", dashboard_key = "ctrl+b>d",
 }

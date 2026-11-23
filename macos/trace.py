@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Summarise the native picker's opt-in trace: p50/p95 per stage of recent opens.
+
+Turn the trace on with `defaults write dev.interdimux.picker Trace -bool YES`
+(read at every open; no restart). The picker appends one JSON line per real
+open to ~/Library/Logs/Interdimux/picker-trace.jsonl and keeps one rotated
+file, picker-trace.1.jsonl. This reads both, orders records by time, and
+prints n / p50 / p95 (nearest rank) per stage for the last N records, overall
+and per process state x transport x build.
+
+`helper.total` changed meaning in M-802 (it now includes building the
+results), so across builds compare `helper.open`, the old `total`.
+"""
+import argparse
+from collections import Counter
+import json
+import math
+from pathlib import Path
+import sys
+
+DEFAULT_DIRECTORY = Path.home() / "Library/Logs/Interdimux"
+FILES = ("picker-trace.1.jsonl", "picker-trace.jsonl")
+# Stored stages, then helper stages, then the derived ones, in display order.
+OPEN_STAGES = ("key_age_ms", "key_read_lag_ms", "lua_ms", "open_ms", "frame_ms", "rows_ms",
+               "round_trip_ms", "queued_ms", "helper_elapsed_ms")
+HELPER_ORDER = ("client_snapshot", "agents", "rows", "projects", "index", "open", "total")
+DERIVED = ("transport_ms", "parse_hop_ms")
+SIZES = ("reply_bytes", "row_count")
+GROUP_KEYS = ("process_state", "transport", "build")
+
+
+def number(value):
+    """A finite JSON number; booleans and nulls are not samples."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def read_records(directory, event="open"):
+    """Valid version-1 records of one event from both files, ordered by `t`."""
+    records = []
+    for name in FILES:
+        try:
+            text = (Path(directory) / name).read_text(encoding="utf-8", errors="replace")
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        for line in text.splitlines():
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict) and record.get("v") == 1 and record.get("event") == event:
+                records.append(record)
+    # Stable: records with equal or missing times keep their file order.
+    records.sort(key=lambda record: str(record.get("t") or ""))
+    return records
+
+
+def samples(record, event="open"):
+    """Every numeric stage of one record, including helper and derived stages."""
+    if event != "open":
+        return {key: value for key, value in record.items()
+                if key != "v" and number(value) is not None}
+    values = {key: number(record.get(key)) for key in OPEN_STAGES + SIZES}
+    helper = record.get("helper")
+    if isinstance(helper, dict):
+        for key, value in helper.items():
+            values["helper." + str(key)] = number(value)
+    trip, queued, elapsed = values["round_trip_ms"], values["queued_ms"], values["helper_elapsed_ms"]
+    rx = number(record.get("rx_ms"))
+    # Serialise, write, parse and the main-queue hop; then parse and hop alone.
+    if None not in (trip, queued, elapsed):
+        values["transport_ms"] = trip - queued - elapsed
+    if None not in (trip, rx):
+        values["parse_hop_ms"] = trip - rx
+    return {key: value for key, value in values.items() if value is not None}
+
+
+def percentile(ordered, percent):
+    """Nearest rank on an ascending list."""
+    rank = max(1, math.ceil(percent / 100 * len(ordered)))
+    return ordered[rank - 1]
+
+
+def stage_order(keys):
+    helpers = sorted((key for key in keys if key.startswith("helper.")),
+                     key=lambda key: (HELPER_ORDER.index(key[7:]) if key[7:] in HELPER_ORDER else len(HELPER_ORDER), key))
+    known = OPEN_STAGES + tuple(helpers) + DERIVED + SIZES
+    return [key for key in known if key in keys] + sorted(key for key in keys if key not in known)
+
+
+def summarize(records, event="open", exclude=()):
+    collected = {}
+    for record in records:
+        for key, value in samples(record, event).items():
+            if key not in exclude:
+                collected.setdefault(key, []).append(value)
+    stages = {}
+    for key in stage_order(collected):
+        ordered = sorted(collected[key])
+        stages[key] = {"n": len(ordered), "p50": percentile(ordered, 50), "p95": percentile(ordered, 95)}
+    counts = {
+        "outcome": dict(sorted(Counter(str(record.get("outcome")) for record in records).items())),
+        "cached_rows": sum(record.get("cached_rows") is True for record in records),
+        "rows_changed": sum(record.get("rows_changed") is True for record in records),
+        "panel_key_false": sum(record.get("panel_key") is False for record in records),
+    }
+    return {"n": len(records), "stages": stages, "counts": counts}
+
+
+def label(value):
+    return "unknown" if value is None else str(value)
+
+
+def report(records, last=200, event="open"):
+    selected = records[-last:] if last > 0 else []
+    builds = sorted({label(record.get("build")) for record in selected})
+    several = len(builds) > 1
+    result = {"event": event, "records": len(selected), "builds": builds,
+              "all": summarize(selected, event, exclude=("helper.total",) if several else ())}
+    if several and event == "open":
+        result["helper_open_by_build"] = {
+            build: summarize([record for record in selected if label(record.get("build")) == build], event)
+                   ["stages"].get("helper.open")
+            for build in builds}
+    groups = {}
+    for record in selected:
+        groups.setdefault(tuple(label(record.get(key)) for key in GROUP_KEYS), []).append(record)
+    result["groups"] = [dict(zip(GROUP_KEYS, key), **summarize(members, event))
+                        for key, members in sorted(groups.items())]
+    return result
+
+
+def format_value(value):
+    return f"{value:.2f}" if isinstance(value, float) else str(value)
+
+
+def table(summary, indent="  "):
+    lines = [f"{indent}{'stage':<26}{'n':>6}{'p50':>12}{'p95':>12}"]
+    for key, stage in summary["stages"].items():
+        lines.append(f"{indent}{key:<26}{stage['n']:>6}{format_value(stage['p50']):>12}{format_value(stage['p95']):>12}")
+    counts = summary["counts"]
+    outcomes = " ".join(f"{name}={count}" for name, count in counts["outcome"].items())
+    lines.append(f"{indent}outcomes: {outcomes or 'none'}")
+    lines.append(f"{indent}cached_rows={counts['cached_rows']} rows_changed={counts['rows_changed']} "
+                 f"panel_key=false: {counts['panel_key_false']}")
+    return lines
+
+
+def render(result, directory):
+    lines = [f"Picker trace ({result['event']}): {result['records']} records from {directory}"]
+    if not result["records"]:
+        lines.append("No records. Enable with: defaults write dev.interdimux.picker Trace -bool YES")
+        return "\n".join(lines)
+    lines.append("Builds: " + ", ".join(result["builds"]))
+    lines.append("")
+    lines.append(f"All records (n={result['all']['n']})")
+    lines.extend(table(result["all"]))
+    if "helper_open_by_build" in result:
+        lines.append("  helper.total is left out across builds (its meaning changed); helper.open per build:")
+        for build, stage in result["helper_open_by_build"].items():
+            text = "no samples" if stage is None else \
+                f"n={stage['n']} p50={format_value(stage['p50'])} p95={format_value(stage['p95'])}"
+            lines.append(f"    {build:<20} {text}")
+    for group in result["groups"]:
+        lines.append("")
+        lines.append(" · ".join(group[key] for key in GROUP_KEYS) + f" (n={group['n']})")
+        lines.extend(table(group))
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dir", type=Path, default=DEFAULT_DIRECTORY, help="trace directory (default: %(default)s)")
+    parser.add_argument("--last", type=int, default=200, help="records to summarise (default: %(default)s)")
+    parser.add_argument("--event", default="open", help="record kind (default: %(default)s)")
+    parser.add_argument("--json", action="store_true", help="print the summary as JSON")
+    args = parser.parse_args(argv)
+    if args.last < 1:
+        parser.error("--last must be positive")
+    result = report(read_records(args.dir, args.event), args.last, args.event)
+    if args.json:
+        json.dump(result, sys.stdout, indent=2, sort_keys=False)
+        sys.stdout.write("\n")
+    else:
+        print(render(result, args.dir))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

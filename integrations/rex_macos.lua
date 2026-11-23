@@ -14,6 +14,9 @@ local function readable(path)
   return true
 end
 
+-- The open trace's origin field (M-802); anything else is reported as "other".
+local telemetry_origins = { key = true, palette = true, cli = true }
+
 local rex_context_env = {
   REX_CLIENT = false, REX_SESSION = false, REX_WINDOW = false, REX_BLOCK = false, REX_SERVER = false,
 }
@@ -39,6 +42,18 @@ function M.setup(options)
   options = options or {}
   local root = assert(options.root, "interdimux_macos.setup requires its checkout root")
   local app = root .. "/macos/build/Interdimux Picker.app"
+  -- Each trigger carries `press=<load token>-<n>` for correlating trace
+  -- records. A configuration reload makes a new token and restarts n.
+  -- Telemetry must never keep the actions from registering.
+  local made, load_token = pcall(function()
+    local token = string.format("%x", os.time())
+    if type(os.clock) == "function" then
+      token = token .. string.format("%x", math.floor(os.clock() * 1e6))
+    end
+    return token
+  end)
+  if not made then load_token = "0" end
+  local presses = 0
 
   local function app_clients(origin_server)
     if not origin_server then return rex.call("client.list", { kinds = { "app" } }) end
@@ -78,6 +93,10 @@ function M.setup(options)
   end
 
   local function launch(ctx, arguments, host)
+    -- os.clock is undocumented in Rex's config Lua but measured as a wall
+    -- clock there, so this action's own time (lua_ms) is best effort.
+    local clock = type(os.clock) == "function" and os.clock or nil
+    local started = clock and clock()
     if not ctx.session_id or (not ctx.server and not ctx.block_id) then
       error("Open the native picker from a focused Rex pane", 0)
     end
@@ -112,6 +131,15 @@ function M.setup(options)
       if not readable(app .. "/Contents/" .. file) then
         error("Build the native picker first: " .. root .. "/macos/build.sh", 0)
       end
+    end
+    -- Telemetry goes last, after the context keys: origin, press, lua_ms.
+    -- Older pickers ignore these keys. Nothing runs after the start below.
+    presses = presses + 1
+    url = url .. "&origin=" .. (telemetry_origins[ctx.origin] and ctx.origin or "other")
+      .. "&press=" .. load_token .. "-" .. string.format("%d", presses)
+    local lua_ms = started and (clock() - started) * 1000
+    if lua_ms and lua_ms >= 0 and lua_ms < 10000 then
+      url = url .. "&lua_ms=" .. string.format("%.2f", lua_ms)
     end
     local job, launch_error = rex.exec.start({ "/usr/bin/open", "-g", "-a", app, url,
     }, {

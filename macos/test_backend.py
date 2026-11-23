@@ -28,6 +28,15 @@ for line in sys.stdin:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         print(json.dumps({'id': request['id'], 'type': 'held-input', 'pid': os.getpid()}), flush=True)
         time.sleep(10)
+    elif kind == 'echo':
+        # Return the request as received, then the reply line's own size and
+        # whether the send stamp arrived as a JSON integer (a u64).
+        line = json.dumps({'id': request['id'], 'type': 'echo', 'request': request}, ensure_ascii=False)
+        stamp = request.get('sent_ns')
+        sys.stdout.write(line + '\n')
+        sys.stdout.write(json.dumps({'id': request['id'], 'type': 'echo-size', 'bytes': len(line.encode()),
+                                     'integer': type(stamp) is int and 0 < stamp < 2 ** 64}) + '\n')
+        sys.stdout.flush()
     elif kind == 'large-fragment':
         result = json.dumps({'id': request['id'], 'type': 'results', 'query': '東京 🧑🏽‍💻' * 20000}, ensure_ascii=False).encode() + b'\n'
         for offset in range(0, len(result), 3071):
@@ -209,6 +218,25 @@ func run() throws {
     try require(messages.count == 1 && (messages[0]["id"] as? Int) == afterQueue && failures.isEmpty,
                 "Queued writes crossed the reconnect boundary")
 
+    // Every request carries the app's CLOCK_UPTIME_RAW send time, and every
+    // delivered reply the time its line was complete and the line's size.
+    messages.removeAll()
+    let before = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+    let echoed = backend.send("echo", fields: ["query": "東京 stamp"])
+    try wait("echoed request") { messages.count == 2 }
+    let request = messages[0]["request"] as? [String: Any] ?? [:]
+    let sent = (request["sent_ns"] as? NSNumber)?.uint64Value ?? 0
+    let after = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+    try require((messages[0]["id"] as? Int) == echoed && messages[1]["integer"] as? Bool == true,
+                "The send stamp was not a JSON integer")
+    try require(sent >= before && sent <= after && after - sent < 1_000_000_000 && backend.lastSentNS == sent,
+                "The send stamp is not this process's CLOCK_UPTIME_RAW")
+    let received = (messages[0]["imux_rx_ns"] as? NSNumber)?.uint64Value ?? 0
+    try require(received >= sent && received <= after, "The receive stamp precedes the send stamp")
+    try require((messages[0]["imux_rx_bytes"] as? NSNumber)?.intValue == (messages[1]["bytes"] as? NSNumber)?.intValue
+                && ((messages[1]["imux_rx_bytes"] as? NSNumber)?.intValue ?? 0) > 0,
+                "The receive size is not the reply line's byte length")
+
     // A capture blocked on Rex must not block the separate query channel.
     // Release it only after the main helper has answered, avoiding timing
     // assertions that would depend on machine load.
@@ -228,7 +256,7 @@ func run() throws {
     try Data().write(to: release)
     try wait("released preview") { previewMessages.count == 1 }
     try require(previewMessages[0]["text"] as? String == "captured", "Preview channel failed after query")
-    print("Swift backend checks passed: size/encoding limits, closed-pipe writes, obsolete write cancellation, reconnect, fragmented UTF-8, malformed reply, live-child EOF, independent preview channel")
+    print("Swift backend checks passed: size/encoding limits, closed-pipe writes, obsolete write cancellation, reconnect, fragmented UTF-8, malformed reply, live-child EOF, independent preview channel, send/receive stamps")
 }
 
 do { try run() }

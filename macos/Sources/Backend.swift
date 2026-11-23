@@ -109,6 +109,8 @@ final class PickerBackend {
     private var input: PickerInput?
     private var serial = 0
     private(set) var connection = 0
+    /// CLOCK_UPTIME_RAW stamp of the last request handed to the helper.
+    private(set) var lastSentNS: UInt64 = 0
     private let executable: URL
     var isRunning: Bool { process?.isRunning == true }
 
@@ -170,12 +172,16 @@ final class PickerBackend {
                 // reads. Search each byte once rather than rescanning the
                 // entire incomplete JSON line on every read (quadratic work).
                 while let newline = buffer.dropFirst(searchedUntil).firstIndex(of: 10) {
+                    // When the reply's line was complete, before parsing and the main-queue hop.
+                    let receivedNS = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
                     let line = buffer.prefix(upTo: newline)
                     guard line.count <= 8 * 1024 * 1024,
-                          let message = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
+                          var message = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
                         self?.fail("The search helper sent an invalid response. Press ⌘R to reconnect.", connection: connection)
                         return
                     }
+                    message["imux_rx_ns"] = receivedNS
+                    message["imux_rx_bytes"] = line.count
                     buffer.removeSubrange(...newline)
                     searchedUntil = 0
                     DispatchQueue.main.async { [weak self] in
@@ -227,6 +233,9 @@ final class PickerBackend {
         var message = fields
         message["type"] = type
         message["id"] = id
+        // The helper reports how long the request waited for it (`queued_ms`).
+        let sentNS = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        message["sent_ns"] = sentNS
         guard var data = try? JSONSerialization.data(withJSONObject: message), let input else {
             fail("Unable to reach the search helper. Press ⌘R to reconnect.", connection: connection)
             return id
@@ -238,6 +247,7 @@ final class PickerBackend {
             reject("Request exceeds 64 KiB after encoding. Shorten the text and try again.")
             return id
         }
+        lastSentNS = sentNS
         input.writes.async { [weak self] in
             guard input.isActive else { return }
             do { try input.handle.write(contentsOf: data) }

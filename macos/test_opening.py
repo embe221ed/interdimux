@@ -14,10 +14,12 @@ final class PickerBackend {
     var connection = 0
     var requests: [(type: String, fields: [String: Any])] = []
     var isRunning = true
+    var lastSentNS: UInt64 = 0
     func start() throws {}
     @discardableResult func send(_ type: String, fields: [String: Any] = [:]) -> Int {
         requests.append((type: type, fields: fields))
         serial += 1
+        lastSentNS = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         return serial
     }
     func stop() {}

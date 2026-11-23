@@ -1178,3 +1178,107 @@ esac
     }
     fs::remove_dir_all(&temp).unwrap();
 }
+
+/// CLOCK_UPTIME_RAW, the clock the native app stamps `sent_ns` with.
+#[cfg(target_os = "macos")]
+fn uptime_ns() -> u64 {
+    extern "C" {
+        fn clock_gettime_nsec_np(clock_id: u32) -> u64;
+    }
+    // SAFETY: a pure libc clock read; 8 is CLOCK_UPTIME_RAW.
+    unsafe { clock_gettime_nsec_np(8) }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn native_picker_reports_queue_time_and_open_stamps() {
+    let path = std::env::temp_dir().join(format!(
+        "imux-native-picker-stamps-{}.json",
+        std::process::id()
+    ));
+    // The fixture is read at every open. It starts invalid, so the first
+    // open fails the way an unreachable Rex would.
+    fs::write(&path, "{}").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_imux"))
+        .args(["macos-serve", "--fixture"])
+        .arg(&path)
+        // Any accidental fallback to Rex must fail without reaching an app.
+        .env("INTERDIMUX_REX_BIN", "/imux-test-do-not-connect-to-rex")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut exchange = |request: Value| -> Value {
+        writeln!(input, "{request}").unwrap();
+        input.flush().unwrap();
+        let mut line = String::new();
+        assert!(output.read_line(&mut line).unwrap() > 0, "helper closed before response");
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], request["id"]);
+        response
+    };
+
+    // The first request also waits for the helper's own startup. Let it
+    // reach its read loop first; this request is not an open.
+    assert_eq!(exchange(json!({"id":0,"type":"query","query":""}))["id"], 0);
+
+    // A failed open is not served: the next open is still the helper's first.
+    let failed = exchange(json!({"id":9,"type":"open"}));
+    assert_eq!(failed["type"], "error", "{failed}");
+    assert!(failed.get("open_timing_ms").is_none(), "{failed}");
+    fs::write(
+        &path,
+        json!({"rows":[
+            {"id":"session","kind":"session","title":"context"},
+            {"id":"window","kind":"window","parent_id":"session","title":"context"},
+            {"id":"pane","kind":"pane","parent_id":"window","title":"project"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+
+    // (a) A send stamp one second old reads as about one second of queueing.
+    let sent = uptime_ns() - 1_000_000_000;
+    let opened = exchange(json!({"id":1,"type":"open","sent_ns":sent}));
+    assert_eq!(opened["type"], "results", "{opened}");
+    let queued = opened["queued_ms"].as_f64().expect("queued_ms for a past sent_ns");
+    assert!((1000.0..=1050.0).contains(&queued), "queued_ms={queued}");
+    assert_eq!((queued * 100.0).round() / 100.0, queued, "rounded to 0.01 ms");
+
+    // (d) `total` is stamped after results are built: it covers `elapsed_ms`,
+    // which results() takes. `open` keeps the old meaning (inside open() only).
+    let timing = &opened["open_timing_ms"];
+    let (open, total) = (timing["open"].as_f64().unwrap(), timing["total"].as_f64().unwrap());
+    assert!(total >= open, "{timing}");
+    assert!(total >= opened["elapsed_ms"].as_f64().unwrap(), "{opened}");
+    assert_eq!(timing["helper_first_open"], true, "{timing}");
+
+    // (b) Without a send stamp nothing is added, so digests stay comparable.
+    let plain = exchange(json!({"id":2,"type":"query","query":"project"}));
+    assert_eq!(plain["type"], "results");
+    assert!(plain.get("queued_ms").is_none(), "{plain}");
+    let reopened = exchange(json!({"id":3,"type":"open"}));
+    assert!(reopened.get("queued_ms").is_none(), "{reopened}");
+    assert_eq!(reopened["open_timing_ms"]["helper_first_open"], false);
+    let total = reopened["open_timing_ms"]["total"].as_f64().unwrap();
+    assert!(total >= reopened["open_timing_ms"]["open"].as_f64().unwrap(), "{reopened}");
+    assert!(total >= reopened["elapsed_ms"].as_f64().unwrap(), "{reopened}");
+
+    // (c) A stamp in the future (another clock, a bad sender) is ignored.
+    let future = exchange(json!({"id":4,"type":"query","query":"","sent_ns":uptime_ns() + 1_000_000_000}));
+    assert!(future.get("queued_ms").is_none(), "{future}");
+    for bad in [json!(-5), json!("12"), json!(1.5)] {
+        let reply = exchange(json!({"id":5,"type":"query","query":"","sent_ns":bad}));
+        assert!(reply.get("queued_ms").is_none(), "{reply}");
+    }
+    // Every reply kind carries the stamp, including errors.
+    let error = exchange(json!({"id":6,"type":"no-such-request","sent_ns":uptime_ns()}));
+    assert_eq!(error["type"], "error");
+    assert!(error["queued_ms"].as_f64().unwrap() >= 0.0, "{error}");
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    fs::remove_file(&path).unwrap();
+}
