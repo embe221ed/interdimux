@@ -91,7 +91,9 @@ exec /bin/cat "$IMUX_BENCHMARK_ROOT/zoxide-output"
                        "INTERDIMUX_ZOXIDE_BIN": str(zoxide), "INTERDIMUX_USE_ZOXIDE": "on",
                        "INTERDIMUX_SHOW_DIRS": "on", "INTERDIMUX_DIRS_LIMIT": "15",
                        "INTERDIMUX_PROJECT_DIRS": str(self.root / "empty-root"), "INTERDIMUX_HYDRATE": "off",
-                       "IMUX_BENCHMARK_ROOT": str(self.root), "IMUX_BENCHMARK_MODE": mode}
+                       "IMUX_BENCHMARK_ROOT": str(self.root), "IMUX_BENCHMARK_MODE": mode,
+                       # The stub answers one-shot scripts only (M-813).
+                       "INTERDIMUX_LOCAL_CONNECTION": "off"}
         # Newly written scripts can incur macOS first-execution checks longer
         # than the intentionally short production budget. Warm only the owned
         # shims before measurement, then clear their logs.

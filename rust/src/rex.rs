@@ -12,8 +12,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-const SNAPSHOT_SCRIPT: &str = include_str!("rex_snapshot.lua");
-const HISTORY_SCRIPT: &str = include_str!("rex_history.lua");
+pub(crate) const SNAPSHOT_SCRIPT: &str = include_str!("rex_snapshot.lua");
+pub(crate) const HISTORY_SCRIPT: &str = include_str!("rex_history.lua");
 const ACTIVATE_SCRIPT: &str = include_str!("rex_activate.lua");
 const OPERATIONS_SCRIPT: &str = include_str!("../../integrations/rex_operations.lua");
 const PREVIEW_CALL: &str = r#"local attached, err = rex.call("session.attach", {session_id=request.target.session_id})
@@ -58,16 +58,41 @@ pub(crate) fn collect_native(
          return {{clients=clients,snapshot=history.enrich(snapshot)}}\n"
     );
     let output = run_script(context, &source, None, &json!({}))?;
-    let mut result: Value = serde_json::from_slice(&output)
+    let result: Value = serde_json::from_slice(&output)
         .map_err(|error| format!("Cannot decode Rex collection: {error}"))?;
-    let mut snapshot = normalize_snapshot(&result["snapshot"], context)?;
-    crate::native_config::merge_registry(&mut snapshot);
+    decode_native_collection(result, context)
+}
+
+/// One decoder for the one-shot and the resident (M-813) open collection,
+/// so both produce identical snapshots from the same reply.
+#[cfg(feature = "macos-picker")]
+pub(crate) fn decode_native_collection(
+    mut result: Value,
+    context: &RexContext,
+) -> Result<(Value, Snapshot, Option<String>), String> {
+    let snapshot = decode_collection(&result["snapshot"], context)?;
     let host_id = result["snapshot"]["local_host_id"].as_str().map(str::to_owned);
     Ok((result["clients"].take(), snapshot, host_id))
 }
 
+/// A full (not sessions-only) collection, as `collect` returns it.
+pub(crate) fn decode_collection(data: &Value, context: &RexContext) -> Result<Snapshot, String> {
+    let mut snapshot = normalize_snapshot(data, context)?;
+    crate::native_config::merge_registry(&mut snapshot);
+    Ok(snapshot)
+}
+
 pub(crate) fn collect_sessions(context: &RexContext) -> Result<Snapshot, String> {
     collect_with_scope(context, true)
+}
+
+/// The collector's arguments for `collect`, on either connection.
+pub(crate) fn collection_args(context: &RexContext) -> Value {
+    context
+        .picker_block_id
+        .as_ref()
+        .map(|id| json!({"picker_block_id":id}))
+        .unwrap_or_else(|| json!({}))
 }
 
 fn collect_with_scope(context: &RexContext, sessions_only: bool) -> Result<Snapshot, String> {
@@ -75,11 +100,7 @@ fn collect_with_scope(context: &RexContext, sessions_only: bool) -> Result<Snaps
         crate::rex_ready::wait(path)?;
         fs::read(path).map_err(|e| format!("Cannot read Rex snapshot {}: {e}", path.display()))?
     } else {
-        let mut args = context
-            .picker_block_id
-            .as_ref()
-            .map(|id| json!({"picker_block_id":id}))
-            .unwrap_or_else(|| json!({}));
+        let mut args = collection_args(context);
         if sessions_only {
             args["sessions_only"] = json!(true);
         }
@@ -88,11 +109,12 @@ fn collect_with_scope(context: &RexContext, sessions_only: bool) -> Result<Snaps
         );
         run_script(context, &source, None, &args)?
     };
-    let mut snapshot = parse_snapshot(&output, context)?;
-    if !sessions_only {
-        crate::native_config::merge_registry(&mut snapshot);
+    if sessions_only {
+        return parse_snapshot(&output, context);
     }
-    Ok(snapshot)
+    let data: Value = serde_json::from_slice(&output)
+        .map_err(|e| format!("Cannot decode Rex snapshot JSON: {e}"))?;
+    decode_collection(&data, context)
 }
 
 pub(crate) fn refresh(context: &RexContext) -> Result<Snapshot, String> {
@@ -375,7 +397,12 @@ fn activation_args(context: &RexContext, target: &Target) -> Result<Value, Strin
 }
 
 fn script_command(context: &RexContext) -> Result<Command, String> {
-    let binary = resolve_binary()?;
+    Ok(script_command_for(resolve_binary()?, context))
+}
+
+/// `script_command` with an already resolved binary (the resident local
+/// connection resolves it once for its key, M-813).
+pub(crate) fn script_command_for(binary: PathBuf, context: &RexContext) -> Command {
     let mut command = Command::new(binary);
     // The picker terminal has its own Rex identity. Do not let it redirect
     // collection or conflict with activation's explicit target session.
@@ -387,7 +414,7 @@ fn script_command(context: &RexContext) -> Result<Command, String> {
     if let Some(server) = &context.server {
         command.args(["--server", server]);
     }
-    Ok(command)
+    command
 }
 
 #[cfg(feature = "macos-picker")]
@@ -472,7 +499,7 @@ impl PreviewConnection {
     }
 }
 
-fn collector_uid() -> u32 {
+pub(crate) fn collector_uid() -> u32 {
     #[cfg(unix)]
     {
         extern "C" {

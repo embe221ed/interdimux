@@ -73,6 +73,8 @@ else:
             .arg("macos-serve")
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            // M-813: the resident connection is off unless a test exercises it.
+            .env("INTERDIMUX_LOCAL_CONNECTION", "off")
             .env("HOME", &root)
             .env("XDG_DATA_HOME", root.join("data"))
             .env("XDG_STATE_HOME", root.join("state"))

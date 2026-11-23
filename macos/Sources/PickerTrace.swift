@@ -462,11 +462,22 @@ final class PickerOpenTracer {
         signposter.endInterval(name, state)
     }
 
-    /// Only numeric and boolean stages, under short lowercase names.
+    /// The helper's enum stages (M-813: how the collection was served). Their
+    /// values are the helper's own fixed names, never Rex data.
+    static let helperEnumStages: Set<String> = ["connection", "connection_fallback"]
+
+    /// Only numeric and boolean stages, under short lowercase names, plus the
+    /// enum stages above when their value is a short lowercase token.
     static func helperStages(_ stages: [String: Any]) -> [String: Any] {
+        let token = { (text: String) in
+            (1...40).contains(text.utf8.count) && text.utf8.allSatisfy({ (97...122).contains($0) || $0 == 95 })
+        }
         var kept: [String: Any] = [:]
-        for (key, value) in stages where (1...40).contains(key.utf8.count)
-            && key.utf8.allSatisfy({ (97...122).contains($0) || $0 == 95 }) {
+        for (key, value) in stages where token(key) {
+            if helperEnumStages.contains(key) {
+                if let text = value as? String, text.utf8.count <= 24, token(text) { kept[key] = text }
+                continue
+            }
             guard let number = value as? NSNumber else { continue }
             if CFGetTypeID(number) == CFBooleanGetTypeID() { kept[key] = number.boolValue }
             else if number.doubleValue.isFinite { kept[key] = round(number.doubleValue) }

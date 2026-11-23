@@ -403,6 +403,10 @@ struct Picker {
     defaults: RexContext,
     context: Option<RexContext>,
     preview_connection: rex::PreviewConnection,
+    // One resident Rex connection for open and Cmd+R collection (M-813).
+    local: crate::rex_local::LocalRex,
+    // How the last Cmd+R collection was served.
+    refresh_timing_ms: Value,
     local_host_id: Option<String>,
     local_app: Option<remote::LocalApp>,
     pending_remote_reveal: Option<(u64, Arc<remote::RemoteSessionInfo>)>,
@@ -465,6 +469,8 @@ impl Picker {
             defaults,
             context: None,
             preview_connection: Default::default(),
+            local: crate::rex_local::LocalRex::from_env(),
+            refresh_timing_ms: json!({}),
             local_host_id: None,
             local_app: None,
             pending_remote_reveal: None,
@@ -572,7 +578,13 @@ impl Picker {
                 }
             }
             let collect_started = Instant::now();
-            let (clients, snapshot, host_id) = rex::collect_native(&context, DISCOVER_CLIENTS)?;
+            // The resident connection, or today's one-shot CLI as the fallback.
+            let (collected, connection) = self
+                .local
+                .collect_native(&context, || rex::collect_native(&context, DISCOVER_CLIENTS));
+            connection.record(&mut self.open_timing_ms);
+            let (clients, snapshot, host_id) = collected?;
+            // Validated on every open: a client that left since is rejected.
             context.client_id = choose_client(&clients, &context.client_id)?;
             self.open_timing_ms["client_snapshot"] = json!(millis(collect_started));
             self.local_app = clients["clients"].as_array().and_then(|clients| {
@@ -624,7 +636,13 @@ impl Picker {
             self.replace(rows)?;
             self.directories.fixture_catalog = catalog;
         } else {
-            let snapshot = rex::collect(self.context.as_ref().ok_or("Open the picker first")?)?;
+            let context = self.context.as_ref().ok_or("Open the picker first")?;
+            let collect_started = Instant::now();
+            let (collected, connection) = self.local.collect(context, || rex::collect(context));
+            self.refresh_timing_ms = json!({});
+            connection.record(&mut self.refresh_timing_ms);
+            let snapshot = collected?;
+            self.refresh_timing_ms["client_snapshot"] = json!(millis(collect_started));
             self.refresh_remote_catalog(true);
             let mut rows = snapshot_rows(&snapshot);
             rows.extend(self.remote_rows());
@@ -1301,7 +1319,11 @@ impl Picker {
             }
             "refresh" => {
                 self.refresh()?;
-                self.results(id, started)
+                let mut response = self.results(id, started)?;
+                if self.fixture.is_none() {
+                    response["refresh_timing_ms"] = self.refresh_timing_ms.clone();
+                }
+                Ok(response)
             }
             "directories" => {
                 let field = SearchField::requested(request, self.search_field)?;
@@ -2172,6 +2194,9 @@ fn run_protocol(
             .write_all(b"\n")
             .and_then(|_| output.flush())
             .map_err(|e| format!("Cannot flush picker response: {e}"))?;
+        // Only now may a collection's resident child start: its ~45 ms
+        // overlaps the app's rendering, not the reply (M-813).
+        picker.local.after_reply();
         if count > MAX_REQUEST {
             return Ok(());
         }

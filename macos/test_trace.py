@@ -158,6 +158,23 @@ class TraceDumpTests(unittest.TestCase):
         self.assertEqual(fallback["counts"]["outcome"], {"duplicate": 1, "rows": 1})
         self.assertEqual(fallback["stages"]["lua_ms"], {"n": 1, "p50": 0.9, "p95": 0.9})
 
+    def test_client_snapshot_per_connection_kind(self):
+        # M-813: the helper reports how it collected; strings are not samples.
+        def served(second, kind, snapshot):
+            return record(second, helper={"client_snapshot": snapshot, "open": snapshot + 1, "total": snapshot + 2,
+                                          "connection": kind, "connection_uses": 2})
+        self.write("picker-trace.jsonl", [served(1, "oneshot", 70.0), served(2, "spare", 24.0),
+                                          served(3, "resident", 21.0), served(4, "resident", 23.0), record(5)])
+        result = json.loads(self.dump("--json"))
+        self.assertEqual(result["client_snapshot_by_connection"], {
+            "oneshot": {"n": 1, "p50": 70.0, "p95": 70.0}, "resident": {"n": 2, "p50": 21.0, "p95": 23.0},
+            "spare": {"n": 1, "p50": 24.0, "p95": 24.0}})
+        self.assertNotIn("helper.connection", result["all"]["stages"])
+        self.assertEqual(result["all"]["stages"]["helper.connection_uses"]["n"], 4)
+        self.assertIn("helper.client_snapshot per connection:", self.dump())
+        self.write("picker-trace.jsonl", [record(1)])
+        self.assertNotIn("client_snapshot_by_connection", json.loads(self.dump("--json")))
+
     def test_percentile_is_nearest_rank(self):
         values = list(range(1, 21))
         self.assertEqual((trace.percentile(values, 50), trace.percentile(values, 95)), (10, 19))

@@ -138,6 +138,8 @@ ci_leg() {
     cargo test --release --locked --features macos-picker --manifest-path rust/Cargo.toml || rc=1
     say "rust sender tests, debug: only a debug imux runs the open stub (ci.yml: Rust sender tests (debug))"
     cargo test --locked --features macos-picker --manifest-path rust/Cargo.toml --test mac_poke || rc=1
+    say "rust local-connection policy tests, debug: only a debug imux reads INTERDIMUX_LOCAL_POLICY (ci.yml: Rust local-connection policy tests (debug))"
+    cargo test --locked --features macos-picker --manifest-path rust/Cargo.toml --test mac_picker local_policy || rc=1
     check_macos || rc=1
     msrv_test || rc=1
   fi

@@ -110,4 +110,6 @@ end
 return { version = 1, sessions = listed.sessions, views = views, errors = errors,
   metadata = metadata, incomplete_metadata = incomplete_metadata,
   host_id = status and status.host_id, local_host_id = local_host_id,
+  -- The resident connection compares it with its handshake's (M-813).
+  instance_id = status and status.instance_id,
   sessions_only = args.sessions_only or nil }

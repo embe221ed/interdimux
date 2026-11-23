@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""A counting `rex` stand-in for the resident local connection (M-813).
+
+Never contacts a server. Control files live in $IMUX_TEST_ROOT:
+  spawns       one line per invocation: "resident|oneshot|other <pid>"
+  requests     one line per request the resident child read: "<pid> <line>"
+  unread_requests  a line written before `ready` was read, on a child that
+               answers ready=false ("<pid> <line>"): a state-changing call
+               must never put one here
+  mode         ok (default) | stall (sleep 30 s) | eof (exit) | bad (junk) |
+               error (an in-band error, as after a server restart)
+  instance     instance_id for the handshake and each snapshot ("instance:1")
+  ready_fails  N: the next N resident children answer ready=false, after
+               waiting 300 ms for a request written ahead of `ready`
+  ready_delay  seconds a resident child waits before answering ready=true
+  oneshot      exists: print the capability marker, like a legacy CLI
+  exit_empty   exists: the server reports exit_empty
+  no_app       exists: client.list has no app client
+  call_stall   seconds a `call` sleeps before replying
+  call_error   exists: a `call` returns this in-band error text
+  call_not_run exists: a state `call` reports a failed precheck
+"""
+import json
+import os
+import select
+import sys
+import time
+
+root = os.environ["IMUX_TEST_ROOT"]
+
+
+def path(name):
+    return os.path.join(root, name)
+
+
+def text(name, default=None):
+    try:
+        with open(path(name)) as handle:
+            return handle.read().strip()
+    except FileNotFoundError:
+        return default
+
+
+def log(name, line):
+    with open(path(name), "a") as handle:
+        handle.write(line + "\n")
+
+
+class Stdin:
+    """Lines straight from fd 0. Python's buffered stdin could hold a line
+    that select() then cannot see; this reader keeps its own buffer."""
+
+    def __init__(self):
+        self.buffer = b""
+
+    def readline(self, timeout=None):
+        """The next line ("" at EOF), or None if none came within timeout."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while b"\n" not in self.buffer:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([0], [], [], remaining)[0]:
+                    return None
+            chunk = os.read(0, 65536)
+            if not chunk:
+                rest, self.buffer = self.buffer, b""
+                return rest.decode()
+            self.buffer += chunk
+        line, self.buffer = self.buffer.split(b"\n", 1)
+        return line.decode() + "\n"
+
+
+def emit(value):
+    sys.stdout.write((value if isinstance(value, str) else json.dumps(value)) + "\n")
+    sys.stdout.flush()
+
+
+def clients():
+    if os.path.exists(path("no_app")):
+        return {"clients": []}
+    return {"clients": [{"client_id": "client:mac", "info": {"kind": "app", "platform": "macos"},
+                         "principal": {"kind": "peer", "transport": "unix"}}]}
+
+
+def snapshot():
+    return {"version": 1, "host_id": "local", "local_host_id": "local",
+            "instance_id": text("instance", "instance:1"),
+            "sessions": [{"session_id": "session:local", "label": "Local workspace"}],
+            "views": {"session:local": {"windows": []}}}
+
+
+def resident():
+    log("spawns", f"resident {os.getpid()}")
+    if os.path.exists(path("oneshot")):
+        emit('"imux-local-oneshot"')
+        return
+    stdin = Stdin()
+    handshake = stdin.readline()
+    if not handshake:
+        return
+    log("handshakes", f"{os.getpid()} {handshake.strip()}")
+    fails = int(text("ready_fails", "0") or 0)
+    if fails > 0:
+        with open(path("ready_fails"), "w") as handle:
+            handle.write(str(fails - 1))
+        # A request written before `ready` was read shows up here. Logged
+        # before answering, so the helper's kill cannot race the log.
+        early = stdin.readline(timeout=0.3)
+        if early:
+            log("unread_requests", f"{os.getpid()} {early.strip()}")
+        emit({"imux_local": 1, "ready": False, "error": "server starting"})
+        return
+    if handshake.strip() != f"{os.getpid()} {os.getuid()}":
+        emit({"imux_local": 1, "ready": False, "not_local": True})
+        return
+    delay = text("ready_delay")
+    if delay:
+        time.sleep(float(delay))
+    emit({"imux_local": 1, "ready": True, "instance_id": text("instance", "instance:1"),
+          "host_id": "local", "exit_empty": os.path.exists(path("exit_empty"))})
+    while True:
+        line = stdin.readline()
+        if not line:
+            return
+        log("requests", f"{os.getpid()} {line.strip()}")
+        mode = text("mode", "ok")
+        if mode == "stall":
+            time.sleep(30)
+        if mode == "eof":
+            return
+        if mode == "bad":
+            emit("not json")
+            continue
+        request = json.loads(line)
+        reply = {"seq": request["seq"]}
+        if mode == "error":
+            reply["error"] = "reading API control: EOF"
+        elif request["op"] in ("collect_native", "collect"):
+            if request["op"] == "collect_native":
+                reply["clients"] = clients()
+            reply["snapshot"] = snapshot()
+        elif request["op"] == "call":
+            stall = text("call_stall")
+            if stall:
+                time.sleep(float(stall))
+            if os.path.exists(path("call_error")):
+                reply["error"] = text("call_error")
+            elif request["kind"] == "state" and os.path.exists(path("call_not_run")):
+                reply["not_run"] = "instance_changed"
+            else:
+                reply["result"] = {"method": request["method"], "params": request["params"]}
+        else:
+            reply["error"] = "unknown op"
+        emit(reply)
+
+
+def main():
+    argv = sys.argv[1:]
+    if "-e" in argv:
+        script = argv[argv.index("-e") + 1]
+        if "imux-local-connection" in script:
+            return resident()
+        log("spawns", f"other {os.getpid()}")
+        return 1
+    if "do" in argv and "-" in argv:
+        log("spawns", f"oneshot {os.getpid()}")
+        source = sys.stdin.read()
+        if "return {clients=clients,snapshot=" in source:
+            emit({"clients": clients(), "snapshot": snapshot()})
+        else:
+            emit(snapshot())
+        return 0
+    log("spawns", f"other {os.getpid()}")
+    return 1
+
+
+sys.exit(main() or 0)

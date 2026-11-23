@@ -274,6 +274,14 @@ jobs:
         if: matrix.renderer == 'rust'
         run: cargo test --locked --features macos-picker --manifest-path rust/Cargo.toml --test mac_poke
 
+      # The resident local connection's lifetime tests (idle demotion, the
+      # lazy expiry checks, exit-on-empty linger) shorten its 15 min / 2 h /
+      # 60 s bounds through INTERDIMUX_LOCAL_POLICY, which only a debug imux
+      # reads, so under --release they skip themselves too.
+      - name: Rust local-connection policy tests (debug)
+        if: matrix.renderer == 'rust'
+        run: cargo test --locked --features macos-picker --manifest-path rust/Cargo.toml --test mac_picker local_policy
+
       # The macOS process backend (rust/src/macproc.rs) is not even compiled
       # on Linux. The std targets type-check the core and native helper for
       # both Macs; the macos job also compiles the AppKit frontend natively.
@@ -432,6 +440,10 @@ jobs:
       - name: Rust sender tests (debug)
         if: ${{ !cancelled() && steps.rust-tests.outcome != 'skipped' }}
         run: cargo test --locked --features macos-picker --manifest-path rust/Cargo.toml --test mac_poke
+
+      - name: Rust local-connection policy tests (debug)
+        if: ${{ !cancelled() && steps.rust-tests.outcome != 'skipped' }}
+        run: cargo test --locked --features macos-picker --manifest-path rust/Cargo.toml --test mac_picker local_policy
 
       # These use temporary helpers and offscreen AppKit views. They never
       # launch the picker or mutate a live Rex session. Run all suites even

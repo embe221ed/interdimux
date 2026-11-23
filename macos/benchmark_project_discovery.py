@@ -47,7 +47,9 @@ exec /bin/cat "$IMUX_BENCHMARK_SNAPSHOT"
     return {'PATH': '/bin:/usr/bin', 'HOME': str(root), 'XDG_DATA_HOME': str(root / 'data'),
             'XDG_CONFIG_HOME': str(root / 'config'), 'INTERDIMUX_PROJECT_DIRS': str(projects),
             'INTERDIMUX_SHOW_DIRS': 'on', 'INTERDIMUX_USE_ZOXIDE': 'off',
-            'INTERDIMUX_REX_BIN': str(rex), 'IMUX_BENCHMARK_SNAPSHOT': str(reply)}, occupied
+            'INTERDIMUX_REX_BIN': str(rex), 'IMUX_BENCHMARK_SNAPSHOT': str(reply),
+            # The stub answers one-shot scripts only; keep M-813's resident child off.
+            'INTERDIMUX_LOCAL_CONNECTION': 'off'}, occupied
 
 
 def compare(helpers, rounds, directory_count, session_count):

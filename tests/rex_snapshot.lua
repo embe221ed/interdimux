@@ -34,7 +34,7 @@ rex = {
       assert(args.event_scope == (rex.args.live_refresh and "all" or "session"))
       return { sessions = copy(sessions) }
     end
-    if method == "server.status" then return { host_id = "host:local" } end
+    if method == "server.status" then return { host_id = "host:local", instance_id = "instance:1" } end
     local name = assert(method:match("^com%.superlogical%.terminal%.(.+)$"), method)
     assert(args.block_id ~= "app:a" and args.block_id ~= "block:picker", "queried a nonterminal or the picker")
     calls[name] = calls[name] + 1
@@ -61,6 +61,8 @@ local function collect(previous, dirty_blocks, dirty_sessions)
 end
 local initial = collect()
 assert(calls.total == 304 and calls.views == 2 and calls.process == 100)
+-- The resident connection compares it with its handshake's (M-813).
+assert(initial.instance_id == "instance:1")
 assert(initial.metadata["app:a"] == nil and initial.metadata["block:picker"] == nil)
 rex.args.sessions_only = true
 local catalog = collect()

@@ -14,6 +14,10 @@ results), so across builds compare `helper.open`, the old `total`.
 A `duplicate` record is a press that already arrived by the other transport
 (M-805). It counts as an outcome but adds no stage samples: it carries the
 same press's `lua_ms`, which the first arrival already contributed.
+
+`helper.connection` says how the helper collected (M-813): `resident`,
+`spare` (a child's first exchange) or `oneshot` (a new `rex` CLI). The dump
+also gives `helper.client_snapshot` per connection kind.
 """
 import argparse
 from collections import Counter
@@ -129,6 +133,16 @@ def report(records, last=200, event="open"):
             build: summarize([record for record in selected if label(record.get("build")) == build], event)
                    ["stages"].get("helper.open")
             for build in builds}
+    if event == "open":
+        by_connection = {}
+        for record in selected:
+            helper = record.get("helper")
+            if isinstance(helper, dict) and isinstance(helper.get("connection"), str):
+                by_connection.setdefault(helper["connection"], []).append(record)
+        if by_connection:
+            result["client_snapshot_by_connection"] = {
+                name: summarize(members, event)["stages"].get("helper.client_snapshot")
+                for name, members in sorted(by_connection.items())}
     groups = {}
     for record in selected:
         groups.setdefault(tuple(label(record.get(key)) for key in GROUP_KEYS), []).append(record)
@@ -168,6 +182,12 @@ def render(result, directory):
             text = "no samples" if stage is None else \
                 f"n={stage['n']} p50={format_value(stage['p50'])} p95={format_value(stage['p95'])}"
             lines.append(f"    {build:<20} {text}")
+    if "client_snapshot_by_connection" in result:
+        lines.append("  helper.client_snapshot per connection:")
+        for name, stage in result["client_snapshot_by_connection"].items():
+            text = "no samples" if stage is None else \
+                f"n={stage['n']} p50={format_value(stage['p50'])} p95={format_value(stage['p95'])}"
+            lines.append(f"    {name:<20} {text}")
     for group in result["groups"]:
         lines.append("")
         lines.append(" · ".join(group[key] for key in GROUP_KEYS) + f" (n={group['n']})")

@@ -36,6 +36,8 @@ mod proc;
 mod projects;
 mod render;
 mod rex;
+#[cfg(feature = "macos-picker")]
+mod rex_local;
 mod rex_ready;
 mod search;
 mod startup;

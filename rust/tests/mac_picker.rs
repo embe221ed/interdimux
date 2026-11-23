@@ -115,6 +115,8 @@ fi
 "#).unwrap();
     fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
     let mut child = Command::new(&helper)
+        // M-813: the resident connection is off unless a test exercises it.
+        .env("INTERDIMUX_LOCAL_CONNECTION", "off")
         .args(["macos-serve"])
         .env("HOME", &temp)
         .env("INTERDIMUX_REX_BIN", &rex)
@@ -386,6 +388,17 @@ impl Serve {
         response
     }
 
+    /// Like `exchange`, but an error reply is returned, not asserted.
+    fn raw(&mut self, mut request: Value) -> Value {
+        self.serial += 1;
+        request["id"] = json!(self.serial);
+        writeln!(self.input, "{request}").unwrap();
+        self.input.flush().unwrap();
+        let mut line = String::new();
+        assert!(self.output.read_line(&mut line).unwrap() > 0, "helper closed before replying to {request}");
+        serde_json::from_str(&line).unwrap()
+    }
+
     fn close(self) {
         let Self { mut child, input, .. } = self;
         drop(input);
@@ -485,7 +498,9 @@ esac
     fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
     let command = || {
         let mut command = Command::new(&helper);
-        command.env("HOME", &temp)
+        // M-813: the resident connection is off unless a test exercises it.
+        command.env("INTERDIMUX_LOCAL_CONNECTION", "off")
+            .env("HOME", &temp)
             .env("INTERDIMUX_REX_BIN", &rex)
             .env("REX_SERVER", "picker-home")
             .env("IMUX_TEST_ROOT", &temp)
@@ -673,6 +688,8 @@ esac
 #[test]
 fn reveal_callback_rejects_replaced_local_process_before_automation() {
     let output = Command::new(env!("CARGO_BIN_EXE_imux"))
+        // M-813: the resident connection is off unless a test exercises it.
+        .env("INTERDIMUX_LOCAL_CONNECTION", "off")
         .args(["macos-serve", "--show-session", &std::process::id().to_string(),
             "old-birth", "remote", "session:remote"])
         .output()
@@ -725,6 +742,8 @@ esac
 "#).unwrap();
     fs::set_permissions(&rex, fs::Permissions::from_mode(0o700)).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_imux"))
+        // M-813: the resident connection is off unless a test exercises it.
+        .env("INTERDIMUX_LOCAL_CONNECTION", "off")
         .arg("macos-serve")
         .env("HOME", &temp)
         .env("INTERDIMUX_REX_BIN", &rex)
@@ -807,6 +826,8 @@ fn native_picker_normalization_uses_declared_letters_without_false_matches() {
         .collect();
     fs::write(&path, json!({"rows":rows}).to_string()).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_imux"))
+        // M-813: the resident connection is off unless a test exercises it.
+        .env("INTERDIMUX_LOCAL_CONNECTION", "off")
         .args(["macos-serve", "--fixture"])
         .arg(&path)
         .env("INTERDIMUX_REX_BIN", "/imux-test-do-not-connect-to-rex")
@@ -891,6 +912,8 @@ fn native_picker_json_lines_process_keeps_queries_local_and_ids_stable() {
     ]);
     fs::write(&path, json!({"rows":rows}).to_string()).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_imux"))
+        // M-813: the resident connection is off unless a test exercises it.
+        .env("INTERDIMUX_LOCAL_CONNECTION", "off")
         .args(["macos-serve", "--fixture"])
         .arg(&path)
         // Any accidental fallback to Rex must fail without reaching an app.
@@ -1120,6 +1143,8 @@ esac
     fs::set_permissions(&rex, fs::Permissions::from_mode(0o700)).unwrap();
     for mode in ["stream", "legacy"] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_imux"))
+            // M-813: the resident connection is off unless a test exercises it.
+            .env("INTERDIMUX_LOCAL_CONNECTION", "off")
             .arg("macos-serve")
             .env("INTERDIMUX_REX_BIN", &rex)
             .env("IMUX_TEST_PREVIEW", mode)
@@ -1200,6 +1225,8 @@ fn native_picker_reports_queue_time_and_open_stamps() {
     // open fails the way an unreachable Rex would.
     fs::write(&path, "{}").unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_imux"))
+        // M-813: the resident connection is off unless a test exercises it.
+        .env("INTERDIMUX_LOCAL_CONNECTION", "off")
         .args(["macos-serve", "--fixture"])
         .arg(&path)
         // Any accidental fallback to Rex must fail without reaching an app.
@@ -1281,4 +1308,489 @@ fn native_picker_reports_queue_time_and_open_stamps() {
     drop(input);
     assert!(child.wait().unwrap().success());
     fs::remove_file(&path).unwrap();
+}
+
+/// M-813: a counting `rex` stand-in (rust/tests/rex_local_stub.py) for the
+/// helper's resident local connection. The helper's environment is cleared,
+/// `rex` is the stub, and REX_SERVER names a socket that does not exist, so a
+/// stub-resolution bug can never reach a live Rex server.
+#[cfg(unix)]
+struct LocalShim {
+    root: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl LocalShim {
+    fn new(name: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("imux-local-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let rex = root.join("rex");
+        fs::write(&rex, include_str!("rex_local_stub.py")).unwrap();
+        fs::set_permissions(&rex, fs::Permissions::from_mode(0o700)).unwrap();
+        Self { root }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_imux"));
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &self.root)
+            .env("XDG_STATE_HOME", self.root.join("state"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("INTERDIMUX_REX_BIN", self.root.join("rex"))
+            .env("REX_SERVER", "unix:///nonexistent")
+            .env("IMUX_TEST_ROOT", &self.root)
+            .env("INTERDIMUX_SHOW_DIRS", "off")
+            .env("INTERDIMUX_USE_ZOXIDE", "off")
+            .env("INTERDIMUX_HYDRATE", "off");
+        command
+    }
+
+    fn set(&self, name: &str, value: &str) {
+        fs::write(self.root.join(name), value).unwrap();
+    }
+
+    fn clear(&self, name: &str) {
+        let _ = fs::remove_file(self.root.join(name));
+    }
+
+    fn lines(&self, name: &str) -> Vec<String> {
+        fs::read_to_string(self.root.join(name)).unwrap_or_default().lines().map(str::to_owned).collect()
+    }
+
+    fn spawned(&self, kind: &str) -> Vec<u32> {
+        let prefix = format!("{kind} ");
+        self.lines("spawns").iter().filter_map(|line| line.strip_prefix(&prefix)).map(|pid| pid.parse().unwrap()).collect()
+    }
+
+    /// Requests the resident children read, by `op`.
+    fn requests(&self, op: &str) -> usize {
+        let needle = format!(r#""op":"{op}""#);
+        self.lines("requests").iter().filter(|line| line.contains(&needle)).count()
+    }
+
+    /// A child starts after the reply; the stub logs itself once running.
+    fn wait_resident(&self, count: usize) -> u32 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.spawned("resident").len() < count {
+            assert!(std::time::Instant::now() < deadline, "no resident child #{count}: {:?}", self.lines("spawns"));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        *self.spawned("resident").last().unwrap()
+    }
+
+    /// Long enough for any spawn the helper wrongly started to log itself.
+    fn settle(&self) {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LocalShim {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(unix)]
+fn alive(pid: u32) -> bool {
+    Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().unwrap().success()
+}
+
+#[cfg(unix)]
+fn local_open() -> Value {
+    // preview_only: no remote discovery, so the only `rex` spawns are local.
+    json!({"type":"open","preview_only":true,"context":{"client_id":"client:mac"}})
+}
+
+#[cfg(unix)]
+fn connection(reply: &Value) -> (String, Option<String>) {
+    let timing = if reply["open_timing_ms"].is_object() && reply.get("refresh_timing_ms").is_none() {
+        &reply["open_timing_ms"]
+    } else {
+        &reply["refresh_timing_ms"]
+    };
+    (
+        timing["connection"].as_str().unwrap_or_default().to_owned(),
+        timing["connection_fallback"].as_str().map(str::to_owned),
+    )
+}
+
+#[cfg(unix)]
+fn served(kind: &str, fallback: Option<&str>) -> (String, Option<String>) {
+    (kind.to_owned(), fallback.map(str::to_owned))
+}
+
+/// M-813: warm opens and Cmd+R start no `rex` process; any failure of the
+/// resident child falls back to the one-shot CLI and starts a new child.
+#[cfg(unix)]
+#[test]
+fn resident_connection_serves_warm_opens_and_recovers_from_each_failure() {
+    use std::time::{Duration, Instant};
+    let shim = LocalShim::new("warm");
+    let mut serve = Serve::spawn(shim.command());
+
+    // 1. The first open is one-shot; its reply starts the resident child.
+    let first = serve.exchange(local_open());
+    assert_eq!(first["rows"][0]["id"], "session:local");
+    assert_eq!(connection(&first), served("oneshot", Some("first_open")));
+    shim.wait_resident(1);
+    assert_eq!(shim.spawned("oneshot").len(), 1);
+
+    // 2. 10 opens and 5 refreshes start nothing.
+    let mut resident_refresh = Value::Null;
+    for index in 0..10 {
+        let open = serve.exchange(local_open());
+        assert_eq!(open["rows"][0]["id"], "session:local");
+        assert_eq!(connection(&open), served(if index == 0 { "spare" } else { "resident" }, None));
+        if index == 0 {
+            // The stub's one-shot and resident replies carry the same data, so
+            // the real one-shot route (rex::collect_native) and the resident
+            // route must build the same rows.
+            assert_eq!(open["rows"], first["rows"]);
+            assert_eq!(open["preferred_id"], first["preferred_id"]);
+        }
+        if index % 2 == 0 {
+            let refresh = serve.exchange(json!({"type":"refresh"}));
+            assert_eq!(connection(&refresh), served("resident", None));
+            assert!(refresh["refresh_timing_ms"]["client_snapshot"].is_number());
+            resident_refresh = refresh["rows"].clone();
+        }
+    }
+    let last = serve.exchange(json!({"type":"refresh"}));
+    assert_eq!(last["refresh_timing_ms"]["connection_uses"], 16);
+    shim.settle();
+    assert_eq!((shim.spawned("oneshot").len(), shim.spawned("resident").len()), (1, 1));
+    assert!(shim.spawned("other").is_empty());
+    // One fresh client.list per open, none per refresh.
+    assert_eq!((shim.requests("collect_native"), shim.requests("collect")), (10, 6));
+
+    // A client that left between opens is rejected, as today.
+    shim.set("no_app", "");
+    let rejected = serve.raw(local_open());
+    assert_eq!(rejected["type"], "error");
+    assert!(rejected["message"].as_str().unwrap().contains("connected local macOS"), "{rejected}");
+    shim.clear("no_app");
+    assert_eq!(connection(&serve.exchange(local_open())), served("resident", None));
+
+    // 3. A restarted server (new instance id): one-shot, then a new child.
+    shim.set("instance", "instance:2");
+    assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("instance_changed")));
+    shim.wait_resident(2);
+    for index in 0..3 {
+        let open = serve.exchange(local_open());
+        assert_eq!(connection(&open), served(if index == 0 { "spare" } else { "resident" }, None));
+    }
+    shim.settle();
+    assert_eq!((shim.spawned("oneshot").len(), shim.spawned("resident").len()), (2, 2));
+
+    // 4-6. EOF, junk and an in-band error (a CLI whose server restarted
+    // stays alive and reports a transport error): one-shot, then a new child.
+    for (count, mode, reason) in [(3, "eof", "eof"), (4, "bad", "bad_reply"), (5, "error", "script")] {
+        shim.set("mode", mode);
+        let open = serve.exchange(local_open());
+        assert_eq!(open["rows"][0]["id"], "session:local");
+        assert_eq!(connection(&open), served("oneshot", Some(reason)));
+        shim.set("mode", "ok");
+        shim.wait_resident(count);
+        assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+    }
+
+    // A Cmd+R the one-shot route answers (rex::collect) builds the rows a
+    // resident Cmd+R built.
+    shim.set("mode", "eof");
+    let refresh = serve.exchange(json!({"type":"refresh"}));
+    assert_eq!(connection(&refresh), served("oneshot", Some("eof")));
+    assert_eq!(refresh["rows"], resident_refresh);
+    shim.set("mode", "ok");
+    shim.wait_resident(6);
+    assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+
+    // 5. A stalled child: the deadline kills it and the one-shot answers.
+    let stalled = *shim.spawned("resident").last().unwrap();
+    shim.set("mode", "stall");
+    let started = Instant::now();
+    let open = serve.exchange(local_open());
+    let elapsed = started.elapsed();
+    assert_eq!(connection(&open), served("oneshot", Some("timeout")));
+    assert!(elapsed >= Duration::from_millis(1900) && elapsed < Duration::from_secs(5), "{elapsed:?}");
+    assert!(!alive(stalled), "the stalled child survived its deadline");
+    shim.set("mode", "ok");
+    let resident = shim.wait_resident(7);
+    assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+    assert_eq!(shim.spawned("oneshot").len(), 7);
+
+    // 7. A killed helper takes its child with it (stdin EOF).
+    assert!(alive(resident));
+    serve.child.kill().unwrap();
+    serve.child.wait().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while alive(resident) {
+        assert!(Instant::now() < deadline, "the resident child outlived its helper");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// M-813 shim 8: a server still starting answers ready=false. That is an
+/// ordinary drop: one respawn, then a spare. Never `Disabled`.
+#[cfg(unix)]
+#[test]
+fn a_failed_handshake_respawns_once_and_never_disables() {
+    let shim = LocalShim::new("handshake");
+    shim.set("ready_fails", "1");
+    let mut serve = Serve::spawn(shim.command());
+    assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("first_open")));
+    shim.wait_resident(1);
+    assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("handshake")));
+    shim.wait_resident(2);
+    assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+    assert_eq!(connection(&serve.exchange(local_open())), served("resident", None));
+    shim.settle();
+    assert_eq!((shim.spawned("oneshot").len(), shim.spawned("resident").len()), (2, 2));
+    serve.close();
+}
+
+/// M-813 shim 9: only the capability marker disables the connection.
+#[cfg(unix)]
+#[test]
+fn a_cli_without_line_streaming_disables_the_connection() {
+    let shim = LocalShim::new("legacy");
+    shim.set("oneshot", "");
+    let mut serve = Serve::spawn(shim.command());
+    for index in 0..5 {
+        let open = serve.exchange(local_open());
+        assert_eq!(open["rows"][0]["id"], "session:local");
+        assert_eq!(connection(&open), served("oneshot", Some(if index == 0 { "first_open" } else { "disabled" })));
+        if index == 0 {
+            shim.wait_resident(1);
+        }
+    }
+    shim.settle();
+    assert_eq!((shim.spawned("oneshot").len(), shim.spawned("resident").len()), (5, 1));
+    serve.close();
+}
+
+/// M-813 shim 10: the kill switch starts no resident child at all.
+#[cfg(unix)]
+#[test]
+fn the_kill_switch_keeps_every_collection_oneshot() {
+    let shim = LocalShim::new("off");
+    let mut command = shim.command();
+    command.env("INTERDIMUX_LOCAL_CONNECTION", "off");
+    let mut serve = Serve::spawn(command);
+    for _ in 0..3 {
+        assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("off")));
+    }
+    assert_eq!(connection(&serve.exchange(json!({"type":"refresh"}))), served("oneshot", Some("off")));
+    shim.settle();
+    assert_eq!((shim.spawned("oneshot").len(), shim.spawned("resident").len()), (4, 0));
+    serve.close();
+}
+
+/// M-813 shim 11: three failed handshakes in a row stop spawning for the
+/// backoff window (60 s), so a permanent cause adds no process per open.
+#[cfg(unix)]
+#[test]
+fn repeated_handshake_failures_back_off() {
+    let shim = LocalShim::new("backoff");
+    shim.set("ready_fails", "10");
+    let mut serve = Serve::spawn(shim.command());
+    for count in 1..=3 {
+        serve.exchange(local_open());
+        shim.wait_resident(count);
+    }
+    for _ in 0..2 {
+        let open = serve.exchange(local_open());
+        assert_eq!(connection(&open).0, "oneshot");
+    }
+    shim.settle();
+    assert_eq!((shim.spawned("oneshot").len(), shim.spawned("resident").len()), (5, 3));
+    serve.close();
+}
+
+/// M-813: a child that is ready but fails every first collection (here an
+/// in-band script error) is a permanent cause like a failed handshake: three
+/// such children, then the backoff, not one more `rex` on every open.
+#[cfg(unix)]
+#[test]
+fn a_child_that_fails_every_collection_backs_off() {
+    let shim = LocalShim::new("fail-backoff");
+    let mut serve = Serve::spawn(shim.command());
+    assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("first_open")));
+    shim.wait_resident(1);
+    shim.set("mode", "error");
+    let mut fallbacks = Vec::new();
+    for _ in 0..6 {
+        let open = serve.exchange(local_open());
+        assert_eq!(open["rows"][0]["id"], "session:local");
+        fallbacks.push(connection(&open));
+    }
+    let script = served("oneshot", Some("script"));
+    let backoff = served("oneshot", Some("backoff"));
+    assert_eq!(fallbacks, [script.clone(), script.clone(), script, backoff.clone(), backoff.clone(), backoff]);
+    shim.settle();
+    assert_eq!((shim.spawned("oneshot").len(), shim.spawned("resident").len()), (7, 3));
+    serve.close();
+}
+
+/// M-813: a served collection ends a run of failures, so failures spread
+/// over a helper's life (one per server restart, say) never add up to a
+/// backoff.
+#[cfg(unix)]
+#[test]
+fn a_served_collection_resets_the_spawn_backoff() {
+    let shim = LocalShim::new("backoff-reset");
+    shim.set("ready_fails", "2");
+    let mut serve = Serve::spawn(shim.command());
+    assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("first_open")));
+    for count in 1..=2 {
+        shim.wait_resident(count);
+        assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("handshake")));
+    }
+    shim.wait_resident(3);
+    // Two failures so far; this spare's collection resets the count.
+    assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+    // A used child's failure is not counted; its replacement fails its
+    // handshake. Without the reset that would be the third in a row.
+    shim.set("ready_fails", "1");
+    shim.set("mode", "eof");
+    assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("eof")));
+    shim.set("mode", "ok");
+    shim.wait_resident(4);
+    assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("handshake")));
+    shim.wait_resident(5);
+    assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+    serve.close();
+}
+
+/// M-813 lifetime policy. Debug builds read INTERDIMUX_LOCAL_POLICY; release
+/// ignores it, so these skip themselves under --release. CI runs them in a
+/// debug build (`--test mac_picker local_policy`, docs/CI.md).
+#[cfg(unix)]
+mod local_policy {
+    use super::*;
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
+
+    fn policy_serve(shim: &LocalShim, policy: &str) -> Option<Serve> {
+        if !cfg!(debug_assertions) {
+            eprintln!("skipped: a release imux ignores INTERDIMUX_LOCAL_POLICY");
+            return None;
+        }
+        let mut command = shim.command();
+        command.env("INTERDIMUX_LOCAL_POLICY", policy);
+        Some(Serve::spawn(command))
+    }
+
+    fn wait_dead(pid: u32, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while alive(pid) {
+            assert!(Instant::now() < deadline, "{what}");
+            sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The janitor demotes an attached child idle past `hot_idle` to a
+    /// spare, and leaves the spare alone: hours idle are spent as a spare,
+    /// not as a new `rex` every `hot_idle`.
+    #[test]
+    fn an_idle_attached_child_is_demoted_to_a_spare() {
+        let shim = LocalShim::new("hot-idle");
+        let Some(mut serve) = policy_serve(&shim, "hot_idle_ms=200") else { return };
+        serve.exchange(local_open());
+        let attached = shim.wait_resident(1);
+        assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+        sleep(Duration::from_millis(300));
+        let spare = shim.wait_resident(2);
+        assert_ne!(spare, attached);
+        wait_dead(attached, "the demoted child survived");
+        // More than twice `hot_idle` with no open: the spare is kept.
+        sleep(Duration::from_millis(500));
+        assert_eq!(shim.spawned("resident").len(), 2, "an idle spare was replaced: {:?}", shim.lines("spawns"));
+        assert!(alive(spare));
+        let open = serve.exchange(local_open());
+        assert_eq!(connection(&open), served("spare", None));
+        assert_eq!(open["open_timing_ms"]["connection_uses"], 1);
+        assert_eq!(shim.spawned("oneshot").len(), 1);
+        serve.close();
+    }
+
+    /// With no janitor (its park runs on a clock that stops in sleep), the
+    /// check at the start of the exchange retires an attached child idle
+    /// past `hot_idle`.
+    #[test]
+    fn an_idle_attached_child_is_retired_by_the_lazy_check() {
+        let shim = LocalShim::new("lazy-idle");
+        let Some(mut serve) = policy_serve(&shim, "hot_idle_ms=200,janitor=off") else { return };
+        serve.exchange(local_open());
+        let attached = shim.wait_resident(1);
+        assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+        sleep(Duration::from_millis(300));
+        assert!(alive(attached), "no janitor runs here");
+        assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("expired")));
+        wait_dead(attached, "the idle attached child survived the lazy check");
+        assert_ne!(shim.wait_resident(2), attached);
+        assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+        serve.close();
+    }
+
+    /// The lazy check alone (no janitor) retires a child older than `max_age`.
+    #[test]
+    fn an_old_child_is_retired_by_the_lazy_check() {
+        let shim = LocalShim::new("max-age");
+        let Some(mut serve) = policy_serve(&shim, "max_age_ms=200,janitor=off") else { return };
+        serve.exchange(local_open());
+        let old = shim.wait_resident(1);
+        sleep(Duration::from_millis(300));
+        assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("expired")));
+        assert!(!alive(old));
+        assert_ne!(shim.wait_resident(2), old);
+        assert_eq!(shim.spawned("oneshot").len(), 2);
+        serve.close();
+    }
+
+    /// A server that exits when empty keeps no idle child and no spare.
+    #[test]
+    fn an_exit_on_empty_server_keeps_no_idle_child() {
+        let shim = LocalShim::new("exit-empty");
+        shim.set("exit_empty", "");
+        let Some(mut serve) = policy_serve(&shim, "linger_ms=200") else { return };
+        serve.exchange(local_open());
+        let child = shim.wait_resident(1);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while alive(child) {
+            assert!(Instant::now() < deadline, "the idle child kept the server alive");
+            sleep(Duration::from_millis(20));
+        }
+        shim.settle();
+        assert_eq!(shim.spawned("resident").len(), 1, "a spare appeared for an exit-on-empty server");
+        assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("expired")));
+        shim.wait_resident(2);
+        shim.settle();
+        assert_eq!(shim.spawned("resident").len(), 2);
+        serve.close();
+    }
+
+    /// The lazy check alone (no janitor) drops a child of an exit-on-empty
+    /// server once it has been idle past `linger`.
+    #[test]
+    fn an_exit_on_empty_child_is_dropped_by_the_lazy_check() {
+        let shim = LocalShim::new("lazy-linger");
+        shim.set("exit_empty", "");
+        let Some(mut serve) = policy_serve(&shim, "linger_ms=200,janitor=off") else { return };
+        serve.exchange(local_open());
+        let child = shim.wait_resident(1);
+        // This exchange reads the handshake, which reports exit_empty.
+        assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+        sleep(Duration::from_millis(300));
+        assert!(alive(child), "no janitor runs here");
+        assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("expired")));
+        wait_dead(child, "the lingering child survived the lazy check");
+        assert_ne!(shim.wait_resident(2), child);
+        serve.close();
+    }
 }

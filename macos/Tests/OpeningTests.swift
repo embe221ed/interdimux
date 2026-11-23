@@ -888,7 +888,9 @@ struct OpeningTests {
                             "imux_rx_ns": clock_gettime_nsec_np(CLOCK_UPTIME_RAW), "imux_rx_bytes": 1234,
                             "queued_ms": 0.21, "elapsed_ms": 0.75,
                             "open_timing_ms": ["client_snapshot": 0.5, "open": 0.7, "total": 0.74,
-                                               "helper_first_open": true, "label": "session:alpha"] as [String: Any]])
+                                               "helper_first_open": true, "label": "session:alpha",
+                                               "connection": "resident", "connection_uses": 3,
+                                               "connection_fallback": "session:alpha"] as [String: Any]])
         }
         func records(_ picker: PickerApplication, _ count: Int) -> (raw: [String], parsed: [[String: Any]]) {
             // Spin until the commit observers fire, then drain the writer.
@@ -943,9 +945,11 @@ struct OpeningTests {
                   && number(first, "reply_bytes") == 1234 && number(first, "row_count") == 3,
                   "Reply fields were not recorded: \(raw[0])")
         let helper = first["helper"] as? [String: Any] ?? [:]
-        try check(Set(helper.keys) == ["client_snapshot", "open", "total", "helper_first_open"]
-                  && helper["helper_first_open"] as? Bool == true && number(helper, "total") == 0.74,
-                  "Helper stages must keep numbers and booleans only: \(helper)")
+        // M-813's two enum stages are kept only as short lowercase tokens.
+        try check(Set(helper.keys) == ["client_snapshot", "open", "total", "helper_first_open", "connection", "connection_uses"]
+                  && helper["helper_first_open"] as? Bool == true && number(helper, "total") == 0.74
+                  && helper["connection"] as? String == "resident" && number(helper, "connection_uses") == 3,
+                  "Helper stages must keep numbers, booleans and enum tokens only: \(helper)")
         try check(first["rows_changed"] as? Bool == true && (number(first, "rows_ms") ?? -1) >= (number(first, "open_ms") ?? 0)
                   && first["outcome"] as? String == "rows", "A fresh open must finish as rows: \(raw[0])")
 
