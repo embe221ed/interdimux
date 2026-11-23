@@ -19,55 +19,7 @@ struct PickerSettings {
     }
 
     /// Benchmark, capture and fixture runs never trace.
-    static func allowsTrace(_ arguments: [String]) -> Bool {
-        !arguments.contains { ["--benchmark-output", "--benchmark-open-output", "--capture", "--fixture"].contains($0) }
-    }
-}
-
-/// Telemetry the Rex action appends after the trigger's context keys. A value
-/// that fails its strict format is dropped; the trigger itself still opens.
-struct PickerTriggerTelemetry: Equatable {
-    var origin: String?
-    var press: String?
-    var luaMS: Double?
-
-    static let origins: Set<String> = ["key", "palette", "cli", "other"]
-
-    init(origin: String? = nil, press: String? = nil, luaMS: Double? = nil) {
-        self.origin = origin
-        self.press = press
-        self.luaMS = luaMS
-    }
-
-    init(queryItems: [URLQueryItem]) {
-        // A repeated key is ambiguous, so it counts as invalid.
-        func single(_ name: String) -> String? {
-            let values = queryItems.filter { $0.name == name }
-            return values.count == 1 ? values[0].value : nil
-        }
-        if let value = single("origin"), Self.origins.contains(value) { origin = value }
-        if let value = single("press"), Self.validPress(value) { press = value }
-        if let value = single("lua_ms") { luaMS = Self.luaMS(value) }
-    }
-
-    private static func digits(_ text: Substring, _ range: ClosedRange<Int>, hex: Bool = false) -> Bool {
-        range.contains(text.utf8.count) && text.utf8.allSatisfy { (48...57).contains($0) || hex && (97...102).contains($0) }
-    }
-
-    /// `<load token>-<n>`: `^[0-9a-f]{1,24}-[0-9]{1,9}$`.
-    static func validPress(_ value: String) -> Bool {
-        let parts = value.split(separator: "-", omittingEmptySubsequences: false)
-        return parts.count == 2 && digits(parts[0], 1...24, hex: true) && digits(parts[1], 1...9)
-    }
-
-    /// A plain decimal in [0, 10000).
-    static func luaMS(_ value: String) -> Double? {
-        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
-        guard (1...2).contains(parts.count), digits(parts[0], 1...5),
-              parts.count == 1 || digits(parts[1], 1...6),
-              let milliseconds = Double(value), milliseconds >= 0, milliseconds < 10_000 else { return nil }
-        return milliseconds
-    }
+    static func allowsTrace(_ arguments: [String]) -> Bool { !PickerLaunch.isAutomated(arguments) }
 }
 
 /// The key age kept for one open. It is a lower bound: a key typed between the
@@ -263,6 +215,8 @@ final class PickerOpenTrace {
     let enabled: Bool
     let handlerAt: TimeInterval
     let signpost: OSSignpostID
+    /// CLOCK_MONOTONIC_RAW at trigger entry, for the next trigger's idle time.
+    var continuousAt: UInt64 = 0
     var values: [String: Any] = [:]
     var requestID: Int?
     var sentNS: UInt64?
@@ -296,8 +250,7 @@ final class PickerOpenTracer {
     enum Outcome: String {
         case rows, error, directory, busy, dismissed, superseded
         case typedBeforeRows = "typed_before_rows"
-        // Part of the record format, written by M-805's press filter (a
-        // repeated press that does not open). Nothing in M-802 produces it.
+        // A repeated press that does not open (M-805's press filter).
         case duplicate
     }
 
@@ -350,20 +303,36 @@ final class PickerOpenTracer {
 
     func begin(transport: String, surface: String, telemetry: PickerTriggerTelemetry, arrival: Arrival? = nil) {
         let arrival = arrival ?? arrive(transport: transport, origin: telemetry.origin)
+        if let previous = current { supersede(previous) }
+        let record = makeRecord(transport: transport, surface: surface, telemetry: telemetry, arrival: arrival)
+        triggers += 1
+        lastTrigger = record.continuousAt
+        current = record
+        if record.enabled { sampleKeyAge(record, origin: telemetry.origin) }
+    }
+
+    /// A press the filter has already seen (M-805): written on its own as
+    /// `duplicate`. It opens nothing and leaves the pending open's record,
+    /// the idle clock and the cold/warm state alone.
+    func duplicate(transport: String, surface: String, telemetry: PickerTriggerTelemetry, arrival: Arrival) {
+        let record = makeRecord(transport: transport, surface: surface, telemetry: telemetry, arrival: arrival)
+        record.outcome = Outcome.duplicate.rawValue
+        flushIfReady(record)
+    }
+
+    private func makeRecord(transport: String, surface: String, telemetry: PickerTriggerTelemetry,
+                            arrival: Arrival) -> PickerOpenTrace {
         let start = uptime()
         let handlerAt = min(arrival.at, start)
-        if let previous = current { supersede(previous) }
         let now = continuousNow()
         let processAge = processAgeMS()
         let idle = lastTrigger.map { now >= $0 ? Double(now - $0) / 1e9 : 0 } ?? processAge.map { $0 / 1000 }
-        let first = triggers == 0
-        triggers += 1
-        lastTrigger = now
         let record = PickerOpenTrace(enabled: enabled(), handlerAt: handlerAt, signpost: arrival.signpost)
+        record.continuousAt = now
         let wall = Date(timeIntervalSinceNow: handlerAt - start)
         record.values = [
             "v": 1, "event": "open", "t": Self.timestamp(wall), "surface": surface, "transport": transport,
-            "process_state": first ? "cold" : "warm", "long_idle": (idle ?? 0) >= 3600,
+            "process_state": triggers == 0 ? "cold" : "warm", "long_idle": (idle ?? 0) >= 3600,
         ]
         record.values["build"] = build
         record.values["origin"] = telemetry.origin
@@ -372,8 +341,7 @@ final class PickerOpenTracer {
         record.values["process_age_ms"] = processAge.map { Self.round($0, 1) }
         record.values["idle_s"] = idle.map { Self.round($0, 1) }
         record.handlerInterval = arrival.handler
-        current = record
-        if record.enabled { sampleKeyAge(record, origin: telemetry.origin) }
+        return record
     }
 
     private func sampleKeyAge(_ record: PickerOpenTrace, origin: String?) {

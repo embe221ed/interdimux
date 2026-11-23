@@ -136,6 +136,8 @@ ci_leg() {
   if [ "$leg" = rust ]; then
     say "rust tests (ci.yml: Rust tests)"
     cargo test --release --locked --features macos-picker --manifest-path rust/Cargo.toml || rc=1
+    say "rust sender tests, debug: only a debug imux runs the open stub (ci.yml: Rust sender tests (debug))"
+    cargo test --locked --features macos-picker --manifest-path rust/Cargo.toml --test mac_poke || rc=1
     check_macos || rc=1
     msrv_test || rc=1
   fi

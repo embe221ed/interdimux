@@ -10,6 +10,10 @@ and per process state x transport x build.
 
 `helper.total` changed meaning in M-802 (it now includes building the
 results), so across builds compare `helper.open`, the old `total`.
+
+A `duplicate` record is a press that already arrived by the other transport
+(M-805). It counts as an outcome but adds no stage samples: it carries the
+same press's `lua_ms`, which the first arrival already contributed.
 """
 import argparse
 from collections import Counter
@@ -92,6 +96,8 @@ def stage_order(keys):
 def summarize(records, event="open", exclude=()):
     collected = {}
     for record in records:
+        if event == "open" and record.get("outcome") == "duplicate":
+            continue
         for key, value in samples(record, event).items():
             if key not in exclude:
                 collected.setdefault(key, []).append(value)

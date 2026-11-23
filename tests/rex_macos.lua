@@ -26,6 +26,8 @@ local blocks = {
   { window_id = "wrong-window", block_id = "unknown-placement", placement = "unknown" },
 }
 local start_error, local_list_error
+-- Every start attempt, and how many of the next starts fail (M-805's fallback).
+local starts, start_failures = {}, 0
 -- The order of Rex calls and process starts within one action.
 local events = {}
 -- Telemetry follows the context keys, last and in order: origin, press, lua_ms.
@@ -39,6 +41,11 @@ local function split_telemetry(url)
   return base, { origin = origin, press = press, lua_ms = lua_ms }
 end
 local function strip_telemetry(url) return (split_telemetry(url)) end
+local app = root .. "/macos/build/Interdimux Picker.app"
+local sender = app .. "/Contents/Helpers/imux"
+local marker = app .. "/Contents/Resources/socket-trigger"
+-- The trigger URL is the last argument of both the sender and `open`.
+local function trigger_url(launch) return launch.command[#launch.command] end
 rex = {
   action = function(definition) actions[definition.name] = definition end,
   bind = function(key, name) bindings[key] = name end,
@@ -60,7 +67,12 @@ rex = {
   exec = setmetatable({
     start = function(command, options)
       events[#events + 1] = "start"
+      starts[#starts + 1] = { command = command, options = options }
       if start_error then return nil, start_error end
+      if start_failures > 0 then
+        start_failures = start_failures - 1
+        return nil, "cannot start the sender"
+      end
       started = { command = command, options = options }
       return {}
     end,
@@ -89,12 +101,13 @@ local function check_action(name, host)
   local origin = { client_id = "app", session_id = "session", block_id = "origin-pane" }
   events = {}
   action.run(origin)
-  local app = root .. "/macos/build/Interdimux Picker.app"
-  assert(table.concat(started.command, "|", 1, 4) == "/usr/bin/open|-g|-a|" .. app
-    and strip_telemetry(started.command[5])
-      == "interdimux-picker://" .. host .. "?client_id=app&session_id=session&window_id=exact-window&block_id=origin-pane")
+  assert(table.concat(started.command, "|", 1, 3) == sender .. "|macos-poke|" .. app and #started.command == 4
+    and strip_telemetry(started.command[4])
+      == "interdimux-picker://" .. host .. "?client_id=app&session_id=session&window_id=exact-window&block_id=origin-pane",
+    "a bundle with the socket trigger must start its sender with the app and the URL")
   assert(events[#events] == "start" and #events == 3, "the trigger start must be the action's last step")
-  assert(#checked_files == 3 and list_calls == 1 and block_calls == 1 and local_list_calls == 0,
+  assert(#checked_files == 4 and checked_files[4] == marker and list_calls == 1 and block_calls == 1
+    and local_list_calls == 0,
     "hotkey must only inspect the bundle and use existing Rex calls, without a blocking child process")
   assert(started.options.detach and started.options.stdout == false and started.options.stderr == false)
   assert(started.options.env.REX_CLIENT == false and started.options.env.REX_SERVER == false)
@@ -106,7 +119,7 @@ local function check_action(name, host)
   end
   local cli = { client_id = "cli", session_id = "session", block_id = "origin-pane" }
   action.run(cli, { client_id = "app" })
-  assert(started.command[5]:find("client_id=app&", 1, true) and cli.client_id == "cli",
+  assert(trigger_url(started):find("client_id=app&", 1, true) and cli.client_id == "cli",
     "explicit app target must not mutate caller context")
   for _, file in ipairs({ "MacOS/InterdimuxPicker", "Helpers/imux", "Resources/build-stamp" }) do
     missing_file, started = app .. "/Contents/" .. file, nil
@@ -133,29 +146,29 @@ local function check_action(name, host)
   blocks[2].window_id, blocks[2].block_id = "window:+/東京", hostile_block
   action.run { client_id = "app", session_id = hostile, block_id = hostile_block }
   local values, count = {}, 0
-  for key, value in strip_telemetry(started.command[5]):gmatch("[?&]([^=]+)=([^&]+)") do
+  for key, value in strip_telemetry(trigger_url(started)):gmatch("[?&]([^=]+)=([^&]+)") do
     count = count + 1
     values[key] = value:gsub("%%(%x%x)", function(hex) return string.char(tonumber(hex, 16)) end)
   end
   assert(count == 4 and values.client_id == "app" and values.session_id == hostile
     and values.window_id == blocks[2].window_id and values.block_id == hostile_block)
-  assert(started.command[5]:find("interdimux-picker://" .. host .. "?", 1, true) == 1)
-  assert(#started.command == 5 and started.command[4] == app, "launch arguments must remain separate")
+  assert(trigger_url(started):find("interdimux-picker://" .. host .. "?", 1, true) == 1)
+  assert(#started.command == 4 and started.command[3] == app, "launch arguments must remain separate")
 
   checked_files, list_calls, block_calls, local_list_calls, started = {}, 0, 0, 0, nil
   local remote = { client_id = "app", server = "dev & build", session_id = "session:remote", block_id = "block:/é" }
   action.run(remote)
-  assert(strip_telemetry(started.command[5]) == "interdimux-picker://" .. host
+  assert(strip_telemetry(trigger_url(started)) == "interdimux-picker://" .. host
     .. "?client_id=app&origin_server=dev%20%26%20build&origin_session_id=session%3Aremote&origin_block_id=block%3A%2F%C3%A9")
-  assert(#checked_files == 3 and list_calls == 0 and block_calls == 0 and local_list_calls == 1,
+  assert(#checked_files == 4 and list_calls == 0 and block_calls == 0 and local_list_calls == 1,
     "a remote-origin launch must not issue any host-routed API calls")
   remote.window_id = "window:remote tab"
   action.run(remote)
-  assert(strip_telemetry(started.command[5]):match("&origin_window_id=window%%3Aremote%%20tab$"),
+  assert(strip_telemetry(trigger_url(started)):match("&origin_window_id=window%%3Aremote%%20tab$"),
     "a known remote tab must round-trip without an additional API lookup")
   remote.block_id, remote.window_id = nil, nil
   action.run(remote)
-  assert(strip_telemetry(started.command[5]) == "interdimux-picker://" .. host
+  assert(strip_telemetry(trigger_url(started)) == "interdimux-picker://" .. host
     .. "?client_id=app&origin_server=dev%20%26%20build&origin_session_id=session%3Aremote"
     and list_calls == 0 and block_calls == 0,
     "a remote palette with only a session must launch without waiting for the host")
@@ -178,7 +191,7 @@ actions.interdimux_macos.run(remote_key)
 assert(local_list_calls == 1, "first remote hotkey must verify its originating app")
 remote_key.origin = "palette"
 actions.interdimux_macos_dashboard.run(remote_key, {})
-assert(local_list_calls == 1 and started.command[5]:find("picker://dashboard?", 1, true),
+assert(local_list_calls == 1 and trigger_url(started):find("picker://dashboard?", 1, true),
   "a repeated action from the same connected app must not start a validation CLI")
 local_list_error = "unavailable"
 for _, call in ipairs({
@@ -214,7 +227,7 @@ local function launch_with(origin, action)
   started = nil
   local ctx = { origin = origin, client_id = "app", session_id = "session", block_id = "origin-pane" }
   ;(action or actions.interdimux_macos).run(ctx)
-  local _, telemetry = split_telemetry(started.command[5])
+  local _, telemetry = split_telemetry(trigger_url(started))
   return telemetry
 end
 local function clock_sequence(values)
@@ -284,6 +297,72 @@ start_error, events = "cannot start launcher", {}
 assert(not pcall(actions.interdimux_macos.run, { origin = "key", client_id = "app", session_id = "session", block_id = "origin-pane" }))
 assert(events[#events] == "start", "nothing may run after the trigger start")
 start_error = nil
+
+-- Sender choice (M-805): the bundle's socket-trigger marker selects
+-- `imux macos-poke`; a missing marker, `direct_trigger = false` or a failed
+-- sender start keeps today's Launch Services argv, with the same options.
+local function same_options(options)
+  return options.detach == true and options.stdout == false and options.stderr == false
+    and options.env.REX_CLIENT == false and options.env.REX_SESSION == false and options.env.REX_WINDOW == false
+    and options.env.REX_BLOCK == false and options.env.REX_SERVER == false
+end
+local function is_open(command, url)
+  return #command == 5 and table.concat(command, "|", 1, 4) == "/usr/bin/open|-g|-a|" .. app and command[5] == url
+end
+local function press(config_options)
+  checked_files, starts, started, events = {}, {}, nil, {}
+  expected_session = "session"
+  blocks[2].window_id, blocks[2].block_id = "exact-window", "origin-pane"
+  return pcall(actions.interdimux_macos.run, { origin = "key", client_id = "app", session_id = "session",
+    block_id = "origin-pane" })
+end
+local function probed(path)
+  for _, checked in ipairs(checked_files) do if checked == path then return true end end
+  return false
+end
+-- Loading the configuration starts nothing, with or without the option.
+for _, extra in ipairs({ {}, { direct_trigger = false }, { direct_trigger = true } }) do
+  events, starts = {}, {}
+  local loaded = { root = root, rex_binary = "/path/to/rex" }
+  for key, value in pairs(extra) do loaded[key] = value end
+  integration.setup(loaded)
+  assert(#starts == 0 and #events == 0, "loading the configuration must not start a sender or anything else")
+end
+integration.setup(config)
+assert(press() and #starts == 1 and #checked_files == 4 and checked_files[4] == marker,
+  "the default press must probe the marker once and start one process")
+local url = trigger_url(started)
+assert(#started.command == 4 and started.command[1] == sender and started.command[2] == "macos-poke"
+  and started.command[3] == app and url:find("^interdimux%-picker://open%?client_id=app&") and same_options(started.options),
+  "with the marker the press must start {helper, macos-poke, app, url} with today's options")
+-- A bundle built before the marker existed keeps `open`.
+missing_file = marker
+assert(press() and #starts == 1 and #checked_files == 4 and is_open(started.command, trigger_url(started))
+  and same_options(started.options), "a bundle without the marker must keep the open argv")
+missing_file = nil
+-- The opt-out skips the probe even when the marker exists.
+integration.setup { root = root, rex_binary = "/path/to/rex", direct_trigger = false }
+assert(press() and #starts == 1 and #checked_files == 3 and not probed(marker)
+  and is_open(started.command, trigger_url(started)) and same_options(started.options),
+  "direct_trigger = false must keep the open argv and never probe the marker")
+start_error = "cannot start open"
+local ok, err = press()
+assert(not ok and tostring(err):find(start_error, 1, true) and #starts == 1,
+  "with the opt-out a failed open must be reported without a retry")
+start_error = nil
+-- A sender that cannot start falls back to `open` with the same URL and options.
+integration.setup(config)
+start_failures = 1
+assert(press() and #starts == 2 and starts[1].command[2] == "macos-poke"
+  and is_open(starts[2].command, trigger_url(starts[1])) and same_options(starts[2].options)
+  and started.command == starts[2].command and events[#events] == "start",
+  "a failed sender start must retry once with the open argv, as the action's last step")
+-- Both failing reports the visible error.
+start_error = "cannot start anything"
+ok, err = press()
+assert(not ok and tostring(err):find(start_error, 1, true) and #starts == 2 and starts[2].command[1] == "/usr/bin/open",
+  "a failed sender and a failed open must report the error")
+start_error, start_failures = nil, 0
 
 dofile(root .. "/integrations/rex_macos.lua").setup {
   root = root, key = "ctrl+b>u", dashboard_key = "ctrl+b>d",
@@ -372,4 +451,4 @@ physical_host, attach_error = "physical-build", "disconnected"
 assert(not pcall(identify, { client_id = "mac-a" }))
 assert(not pcall(take, "mac-a", "changed"), "a failed attachment produced a usable connection")
 io.open = real_open
-print("passed: native picker/dashboard bindings, origin validation, direct launch, and verified remote tab routing")
+print("passed: native picker/dashboard bindings, origin validation, direct launch, sender choice and fallback, and verified remote tab routing")

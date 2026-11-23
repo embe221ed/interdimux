@@ -106,6 +106,11 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     // Tests replace these closures; only a real launch reads the defaults domain.
     var settings = PickerSettings()
     lazy var trace = PickerOpenTracer(enabled: { [weak self] in self?.settings.traceEnabled() == true })
+    // The direct entry the Rex action's `imux macos-poke` writes to (M-805).
+    private var triggerListener: PickerTriggerListener?
+    private var pressFilter = PickerPressFilter()
+    /// Sleep-inclusive seconds for the press filter's 10 s window.
+    var pressClock: () -> TimeInterval = { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1e9 }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         if PickerSettings.allowsTrace(CommandLine.arguments) {
@@ -133,11 +138,25 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         if let index = arguments.firstIndex(of: "--benchmark-open-output"), index + 1 < arguments.count {
             openBenchmarkOutput = arguments[index + 1]
         }
+        // Launch Services stays the cold-start path; once running, the Rex
+        // action's sender reaches this bundle's socket directly.
+        if !PickerLaunch.isAutomated(arguments) { startTriggerListener() }
         // Launch Services delivers URL events just after launch. Avoid a second
         // collection for that URL, while supporting opening the app from Finder.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             self?.launchTimerFired(dashboard: arguments.contains("--dashboard"))
         }
+    }
+
+    /// Listens on this bundle's socket unless the directory fails its checks,
+    /// the path is too long, or a live picker of the same bundle holds it.
+    func startTriggerListener(home: String = PickerSocketLocation.home(), bundlePath: String = Bundle.main.bundlePath) {
+        guard triggerListener == nil,
+              let path = PickerSocketLocation.path(home: home, bundlePath: bundlePath, create: true) else { return }
+        let listener = PickerTriggerListener(path: path) { [weak self] trigger, arrivedAt in
+            self?.handle(trigger, arrivedAt: arrivedAt)
+        }
+        if listener.start() { triggerListener = listener }
     }
 
     /// A launch with no URL event (Finder, `open -a`) opens on its own.
@@ -261,26 +280,28 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
 
     @objc func openURL(_ event: NSAppleEventDescriptor, withReplyEvent reply: NSAppleEventDescriptor) {
         let handlerAt = ProcessInfo.processInfo.systemUptime
-        guard let value = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue, value.utf8.count <= 16 * 1024,
-              let url = URLComponents(string: value), url.scheme == "interdimux-picker",
-              ["open", "dashboard"].contains(url.host ?? "") else { return }
-        let showDashboard = url.host == "dashboard"
-        var supplied: [String: String] = [:]
-        for item in url.queryItems ?? [] where ["client_id", "session_id", "window_id", "block_id",
-            "origin_server", "origin_session_id", "origin_window_id", "origin_block_id"].contains(item.name) {
-            if let value = item.value, !value.isEmpty { supplied[item.name] = value }
-        }
-        let telemetry = PickerTriggerTelemetry(queryItems: url.queryItems ?? [])
+        guard let value = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue,
+              let trigger = PickerTrigger.parse(value, transport: .appleEvent) else { return }
         // Signposts start before a cold launch's hop, like the record's times.
-        let arrival = trace.arrive(transport: "apple_event", origin: telemetry.origin, at: handlerAt)
-        let start = { [weak self] in
-            guard let self else { return }
-            self.trace.trigger(transport: "apple_event", surface: showDashboard ? "dashboard" : "picker",
-                               telemetry: telemetry, arrival: arrival) {
-                self.open(context: supplied, dashboard: showDashboard)
-            }
-        }
+        let arrival = trace.arrive(transport: trigger.transport.rawValue, origin: trigger.telemetry.origin, at: handlerAt)
+        let start: () -> Void = { [weak self] in self?.handle(trigger, arrival: arrival) }
         if panel == nil { DispatchQueue.main.async(execute: start) } else { start() }
+    }
+
+    /// Every trigger that carries a caller, from either transport. A press
+    /// seen before (a late socket ack, then the `open` fallback) is recorded
+    /// as `duplicate` and does not open again.
+    func handle(_ trigger: PickerTrigger, arrival: PickerOpenTracer.Arrival? = nil, arrivedAt: TimeInterval? = nil) {
+        let transport = trigger.transport.rawValue
+        let surface = trigger.host == .dashboard ? "dashboard" : "picker"
+        let arrival = arrival ?? trace.arrive(transport: transport, origin: trigger.telemetry.origin, at: arrivedAt)
+        guard pressFilter.admit(press: trigger.telemetry.press, at: pressClock()) else {
+            trace.duplicate(transport: transport, surface: surface, telemetry: trigger.telemetry, arrival: arrival)
+            return
+        }
+        trace.trigger(transport: transport, surface: surface, telemetry: trigger.telemetry, arrival: arrival) {
+            open(context: trigger.context, dashboard: trigger.host == .dashboard)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -1733,6 +1754,9 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // Senders fall back to `open` from here on.
+        triggerListener?.stop()
+        triggerListener = nil
         projectSearchVisible = false
         cancelProjectSearch()
         stopRemoteUpdates()

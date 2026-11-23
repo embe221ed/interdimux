@@ -21,6 +21,8 @@ mod jobs;
 mod macproc;
 #[cfg(feature = "macos-picker")]
 mod mac_picker;
+#[cfg(all(unix, feature = "macos-picker"))]
+mod mac_poke;
 mod model;
 mod mounts;
 mod native_agents;
@@ -87,6 +89,16 @@ fn main() {
             #[cfg(not(feature = "macos-picker"))]
             {
                 eprintln!("imux: rebuild with --features macos-picker to use the native picker helper");
+                std::process::exit(2);
+            }
+        }
+        // The Rex action's per-press sender to the resident native picker.
+        Some("macos-poke") => {
+            #[cfg(all(unix, feature = "macos-picker"))]
+            std::process::exit(mac_poke::run(&args[1..]));
+            #[cfg(not(all(unix, feature = "macos-picker")))]
+            {
+                eprintln!("imux: rebuild with --features macos-picker to use the native picker sender");
                 std::process::exit(2);
             }
         }

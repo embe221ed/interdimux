@@ -184,6 +184,7 @@ struct OpeningTests {
         NSApplication.shared.setActivationPolicy(.prohibited)
         NSApp.finishLaunching()
         try openTrace()
+        try socketTriggers()
         try previewHandoff()
         try lazyProjectSearch()
         try remoteSessions()
@@ -550,6 +551,165 @@ struct OpeningTests {
                       "\(theme.name): confirmation theme refresh disturbed picker state")
         }
         print("Opening checks passed: lazy project search, unchanged cached frame across shuffled catalogs, previous-session selection, deferred Enter, navigation/typing and controller/sheet themes")
+    }
+
+    /// M-805: the socket transport reaches the same open() as the Apple
+    /// Event, and a press that arrives twice (late socket ack, then the
+    /// `open` fallback) opens once and is recorded as `duplicate`.
+    private static func socketTriggers() throws {
+        var template = Array("/tmp/imux-open-XXXXXX".utf8CString)
+        guard let made = mkdtemp(&template) else { throw TestFailure(description: "Cannot create a socket directory") }
+        let root = String(cString: made)
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let picker = PickerApplication()
+        picker.settings.traceEnabled = { true }
+        picker.trace.log = PickerTraceLog(directory: URL(fileURLWithPath: root + "/trace", isDirectory: true))
+        picker.trace.keyAge = KeyAgeReader(warm: true) { 0.5 }
+        // The press filter's clock, so its 10 s window is checked through handle().
+        var pressNow: TimeInterval = 100
+        picker.pressClock = { pressNow }
+        picker.setupPanel()
+        picker.panel.isReleasedWhenClosed = false
+        defer { picker.panel.close() }
+        func opens() -> [[String: String]] {
+            picker.backend.requests.filter { $0.type == "open" }.map { $0.fields["context"] as? [String: String] ?? [:] }
+        }
+        func reply() {
+            let rows: [[String: Any]] = [["id": "session:a", "kind": "session", "title": "A", "current": true],
+                                         ["id": "session:b", "kind": "session", "title": "B"]]
+            picker.receive(["id": picker.pending, "type": "results", "query": "", "scope": "all", "search_field": "all",
+                            "action_filter": "", "matched": rows.count, "total": rows.count, "shown_matches": rows.count,
+                            "rows": rows, "imux_rx_ns": clock_gettime_nsec_np(CLOCK_UPTIME_RAW), "imux_rx_bytes": 10])
+        }
+        func records(_ count: Int) -> [[String: Any]] {
+            var parsed: [[String: Any]] = []
+            let end = Date().addingTimeInterval(3)
+            repeat {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+                picker.trace.log.drain()
+                let text = (try? String(contentsOf: picker.trace.log.currentFile, encoding: .utf8)) ?? ""
+                parsed = text.split(separator: "\n").map { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] ?? [:] }
+            } while parsed.count < count && Date() < end
+            return parsed
+        }
+        func appleEvent(_ url: String) {
+            let event = NSAppleEventDescriptor(eventClass: AEEventClass(kInternetEventClass), eventID: AEEventID(kAEGetURL),
+                                               targetDescriptor: nil, returnID: AEReturnID(kAutoGenerateReturnID),
+                                               transactionID: AETransactionID(kAnyTransactionID))
+            event.setParam(NSAppleEventDescriptor(string: url), forKeyword: keyDirectObject)
+            picker.openURL(event, withReplyEvent: NSAppleEventDescriptor.null())
+        }
+
+        // handle() with a socket trigger opens with the parsed context.
+        let url = "interdimux-picker://open?client_id=client%3Aone&session_id=session%3Aa&window_id=w&block_id=b"
+            + "&origin=key&press=5ca1-1&lua_ms=0.3"
+        guard let trigger = PickerTrigger.parse(url, transport: .socket) else { throw TestFailure(description: "Unparsed socket line") }
+        picker.handle(trigger, arrivedAt: ProcessInfo.processInfo.systemUptime)
+        try check(opens() == [["client_id": "client:one", "session_id": "session:a", "window_id": "w", "block_id": "b"]]
+                  && picker.context == trigger.context, "A socket trigger must open with its parsed context: \(opens())")
+        reply()
+        var parsed = records(1)
+        try check(parsed.count == 1 && parsed[0]["transport"] as? String == "socket" && parsed[0]["press"] as? String == "5ca1-1"
+                  && parsed[0]["outcome"] as? String == "rows", "A socket open must be traced as transport socket: \(parsed)")
+
+        // The same press again, by Apple Event (the fallback) and by socket:
+        // no second open, one duplicate record each, the open left intact.
+        appleEvent(url)
+        picker.handle(trigger)
+        parsed = records(3)
+        try check(opens().count == 1, "A repeated press must not open again")
+        try check(parsed.count == 3 && parsed[1]["outcome"] as? String == "duplicate" && parsed[1]["transport"] as? String == "apple_event"
+                  && parsed[2]["outcome"] as? String == "duplicate" && parsed[2]["transport"] as? String == "socket"
+                  && parsed[1]["press"] as? String == "5ca1-1" && parsed[1]["process_state"] as? String == "warm"
+                  && Set(parsed[1].keys) == Set(PickerOpenTrace.keys), "Repeated presses must be recorded as duplicate: \(parsed)")
+
+        // A duplicate while another open is pending leaves that open's record alone.
+        appleEvent("interdimux-picker://dashboard?client_id=client%3Aone&session_id=session%3Ab&origin=key&press=5ca1-2")
+        picker.handle(trigger)
+        reply()
+        parsed = records(5)
+        try check(opens().count == 2 && parsed.count == 5 && parsed[3]["outcome"] as? String == "duplicate"
+                  && parsed[4]["outcome"] as? String == "rows" && parsed[4]["press"] as? String == "5ca1-2"
+                  && parsed[4]["surface"] as? String == "dashboard",
+                  "A duplicate must not supersede the pending open: \(parsed)")
+
+        // Triggers without a press (older Rex actions) are always admitted.
+        guard let bare = PickerTrigger.parse("interdimux-picker://open?client_id=client%3Aone", transport: .socket) else {
+            throw TestFailure(description: "Unparsed bare line")
+        }
+        picker.handle(bare)
+        picker.handle(bare)
+        try check(opens().count == 4, "Triggers without a press must never be filtered")
+
+        // The controller's filter forgets a press after 10 s on its clock.
+        pressNow = 109.9
+        picker.handle(trigger)
+        try check(opens().count == 4, "A repeated press within 10 s must not open again")
+        pressNow = 110
+        picker.handle(trigger)
+        try check(opens().count == 5 && opens().last == trigger.context,
+                  "A press repeated after 10 s must open again: \(opens())")
+
+        // End to end: the controller's listener, a real line, the ack.
+        let home = root + "/h"
+        try FileManager.default.createDirectory(atPath: home + "/Library/Application Support", withIntermediateDirectories: true)
+        let bundle = root + "/Bundle.app"
+        try FileManager.default.createDirectory(atPath: bundle, withIntermediateDirectories: true)
+        picker.startTriggerListener(home: home, bundlePath: bundle)
+        guard let listener = picker.triggerListener,
+              let path = PickerSocketLocation.path(home: home, bundlePath: bundle), listener.path == path else {
+            throw TestFailure(description: "The controller did not listen on the bundle's socket")
+        }
+        let lock = NSLock()
+        var answer: String?
+        DispatchQueue.global().async {
+            var reply = "connect failed"
+            let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
+            if var address = PickerTriggerListener.address(path) {
+                let connected = withUnsafePointer(to: &address) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                    }
+                }
+                if connected == 0 {
+                    let line = Array("interdimux-picker://open?client_id=client%3Asocket&origin=key&press=5ca1-3\n".utf8)
+                    _ = line.withUnsafeBytes { write(descriptor, $0.baseAddress, $0.count) }
+                    var buffer = [UInt8](repeating: 0, count: 8)
+                    let count = buffer.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, $0.count) }
+                    reply = count > 0 ? String(decoding: buffer[..<count], as: UTF8.self) : "closed"
+                }
+            }
+            close(descriptor)
+            lock.lock(); answer = reply; lock.unlock()
+        }
+        let end = Date().addingTimeInterval(3)
+        while Date() < end {
+            lock.lock(); let done = answer != nil; lock.unlock()
+            if done && opens().count == 6 { break }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+        }
+        lock.lock(); let acked = answer; lock.unlock()
+        try check(acked == "ok\n" && opens().last == ["client_id": "client:socket"],
+                  "A line on the controller's socket must open: \(String(describing: acked)) \(opens())")
+        // Quitting stops the listener first, so a press during quit is never
+        // acked and then lost: its sender finds no socket and uses `open`.
+        picker.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        var info = stat()
+        try check(picker.triggerListener == nil && lstat(path, &info) != 0,
+                  "applicationWillTerminate must stop the listener and remove its socket")
+        let refused: Bool = {
+            let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
+            defer { close(descriptor) }
+            guard var address = PickerTriggerListener.address(path) else { return false }
+            return withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            } != 0
+        }()
+        try check(refused, "A sender must not reach the picker once it is terminating")
+        withExtendedLifetime(listener) {}
+        print("Socket trigger checks passed: parsed context, socket transport, duplicate press by both transports, pending open kept, press-less triggers, the 10 s window on the controller's clock, controller listener end to end, stopped first at terminate")
     }
 
     // The opt-in open trace (M-802). Every file lives in a private /tmp

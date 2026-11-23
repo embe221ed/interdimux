@@ -132,6 +132,10 @@ function M.setup(options)
         error("Build the native picker first: " .. root .. "/macos/build.sh", 0)
       end
     end
+    -- A bundle built with the socket trigger hands the URL to its resident
+    -- picker through `imux macos-poke`, which runs the same `open` itself
+    -- when nothing listens. `direct_trigger = false` keeps Launch Services.
+    local direct = options.direct_trigger ~= false and readable(app .. "/Contents/Resources/socket-trigger")
     -- Telemetry goes last, after the context keys: origin, press, lua_ms.
     -- Older pickers ignore these keys. Nothing runs after the start below.
     presses = presses + 1
@@ -141,11 +145,15 @@ function M.setup(options)
     if lua_ms and lua_ms >= 0 and lua_ms < 10000 then
       url = url .. "&lua_ms=" .. string.format("%.2f", lua_ms)
     end
-    local job, launch_error = rex.exec.start({ "/usr/bin/open", "-g", "-a", app, url,
-    }, {
-      detach = true, stdout = false, stderr = false,
-      env = rex_context_env,
-    })
+    local function start(argv)
+      return rex.exec.start(argv, {
+        detach = true, stdout = false, stderr = false,
+        env = rex_context_env,
+      })
+    end
+    local open_argv = { "/usr/bin/open", "-g", "-a", app, url }
+    local job, launch_error = start(direct and { app .. "/Contents/Helpers/imux", "macos-poke", app, url } or open_argv)
+    if not job and direct then job, launch_error = start(open_argv) end
     if not job then error(launch_error, 0) end
   end
   local function register(name, title, description, host)

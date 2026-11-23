@@ -139,6 +139,25 @@ class TraceDumpTests(unittest.TestCase):
                                    capture_output=True, text=True, check=True)
         self.assertIn("All records (n=7)", completed.stdout)
 
+    def test_a_duplicate_press_counts_as_an_outcome_but_adds_no_samples(self):
+        # M-805: the socket line and the open fallback carried the same press;
+        # the second is recorded as duplicate with the same lua_ms.
+        first = record(5, transport="socket", lua_ms=0.5, press="abc-5")
+        duplicate = {key: first[key] for key in ("v", "event", "build", "surface", "origin", "press", "lua_ms",
+                                                 "process_state")}
+        duplicate.update(t="2026-11-25T08:00:06.000Z", transport="apple_event", outcome="duplicate",
+                         key_age_ms=None, open_ms=None)
+        self.write("picker-trace.jsonl", [first, duplicate, record(7, lua_ms=0.9)])
+        result = json.loads(self.dump("--json"))
+        overall = result["all"]
+        self.assertEqual(overall["n"], 3)
+        self.assertEqual(overall["counts"]["outcome"], {"duplicate": 1, "rows": 2})
+        self.assertEqual(overall["stages"]["lua_ms"], {"n": 2, "p50": 0.5, "p95": 0.9})
+        groups = {(group["process_state"], group["transport"], group["build"]): group for group in result["groups"]}
+        fallback = groups[("warm", "apple_event", NEW)]
+        self.assertEqual(fallback["counts"]["outcome"], {"duplicate": 1, "rows": 1})
+        self.assertEqual(fallback["stages"]["lua_ms"], {"n": 1, "p50": 0.9, "p95": 0.9})
+
     def test_percentile_is_nearest_rank(self):
         values = list(range(1, 21))
         self.assertEqual((trace.percentile(values, 50), trace.percentile(values, 95)), (10, 19))

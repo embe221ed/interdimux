@@ -267,6 +267,13 @@ jobs:
         if: matrix.renderer == 'rust'
         run: cargo test --release --locked --features macos-picker --manifest-path rust/Cargo.toml
 
+      # `imux macos-poke`'s end-to-end tests exec a recording stub in place of
+      # /usr/bin/open, which only a debug imux allows, so under --release they
+      # skip themselves. This debug run is the one that checks them.
+      - name: Rust sender tests (debug)
+        if: matrix.renderer == 'rust'
+        run: cargo test --locked --features macos-picker --manifest-path rust/Cargo.toml --test mac_poke
+
       # The macOS process backend (rust/src/macproc.rs) is not even compiled
       # on Linux. The std targets type-check the core and native helper for
       # both Macs; the macos job also compiles the AppKit frontend natively.
@@ -419,6 +426,12 @@ jobs:
       - name: Rust tests (natively, the libproc backend included)
         id: rust-tests
         run: cargo test --release --locked --features macos-picker --manifest-path rust/Cargo.toml
+
+      # Debug only: see the tests job. The native checks below reuse this
+      # debug imux to run the real sender against the real listener.
+      - name: Rust sender tests (debug)
+        if: ${{ !cancelled() && steps.rust-tests.outcome != 'skipped' }}
+        run: cargo test --locked --features macos-picker --manifest-path rust/Cargo.toml --test mac_poke
 
       # These use temporary helpers and offscreen AppKit views. They never
       # launch the picker or mutate a live Rex session. Run all suites even

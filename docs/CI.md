@@ -463,7 +463,10 @@ against one Mac, and checked since only through seams on Linux.
 It runs locked Rust tests with `macos-picker`, builds the native AppKit bundle,
 and runs all offscreen Swift/Python checks through `bash macos/test.sh` on
 both architectures. Live Rex actions and visible benchmarks remain opt-in.
-The Linux Rust leg also tests the native helper feature. The Mac jobs also run
+The Linux Rust leg also tests the native helper feature. The Linux Rust leg
+and the Mac jobs also run `rust/tests/mac_poke.rs` in a debug build: those
+tests replace `/usr/bin/open` with a recording stub, which a release `imux`
+refuses, so under `--release` they skip themselves. The Mac jobs also run
 `tests/smoke.sh`, an end-to-end check
 written to what BSD and GNU userlands share (the suites are not: GNU sed
 escapes, `timeout`, `/proc`, `strace`).  The smoke runs in the Linux rust leg

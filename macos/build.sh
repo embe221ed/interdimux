@@ -38,6 +38,13 @@ cargo build --release --locked --features macos-picker --target "$host" \
   --manifest-path "$root/rust/Cargo.toml" --target-dir "$root/rust/target"
 helper="$root/rust/target/$host/release/imux"
 [ -x "$helper" ] || { echo 'Cargo did not produce the host helper.' >&2; exit 1; }
+# `imux macos-poke` inherits the Rex server's environment, so a shipped helper
+# must not let it choose what to exec: the debug-only test override's name
+# must be absent (rust/src/mac_poke.rs).
+if grep -aq INTERDIMUX_POKE_OPEN "$helper"; then
+  echo 'The release helper reads INTERDIMUX_POKE_OPEN; it must not be bundled.' >&2
+  exit 1
+fi
 # Preserve the ordinary frontend's canonical path too. Copy to a sibling first
 # so an existing helper is replaced only after the new copy is complete.
 mkdir -p "$root/rust/target/release"
@@ -56,6 +63,10 @@ plutil -lint "$bundle/Contents/Info.plist" >/dev/null
 # open.sh compares the stamp's mtime with the sources; the content is a UTC
 # build id that the open trace records to tell builds apart without a path.
 date -u +%Y%m%dT%H%M%SZ > "$bundle/Contents/Resources/build-stamp"
+# Feature marker for the Rex action: this bundle's picker listens on its
+# trigger socket and its helper has `imux macos-poke`. Older bundles lack it,
+# so the action keeps starting `open` for them.
+touch "$bundle/Contents/Resources/socket-trigger"
 
 # Only replace the generated bundle after both compilers have succeeded.
 if [[ -e "$app" ]]; then mv "$app" "$stage/previous.app"; fi
