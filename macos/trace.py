@@ -15,9 +15,11 @@ A `duplicate` record is a press that already arrived by the other transport
 (M-805). It counts as an outcome but adds no stage samples: it carries the
 same press's `lua_ms`, which the first arrival already contributed.
 
-`helper.connection` says how the helper collected (M-813): `resident`,
-`spare` (a child's first exchange) or `oneshot` (a new `rex` CLI). The dump
-also gives `helper.client_snapshot` per connection kind.
+`helper.connection` says how the helper collected (M-813): `spare` (a
+pre-started child, which serves one collection), `oneshot` (a new `rex`
+CLI), or `resident` (a child's later exchange; only a debug build set to
+reuse children reports it). The dump also gives `helper.client_snapshot`
+per connection kind.
 """
 import argparse
 from collections import Counter

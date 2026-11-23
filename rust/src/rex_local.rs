@@ -1,16 +1,20 @@
-//! One resident Rex connection in the native helper for local calls (M-813).
+//! One warm Rex connection in the native helper for local calls (M-813).
 //!
-//! A long-lived `rex do -e` child (`rex_local_connection.lua`) answers one
+//! A pre-started `rex do -e` child (`rex_local_connection.lua`) answers one
 //! JSON request per line. Opens and Cmd+R collect on it instead of starting
-//! a CLI process each time; `call` is the generic home-server call M-796
-//! uses. Every failure falls back to today's one-shot CLI, which answers the
-//! collection. Nobody ever waits for the child: each user takes the slot
-//! with `try_lock`, so a key press never queues behind background work
-//! (only behind a janitor round, which is bounded and never blocks).
+//! a CLI process while the user waits; `call` is the generic home-server call
+//! M-796 uses. Every failure falls back to today's one-shot CLI, which
+//! answers the collection. Nobody ever waits for the child: each user takes
+//! the slot with `try_lock`, so a key press never queues behind background
+//! work (only behind a janitor round, which is bounded and never blocks).
 //!
-//! A child that has collected holds a `session.attach_all` subscription. It
-//! is demoted to a spare (handshake only, no subscription) when idle past
-//! `hot_idle` or older than `max_age`, both on a clock that counts sleep.
+//! The child is a warm spare: it has done its handshake and holds no event
+//! subscription. A collection subscribes it (`session.attach_all`), and the
+//! CLI keeps every event it is sent until it exits; `session.detach` does
+//! not stop that (private-server gate, M-813). So a child serves
+//! `max_uses` collections (1), exits right after the last reply, and the
+//! next spare starts after that reply, off the open's critical path. An idle
+//! spare is replaced at `max_age`, on a clock that counts sleep.
 
 use crate::model::Snapshot;
 use crate::rex::{self, RexContext};
@@ -43,18 +47,22 @@ const JANITOR_BUSY_RETRY: Duration = Duration::from_secs(1);
 /// The longest a slot user waits for a janitor round. A round never blocks
 /// on the child (non-blocking reads; at most a kill and reap, or a spawn).
 const JANITOR_WAIT: Duration = Duration::from_millis(50);
+/// `after_reply` replaces a used child at once. One it skipped (a background
+/// `call` held the slot) is replaced by the janitor this long after its
+/// collection, never before the reply is out.
+const USED_GRACE: Duration = Duration::from_secs(1);
 
 /// Lifetime and retry bounds. Production uses `Policy::default()`; debug
-/// builds accept `INTERDIMUX_LOCAL_POLICY` (`hot_idle_ms=200,janitor=off`).
+/// builds accept `INTERDIMUX_LOCAL_POLICY` (`max_age_ms=200,janitor=off`).
 #[derive(Clone, Debug)]
 pub(crate) struct Policy {
-    /// An attached child idle this long is demoted to a spare.
-    pub hot_idle: Duration,
     /// Any child this old is replaced.
     pub max_age: Duration,
     /// With an exit-on-empty server, no child outlives this much idleness.
     pub exit_empty_linger: Duration,
-    /// Collections per child; 1 is the pure warm-spare variant.
+    /// Collections per child. 1, the warm-spare variant: the child exits
+    /// after its collection, whose subscription it could never drop. More
+    /// (debug builds only) keeps a subscribed child between opens.
     pub max_uses: u64,
     /// After `backoff_after` children in a row fail before serving a
     /// collection (spawn, handshake or first collection), no spawn for this
@@ -64,25 +72,24 @@ pub(crate) struct Policy {
     pub backoff_after: u32,
     /// End to end per collection exchange, including any wait for `ready`.
     pub deadline: Duration,
-    /// Run the background janitor (demotion, linger, handshake reads).
+    /// Run the background janitor (replacement, linger, handshake reads).
     pub janitor: bool,
 }
 
-// The design's values (M-813 §3.1), accepted by the owner pending the
-// private-server gate and the 8-hour soak. With the production flags
-// (`--timeout=10s`) an attached child still answered after 30 s and after
-// 15 min idle (3.75 ms, private server). The gate also found that an attached
-// child buffers its subscription's events: RSS 26 -> 85 MB over ~56,000
-// session-scope events, never released (`rex.wait` does not drain them).
-// The design's rule for that is a lower `max_age` or `max_uses = 1`; the
-// values stay until the owner decides on the soak's RSS curve.
+// The design's values (M-813 §3.1), accepted by the owner. With the
+// production flags (`--timeout=10s`) a child still answered after 30 s and
+// after 15 min idle (3.75 ms, private server). The gate found that a child
+// that has collected buffers its subscription's events: RSS 26 -> 85 MB over
+// ~56,000 session-scope events, never released (`rex.wait` does not drain
+// them), and per-session `session.detach` does not stop it. So `max_uses`
+// is 1, the design's warm-spare variant; with it the design's 15 min
+// demotion of an idle used child has nothing left to demote.
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            hot_idle: Duration::from_secs(15 * 60),
             max_age: Duration::from_secs(2 * 60 * 60),
             exit_empty_linger: Duration::from_secs(60),
-            max_uses: u64::MAX,
+            max_uses: 1,
             backoff: Duration::from_secs(60),
             backoff_max: Duration::from_secs(10 * 60),
             backoff_after: 3,
@@ -110,7 +117,6 @@ impl Policy {
             let Some((name, value)) = item.split_once('=') else { continue };
             let millis = value.parse::<u64>().ok().map(Duration::from_millis);
             match (name, millis) {
-                ("hot_idle_ms", Some(value)) => self.hot_idle = value,
                 ("max_age_ms", Some(value)) => self.max_age = value,
                 ("linger_ms", Some(value)) => self.exit_empty_linger = value,
                 ("backoff_ms", Some(value)) => self.backoff = value,
@@ -425,8 +431,9 @@ pub(crate) enum CallKind {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CallError {
-    /// Certainly not delivered: busy, no ready child, disabled, off, key,
-    /// handshake, not_written, a failed precheck or a method not allowed.
+    /// Certainly not delivered: busy, no ready child (none, not ready yet,
+    /// or used), disabled, off, key, handshake, not_written, a failed
+    /// precheck or a method not allowed.
     NotRun(&'static str),
     /// The call ran; Rex returned this error text.
     Failed(String),
@@ -481,9 +488,10 @@ struct Resident {
     context: RexContext,
     handshake: Handshake,
     exit_empty: bool,
-    attached: bool,
     born: u64,
     last_used: u64,
+    /// Collections served. At `max_uses` the child has subscribed and been
+    /// told to exit; it is never written to again.
     uses: u64,
     seq: u64,
 }
@@ -616,9 +624,11 @@ impl LocalRex {
         let Some(mut state) = self.inner.take() else { return };
         let mut context = wanted;
         if let Slot::Child(child) = &state.slot {
+            // The child that just served its last collection is exiting (it
+            // was told so); reap it and start the next spare.
             if child.uses >= self.inner.policy.max_uses {
                 context = Some(child.context.clone());
-                self.inner.drop_child(&mut state, "max_uses");
+                self.inner.drop_child(&mut state, "used");
             }
         }
         if let (Some(context), Slot::Empty) = (context, &state.slot) {
@@ -629,7 +639,8 @@ impl LocalRex {
     /// The generic home-server call (M-796). Never waits for the lock or
     /// for a handshake, and never spawns: it uses the child only when one is
     /// there, idle and ready (`NotRun("not_ready")` while its handshake is
-    /// still in flight).
+    /// still in flight, `NotRun("used")` once it has served its collection;
+    /// the spare that replaces it starts only after that request's reply).
     /// `Read` callers may replay through the CLI on `NotRun` or `Unknown`;
     /// `State` callers only on `NotRun`.
     #[allow(dead_code)] // M-796 is the first caller.
@@ -656,6 +667,15 @@ impl LocalRex {
             Slot::Disabled => return Err(CallError::NotRun("disabled")),
             Slot::Empty => return Err(CallError::NotRun("no_child")),
             Slot::Child(child) if child.key != key => return Err(CallError::NotRun("key")),
+            // Spent by its collection and exiting: left in place, untouched,
+            // so the after-reply step (or the janitor) reaps it and starts
+            // the next spare. The lazy expiry in `exchange` would drop it
+            // and leave nothing to respawn from, and the next open would go
+            // one-shot. A call made while an open is handled, before its
+            // reply, always lands here.
+            Slot::Child(child) if child.uses >= self.inner.policy.max_uses => {
+                return Err(CallError::NotRun("used"));
+            }
             Slot::Child(_) => {}
         }
         // Only a child whose handshake is already in: a call never waits for
@@ -765,7 +785,12 @@ impl Inner {
         // failure counts toward the spawn backoff like a failed handshake.
         let fresh = matches!(&state.slot, Slot::Child(child) if child.uses == 0);
         let deadline = Instant::now() + self.policy.deadline;
-        let request = json!({"op":op,"args":args});
+        let mut request = json!({"op":op,"args":args});
+        // Its last collection: the child exits right after the reply, so its
+        // subscription ends even if the after-reply replacement is late.
+        if matches!(&state.slot, Slot::Child(child) if child.uses + 1 >= self.policy.max_uses) {
+            request["last"] = json!(true);
+        }
         let result = self.exchange(&mut state, request, false, deadline);
         let outcome = result.and_then(|reply| {
             let Slot::Child(child) = &mut state.slot else { return Err(Failure::BadReply) };
@@ -776,7 +801,6 @@ impl Inner {
             }
             let value = decode(reply, context).map_err(|_| Failure::BadReply)?;
             child.uses += 1;
-            child.attached = true;
             child.last_used = monotonic_ns();
             let connection = Connection {
                 kind: if child.uses == 1 { "spare" } else { "resident" },
@@ -894,11 +918,13 @@ impl Inner {
         Ok(reply)
     }
 
+    /// A used child is spent (it holds a subscription and was told to exit),
+    /// even when its after-reply replacement has not happened yet.
     fn expired(&self, child: &Resident, now: u64) -> bool {
         let idle = now.saturating_sub(child.last_used);
         let age = now.saturating_sub(child.born);
         age >= nanos(self.policy.max_age)
-            || (child.attached && idle >= nanos(self.policy.hot_idle))
+            || child.uses >= self.policy.max_uses
             || (child.exit_empty && idle >= nanos(self.policy.exit_empty_linger))
     }
 
@@ -1000,7 +1026,6 @@ impl Inner {
             context: context.clone(),
             handshake: Handshake::Pending,
             exit_empty: false,
-            attached: false,
             born: now,
             last_used: now,
             uses: 0,
@@ -1033,8 +1058,9 @@ impl Inner {
     }
 
     /// One janitor round under the lock; returns how long to park. It reads
-    /// a fresh child's handshake, demotes an idle or old child to a spare,
-    /// and with an exit-on-empty server drops an idle child for good.
+    /// a fresh child's handshake, replaces a used child `after_reply`
+    /// skipped and an old spare, and with an exit-on-empty server drops an
+    /// idle child for good.
     fn tidy(&self, state: &mut State) -> Duration {
         let now = monotonic_ns();
         let pending = match &state.slot {
@@ -1058,6 +1084,15 @@ impl Inner {
         let idle = now.saturating_sub(child.last_used);
         let age = now.saturating_sub(child.born);
         let policy = &self.policy;
+        if child.uses >= policy.max_uses {
+            if idle < nanos(USED_GRACE) {
+                return Duration::from_nanos(nanos(USED_GRACE) - idle);
+            }
+            let context = child.context.clone();
+            self.drop_child(state, "used");
+            self.spawn(state, &context);
+            return PENDING_RECHECK;
+        }
         if child.exit_empty {
             // Such a server stops after its last connection closes; keep no spare.
             let linger = nanos(policy.exit_empty_linger);
@@ -1067,18 +1102,14 @@ impl Inner {
             }
             return Duration::from_nanos(linger - idle);
         }
-        if (child.attached && idle >= nanos(policy.hot_idle)) || age >= nanos(policy.max_age) {
+        if age >= nanos(policy.max_age) {
             let context = child.context.clone();
             self.drop_child(state, "expired");
-            // Demotion: a spare holds no subscription.
+            // A new spare, so the first open after it is still warm.
             self.spawn(state, &context);
             return PENDING_RECHECK;
         }
-        let mut next = nanos(policy.max_age) - age;
-        if child.attached {
-            next = next.min(nanos(policy.hot_idle) - idle);
-        }
-        Duration::from_nanos(next)
+        Duration::from_nanos(nanos(policy.max_age) - age)
     }
 }
 
@@ -1296,9 +1327,157 @@ mod tests {
         assert_eq!(host, oneshot_host);
         let view = |s: &Snapshot| format!("{:?}", (&s.sessions, &s.windows, &s.panes, &s.current));
         assert_eq!(view(&snapshot), view(&expected));
+        // Cmd+R on the next spare.
+        stub.local.after_reply();
         let (refreshed, connection) = stub.local.collect(&context(), || panic!("served one-shot"));
-        assert_eq!(connection.kind, "resident");
+        assert_eq!(connection.kind, "spare");
         assert_eq!(view(&refreshed.unwrap()), view(&expected));
+    }
+
+    fn served_pids(stub: &Stub) -> Vec<u32> {
+        stub.lines("requests")
+            .iter()
+            .filter(|line| line.contains(r#""op":"collect"#))
+            .map(|line| line.split(' ').next().unwrap().parse().unwrap())
+            .collect()
+    }
+
+    /// Exited, reaped or not: a child that left on its own stays a zombie
+    /// until its LineChild is dropped, and `kill -0` still finds a zombie.
+    fn exited(pid: u32) -> bool {
+        let output = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+        let stat = String::from_utf8_lossy(&output.stdout);
+        stat.trim().is_empty() || stat.trim_start().starts_with('Z')
+    }
+
+    fn wait_exited(pid: u32, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !exited(pid) {
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The warm-spare rule (M-813): every collection is its child's last.
+    /// The child is told so and exits by itself, so its subscription ends
+    /// even when nothing replaces it; it is never written to again, and the
+    /// next spare starts only after the reply.
+    #[test]
+    fn each_collection_is_its_childs_last() {
+        assert_eq!(Policy::default().max_uses, 1);
+        let stub = Stub::new(quiet());
+        stub.start_child();
+        let first = stub.resident_pids()[0];
+        let (result, connection) = stub.local.collect_native(&context(), || panic!("served one-shot"));
+        assert!(result.is_ok());
+        assert_eq!((connection.kind, connection.uses), ("spare", Some(1)));
+        let requests = stub.lines("requests");
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains(r#""last":true"#), "{requests:?}");
+        // No after_reply yet: the child leaves on its own.
+        wait_exited(first, "the used child kept running (and subscribed)");
+        assert_eq!(stub.lines("exits"), [format!("{first} last")]);
+        assert_eq!(stub.resident_pids().len(), 1, "a spare started before the reply was out");
+        // A used child the after-reply step skipped is spent: one-shot, and
+        // nothing is written to it.
+        let (result, connection) = stub.local.collect(&context(), || Ok(oneshot()?.1));
+        assert!(result.is_ok());
+        assert_eq!(connection, Connection::oneshot("expired"));
+        assert_eq!(stub.lines("requests").len(), 1);
+        // That reply starts the next spare, which serves the next open.
+        stub.local.after_reply();
+        let (_, connection) = stub.local.collect_native(&context(), || panic!("served one-shot"));
+        assert_eq!(connection.kind, "spare");
+        let served = served_pids(&stub);
+        assert_eq!(served.len(), 2);
+        assert_ne!(served[0], served[1]);
+        assert_eq!(served[1], stub.resident_pids()[1]);
+    }
+
+    /// `after_reply` replaces a used child at once; when it was skipped (a
+    /// background call held the slot), the janitor does it, but only after
+    /// `USED_GRACE`, never while the reply is still being built.
+    #[test]
+    fn the_janitor_replaces_a_used_child_after_reply_skipped() {
+        let stub = Stub::new(Policy::default());
+        stub.start_child();
+        stub.wait_handshakes(1);
+        let (result, connection) = stub.local.collect_native(&context(), || panic!("served one-shot"));
+        assert!(result.is_ok() && connection.kind == "spare");
+        let used = Instant::now();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(stub.resident_pids().len(), 1, "the janitor spawned before the grace");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while stub.resident_pids().len() < 2 {
+            assert!(Instant::now() < deadline, "no replacement: {:?}", stub.lines("spawns"));
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(used.elapsed() >= USED_GRACE, "{:?}", used.elapsed());
+        let (_, connection) = stub.local.collect_native(&context(), || panic!("served one-shot"));
+        assert_eq!(connection.kind, "spare");
+    }
+
+    fn wait_spawns(stub: &Stub, count: usize) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while stub.resident_pids().len() < count {
+            assert!(Instant::now() < deadline, "no resident child #{count}: {:?}", stub.lines("spawns"));
+            thread::sleep(Duration::from_millis(10));
+        }
+        stub.resident_pids()[count - 1]
+    }
+
+    /// A call between a collection and its reply (M-796 stages `prepare`
+    /// while it builds the open reply) finds the used child. It is `NotRun`,
+    /// writes nothing and leaves the child in place, so the after-reply step
+    /// still reaps it and starts the next spare, and the next open is warm.
+    #[test]
+    fn a_call_before_the_reply_leaves_the_used_child_to_after_reply() {
+        let stub = Stub::new(quiet());
+        stub.start_ready_child();
+        let used = stub.resident_pids()[0];
+        let (result, connection) = stub.local.collect_native(&context(), || panic!("served one-shot"));
+        assert!(result.is_ok() && connection.kind == "spare");
+        for kind in [CallKind::Read, CallKind::State] {
+            assert_eq!(stub.call(kind, Duration::from_secs(2)), Err(CallError::NotRun("used")));
+        }
+        assert_eq!(stub.calls(), 0);
+        assert!(
+            matches!(&lock(&stub.local.inner.state).slot, Slot::Child(child) if child.uses == 1),
+            "the call dropped the used child"
+        );
+        stub.local.after_reply();
+        let next = wait_spawns(&stub, 2);
+        assert_ne!(next, used);
+        let (_, connection) = stub.local.collect_native(&context(), || panic!("served one-shot"));
+        assert_eq!(connection.kind, "spare");
+        assert_eq!(served_pids(&stub), [used, next]);
+    }
+
+    /// The janitor replaces an idle spare at `max_age` with a new one, so
+    /// the first open after a long idle stretch is still warm. The lazy
+    /// check alone (tests/mac_picker.rs) would make it one-shot.
+    #[test]
+    fn the_janitor_replaces_an_old_spare() {
+        let max_age = Duration::from_millis(1000);
+        let stub = Stub::new(Policy { max_age, ..Policy::default() });
+        // The helper's own spawn times, so a slow (loaded) stub start does
+        // not blur the bound.
+        let born = || match &lock(&stub.local.inner.state).slot {
+            Slot::Child(child) => child.born,
+            _ => panic!("no child in the slot"),
+        };
+        stub.start_child();
+        let old = stub.resident_pids()[0];
+        let old_born = born();
+        let next = wait_spawns(&stub, 2);
+        let replaced_after = Duration::from_nanos(born() - old_born);
+        assert!(replaced_after >= max_age, "replaced before max_age: {replaced_after:?}");
+        assert_ne!(next, old);
+        // Dropped (killed and reaped) by the round that spawned its successor.
+        assert!(!alive(old), "the old spare survived its replacement");
+        let (_, connection) = stub.local.collect_native(&context(), || panic!("served one-shot"));
+        assert_eq!((connection.kind, connection.uses), ("spare", Some(1)));
+        assert_eq!(served_pids(&stub), [next]);
     }
 
     #[test]
@@ -1504,13 +1683,12 @@ mod tests {
     #[test]
     fn debug_builds_read_policy_overrides() {
         let mut policy = Policy::default();
-        policy.apply("hot_idle_ms=200, max_age_ms=300,linger_ms=400,backoff_ms=5,deadline_ms=6,max_uses=1,janitor=off,bogus=1");
-        assert_eq!(policy.hot_idle, Duration::from_millis(200));
+        policy.apply(" max_age_ms=300,linger_ms=400,backoff_ms=5,deadline_ms=6,max_uses=3,janitor=off,bogus=1");
         assert_eq!(policy.max_age, Duration::from_millis(300));
         assert_eq!(policy.exit_empty_linger, Duration::from_millis(400));
         assert_eq!(policy.backoff, Duration::from_millis(5));
         assert_eq!(policy.deadline, Duration::from_millis(6));
-        assert_eq!(policy.max_uses, 1);
+        assert_eq!(policy.max_uses, 3);
         assert!(!policy.janitor);
     }
 

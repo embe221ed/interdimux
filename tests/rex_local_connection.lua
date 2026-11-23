@@ -162,4 +162,31 @@ assert(down.written[2].seq == 1 and down.written[2].not_run == "status_failed" a
 assert(down.written[3].seq == 2 and down.written[3].error:find("unknown call kind", 1, true))
 assert(down.calls["client.action"] == nil, "a state call ran without its precheck")
 
-print("passed: capability marker, local-peer handshake, exit_empty, per-request args, seq echo, state precheck, in-band errors")
+-- A warm spare (M-813): a call leaves it in place; the collection marked
+-- `last` is answered, then the child ends, so the subscription that
+-- collection took cannot outlive it. Later lines are never read.
+local read_after_last = false
+local spare = run({
+  handshake = PID .. " " .. UID,
+  requests = {
+    { seq = 1, op = "call", kind = "read", method = "client.action", params = { action = "probe" } },
+    { seq = 2, op = "collect_native", args = {}, last = true },
+    function() read_after_last = true; return { seq = 3, op = "collect" } end,
+  },
+})
+assert(#spare.written == 3 and spare.written[2].seq == 1 and spare.written[2].result)
+assert(spare.written[3].seq == 2 and spare.written[3].snapshot.version == 1 and spare.written[3].clients)
+assert(not read_after_last, "the child read a request after its last collection")
+assert(spare.seen_args[1].scope == "session" and #spare.seen_args == 1)
+-- Even a last request that fails in-band ends the child.
+local failed_last = run({
+  handshake = PID .. " " .. UID,
+  requests = {
+    { seq = 1, op = "bogus", last = true },
+    function() read_after_last = true; return { seq = 2, op = "collect" } end,
+  },
+})
+assert(#failed_last.written == 2 and failed_last.written[2].seq == 1 and failed_last.written[2].error)
+assert(not read_after_last, "the child read a request after a failed last request")
+
+print("passed: capability marker, local-peer handshake, exit_empty, per-request args, seq echo, state precheck, in-band errors, last collection ends the child")

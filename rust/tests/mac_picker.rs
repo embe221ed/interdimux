@@ -1736,6 +1736,15 @@ impl LocalShim {
         *self.spawned("resident").last().unwrap()
     }
 
+    /// Until child `pid` has answered ready=true.
+    fn wait_ready(&self, pid: u32) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !self.lines("readies").contains(&pid.to_string()) {
+            assert!(std::time::Instant::now() < deadline, "child {pid} never answered ready");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// Long enough for any spawn the helper wrongly started to log itself.
     fn settle(&self) {
         std::thread::sleep(std::time::Duration::from_millis(400));
@@ -1773,16 +1782,28 @@ fn connection(reply: &Value) -> (String, Option<String>) {
     )
 }
 
+/// The pid of the child that read each collection request, in order.
+#[cfg(unix)]
+fn served_by(shim: &LocalShim) -> Vec<u32> {
+    shim.lines("requests")
+        .iter()
+        .filter(|line| line.contains(r#""op":"collect"#))
+        .map(|line| line.split(' ').next().unwrap().parse().unwrap())
+        .collect()
+}
+
 #[cfg(unix)]
 fn served(kind: &str, fallback: Option<&str>) -> (String, Option<String>) {
     (kind.to_owned(), fallback.map(str::to_owned))
 }
 
-/// M-813: warm opens and Cmd+R start no `rex` process; any failure of the
-/// resident child falls back to the one-shot CLI and starts a new child.
+/// M-813: warm opens and Cmd+R start no `rex` process while the user waits:
+/// each is served by a spare started after an earlier reply, which serves
+/// that one collection and exits (its subscription with it). Any failure
+/// falls back to the one-shot CLI and starts a new child.
 #[cfg(unix)]
 #[test]
-fn resident_connection_serves_warm_opens_and_recovers_from_each_failure() {
+fn warm_spares_serve_warm_opens_and_recover_from_each_failure() {
     use std::time::{Duration, Instant};
     let shim = LocalShim::new("warm");
     let mut serve = Serve::spawn(shim.command());
@@ -1794,12 +1815,26 @@ fn resident_connection_serves_warm_opens_and_recovers_from_each_failure() {
     shim.wait_resident(1);
     assert_eq!(shim.spawned("oneshot").len(), 1);
 
-    // 2. 10 opens and 5 refreshes start nothing.
+    // 2. 10 opens and 6 refreshes: no one-shot, each served by the spare an
+    // earlier reply started, and each spare serves exactly one collection.
     let mut resident_refresh = Value::Null;
+    let mut collections = 0;
+    let check = |reply: &Value, timing: &str, collections: &mut usize| {
+        assert_eq!(connection(reply), served("spare", None));
+        assert_eq!(reply[timing]["connection_uses"], 1);
+        *collections += 1;
+        // Served by the k-th child: the spare the previous reply started.
+        // (That it starts only after the reply, never while the user waits,
+        // is pinned by the rex_local.rs unit tests: this shim cannot see the
+        // order of a spawn and the reply.)
+        let spawned = shim.spawned("resident");
+        assert_eq!(served_by(&shim).len(), *collections);
+        assert_eq!(*served_by(&shim).last().unwrap(), spawned[*collections - 1]);
+    };
     for index in 0..10 {
         let open = serve.exchange(local_open());
         assert_eq!(open["rows"][0]["id"], "session:local");
-        assert_eq!(connection(&open), served(if index == 0 { "spare" } else { "resident" }, None));
+        check(&open, "open_timing_ms", &mut collections);
         if index == 0 {
             // The stub's one-shot and resident replies carry the same data, so
             // the real one-shot route (rex::collect_native) and the resident
@@ -1809,18 +1844,24 @@ fn resident_connection_serves_warm_opens_and_recovers_from_each_failure() {
         }
         if index % 2 == 0 {
             let refresh = serve.exchange(json!({"type":"refresh"}));
-            assert_eq!(connection(&refresh), served("resident", None));
+            check(&refresh, "refresh_timing_ms", &mut collections);
             assert!(refresh["refresh_timing_ms"]["client_snapshot"].is_number());
             resident_refresh = refresh["rows"].clone();
         }
     }
     let last = serve.exchange(json!({"type":"refresh"}));
-    assert_eq!(last["refresh_timing_ms"]["connection_uses"], 16);
+    check(&last, "refresh_timing_ms", &mut collections);
+    let spare = shim.wait_resident(collections + 1);
     shim.settle();
-    assert_eq!((shim.spawned("oneshot").len(), shim.spawned("resident").len()), (1, 1));
+    assert_eq!((shim.spawned("oneshot").len(), shim.spawned("resident").len()), (1, 17));
     assert!(shim.spawned("other").is_empty());
     // One fresh client.list per open, none per refresh.
     assert_eq!((shim.requests("collect_native"), shim.requests("collect")), (10, 6));
+    // Every request was its child's last; only the newest spare is left.
+    assert!(shim.lines("requests").iter().all(|line| line.contains(r#""last":true"#)));
+    let used = shim.spawned("resident");
+    assert!(used[..16].iter().all(|pid| !alive(*pid)), "a used child kept running");
+    assert!(alive(spare));
 
     // A client that left between opens is rejected, as today.
     shim.set("no_app", "");
@@ -1828,29 +1869,39 @@ fn resident_connection_serves_warm_opens_and_recovers_from_each_failure() {
     assert_eq!(rejected["type"], "error");
     assert!(rejected["message"].as_str().unwrap().contains("connected local macOS"), "{rejected}");
     shim.clear("no_app");
-    assert_eq!(connection(&serve.exchange(local_open())), served("resident", None));
+    assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+    // 17 spares so far, plus one per open since: the 19th is waiting.
+    let mut spares = 19;
+    let waiting = shim.wait_resident(spares);
 
     // 3. A restarted server (new instance id): one-shot, then a new child.
+    // The waiting spare's handshake has reported the old instance.
+    shim.wait_ready(waiting);
     shim.set("instance", "instance:2");
     assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("instance_changed")));
-    shim.wait_resident(2);
-    for index in 0..3 {
-        let open = serve.exchange(local_open());
-        assert_eq!(connection(&open), served(if index == 0 { "spare" } else { "resident" }, None));
+    spares += 1;
+    shim.wait_resident(spares);
+    for _ in 0..3 {
+        assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+        spares += 1;
+        shim.wait_resident(spares);
     }
     shim.settle();
-    assert_eq!((shim.spawned("oneshot").len(), shim.spawned("resident").len()), (2, 2));
+    assert_eq!((shim.spawned("oneshot").len(), shim.spawned("resident").len()), (2, spares));
 
     // 4-6. EOF, junk and an in-band error (a CLI whose server restarted
     // stays alive and reports a transport error): one-shot, then a new child.
-    for (count, mode, reason) in [(3, "eof", "eof"), (4, "bad", "bad_reply"), (5, "error", "script")] {
+    for (mode, reason) in [("eof", "eof"), ("bad", "bad_reply"), ("error", "script")] {
         shim.set("mode", mode);
         let open = serve.exchange(local_open());
         assert_eq!(open["rows"][0]["id"], "session:local");
         assert_eq!(connection(&open), served("oneshot", Some(reason)));
         shim.set("mode", "ok");
-        shim.wait_resident(count);
+        spares += 1;
+        shim.wait_resident(spares);
         assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+        spares += 1;
+        shim.wait_resident(spares);
     }
 
     // A Cmd+R the one-shot route answers (rex::collect) builds the rows a
@@ -1860,8 +1911,11 @@ fn resident_connection_serves_warm_opens_and_recovers_from_each_failure() {
     assert_eq!(connection(&refresh), served("oneshot", Some("eof")));
     assert_eq!(refresh["rows"], resident_refresh);
     shim.set("mode", "ok");
-    shim.wait_resident(6);
+    spares += 1;
+    shim.wait_resident(spares);
     assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+    spares += 1;
+    shim.wait_resident(spares);
 
     // 5. A stalled child: the deadline kills it and the one-shot answers.
     let stalled = *shim.spawned("resident").last().unwrap();
@@ -1873,8 +1927,10 @@ fn resident_connection_serves_warm_opens_and_recovers_from_each_failure() {
     assert!(elapsed >= Duration::from_millis(1900) && elapsed < Duration::from_secs(5), "{elapsed:?}");
     assert!(!alive(stalled), "the stalled child survived its deadline");
     shim.set("mode", "ok");
-    let resident = shim.wait_resident(7);
+    spares += 1;
+    shim.wait_resident(spares);
     assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+    let resident = shim.wait_resident(spares + 1);
     assert_eq!(shim.spawned("oneshot").len(), 7);
 
     // 7. A killed helper takes its child with it (stdin EOF).
@@ -1901,9 +1957,11 @@ fn a_failed_handshake_respawns_once_and_never_disables() {
     assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("handshake")));
     shim.wait_resident(2);
     assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
-    assert_eq!(connection(&serve.exchange(local_open())), served("resident", None));
+    shim.wait_resident(3);
+    assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+    shim.wait_resident(4);
     shim.settle();
-    assert_eq!((shim.spawned("oneshot").len(), shim.spawned("resident").len()), (2, 2));
+    assert_eq!((shim.spawned("oneshot").len(), shim.spawned("resident").len()), (2, 4));
     serve.close();
 }
 
@@ -1992,31 +2050,66 @@ fn a_child_that_fails_every_collection_backs_off() {
 
 /// M-813: a served collection ends a run of failures, so failures spread
 /// over a helper's life (one per server restart, say) never add up to a
-/// backoff.
+/// backoff. Every collection is on a fresh spare, so each failure counts.
 #[cfg(unix)]
 #[test]
 fn a_served_collection_resets_the_spawn_backoff() {
     let shim = LocalShim::new("backoff-reset");
-    shim.set("ready_fails", "2");
     let mut serve = Serve::spawn(shim.command());
     assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("first_open")));
-    for count in 1..=2 {
-        shim.wait_resident(count);
-        assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("handshake")));
-    }
-    shim.wait_resident(3);
-    // Two failures so far; this spare's collection resets the count.
-    assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
-    // A used child's failure is not counted; its replacement fails its
-    // handshake. Without the reset that would be the third in a row.
-    shim.set("ready_fails", "1");
+    shim.wait_resident(1);
+    // Two spares in a row die on their collection.
     shim.set("mode", "eof");
-    assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("eof")));
+    for count in 2..=3 {
+        assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("eof")));
+        shim.wait_resident(count);
+    }
+    // This spare's collection resets the count.
     shim.set("mode", "ok");
-    shim.wait_resident(4);
-    assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("handshake")));
-    shim.wait_resident(5);
     assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+    shim.wait_resident(4);
+    // Two more failures. Without the reset the first would be the third in
+    // a row, and the second open would find no child (`backoff`).
+    shim.set("mode", "eof");
+    for count in 5..=6 {
+        assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("eof")));
+        shim.wait_resident(count);
+    }
+    shim.set("mode", "ok");
+    assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+    serve.close();
+}
+
+/// M-813: the warm-spare rule needs no idle timer. A used child is gone as
+/// soon as its reply is out, the spare that replaces it is kept however
+/// long it idles (it holds no subscription), and the next open is warm.
+#[cfg(unix)]
+#[test]
+fn a_used_child_is_replaced_at_once_and_an_idle_spare_is_kept() {
+    use std::time::Duration;
+    let shim = LocalShim::new("spare-kept");
+    let mut serve = Serve::spawn(shim.command());
+    serve.exchange(local_open());
+    let used = shim.wait_resident(1);
+    assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+    // Reaped by the after-reply step, not left as a zombie. That step runs
+    // before the helper reads its next request, so once a query has been
+    // answered the used child must be gone: well inside the janitor's 1 s
+    // grace, which therefore cannot be what reaped it.
+    let started = std::time::Instant::now();
+    assert_eq!(serve.exchange(json!({"type":"query","query":""}))["type"], "results");
+    assert!(!alive(used), "the used child survived its reply");
+    assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+    let spare = shim.wait_resident(2);
+    // Past the janitor's grace for a used child, twice over.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(shim.spawned("resident").len(), 2, "an idle spare was replaced: {:?}", shim.lines("spawns"));
+    assert!(alive(spare));
+    let open = serve.exchange(local_open());
+    assert_eq!(connection(&open), served("spare", None));
+    assert_eq!(open["open_timing_ms"]["connection_uses"], 1);
+    assert!(open["open_timing_ms"]["connection_age_s"].as_f64().unwrap() >= 2.5);
+    assert_eq!(shim.spawned("oneshot").len(), 1);
     serve.close();
 }
 
@@ -2047,50 +2140,6 @@ mod local_policy {
         }
     }
 
-    /// The janitor demotes an attached child idle past `hot_idle` to a
-    /// spare, and leaves the spare alone: hours idle are spent as a spare,
-    /// not as a new `rex` every `hot_idle`.
-    #[test]
-    fn an_idle_attached_child_is_demoted_to_a_spare() {
-        let shim = LocalShim::new("hot-idle");
-        let Some(mut serve) = policy_serve(&shim, "hot_idle_ms=200") else { return };
-        serve.exchange(local_open());
-        let attached = shim.wait_resident(1);
-        assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
-        sleep(Duration::from_millis(300));
-        let spare = shim.wait_resident(2);
-        assert_ne!(spare, attached);
-        wait_dead(attached, "the demoted child survived");
-        // More than twice `hot_idle` with no open: the spare is kept.
-        sleep(Duration::from_millis(500));
-        assert_eq!(shim.spawned("resident").len(), 2, "an idle spare was replaced: {:?}", shim.lines("spawns"));
-        assert!(alive(spare));
-        let open = serve.exchange(local_open());
-        assert_eq!(connection(&open), served("spare", None));
-        assert_eq!(open["open_timing_ms"]["connection_uses"], 1);
-        assert_eq!(shim.spawned("oneshot").len(), 1);
-        serve.close();
-    }
-
-    /// With no janitor (its park runs on a clock that stops in sleep), the
-    /// check at the start of the exchange retires an attached child idle
-    /// past `hot_idle`.
-    #[test]
-    fn an_idle_attached_child_is_retired_by_the_lazy_check() {
-        let shim = LocalShim::new("lazy-idle");
-        let Some(mut serve) = policy_serve(&shim, "hot_idle_ms=200,janitor=off") else { return };
-        serve.exchange(local_open());
-        let attached = shim.wait_resident(1);
-        assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
-        sleep(Duration::from_millis(300));
-        assert!(alive(attached), "no janitor runs here");
-        assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("expired")));
-        wait_dead(attached, "the idle attached child survived the lazy check");
-        assert_ne!(shim.wait_resident(2), attached);
-        assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
-        serve.close();
-    }
-
     /// The lazy check alone (no janitor) retires a child older than `max_age`.
     #[test]
     fn an_old_child_is_retired_by_the_lazy_check() {
@@ -2103,6 +2152,28 @@ mod local_policy {
         assert!(!alive(old));
         assert_ne!(shim.wait_resident(2), old);
         assert_eq!(shim.spawned("oneshot").len(), 2);
+        serve.close();
+    }
+
+    /// On an exit-on-empty server, the spare that replaces a used child
+    /// lingers no longer than any other child, and nothing replaces it.
+    #[test]
+    fn an_exit_on_empty_server_keeps_no_spare_after_an_open() {
+        let shim = LocalShim::new("exit-empty-open");
+        shim.set("exit_empty", "");
+        let Some(mut serve) = policy_serve(&shim, "linger_ms=1500") else { return };
+        serve.exchange(local_open());
+        shim.wait_resident(1);
+        assert_eq!(connection(&serve.exchange(local_open())), served("spare", None));
+        let spare = shim.wait_resident(2);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(spare) {
+            assert!(Instant::now() < deadline, "the spare kept an exit-on-empty server alive");
+            sleep(Duration::from_millis(20));
+        }
+        shim.settle();
+        assert_eq!(shim.spawned("resident").len(), 2, "a spare replaced the lingering one");
+        assert_eq!(connection(&serve.exchange(local_open())), served("oneshot", Some("expired")));
         serve.close();
     }
 
@@ -2129,12 +2200,14 @@ mod local_policy {
     }
 
     /// The lazy check alone (no janitor) drops a child of an exit-on-empty
-    /// server once it has been idle past `linger`.
+    /// server once it has been idle past `linger`. With no janitor only an
+    /// exchange reads a handshake, so the child must outlive one collection
+    /// (`max_uses=2`, a debug-only setting) to have reported exit_empty.
     #[test]
     fn an_exit_on_empty_child_is_dropped_by_the_lazy_check() {
         let shim = LocalShim::new("lazy-linger");
         shim.set("exit_empty", "");
-        let Some(mut serve) = policy_serve(&shim, "linger_ms=200,janitor=off") else { return };
+        let Some(mut serve) = policy_serve(&shim, "linger_ms=200,janitor=off,max_uses=2") else { return };
         serve.exchange(local_open());
         let child = shim.wait_resident(1);
         // This exchange reads the handshake, which reports exit_empty.

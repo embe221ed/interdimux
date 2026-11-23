@@ -468,9 +468,9 @@ and the Mac jobs also run `rust/tests/mac_poke.rs` in a debug build: those
 tests replace `/usr/bin/open` with a recording stub, which a release `imux`
 refuses, so under `--release` they skip themselves. For the same reason they
 run the `local_policy` tests of `rust/tests/mac_picker.rs` in a debug build:
-those shorten the native helper's resident Rex connection bounds (15 min idle,
-2 h age, 60 s exit-on-empty linger) through `INTERDIMUX_LOCAL_POLICY`, which
-only a debug `imux` reads. The Mac jobs also run
+those shorten the native helper's warm Rex connection bounds (2 h age, 60 s
+exit-on-empty linger, one collection per child) through
+`INTERDIMUX_LOCAL_POLICY`, which only a debug `imux` reads. The Mac jobs also run
 `tests/smoke.sh`, an end-to-end check
 written to what BSD and GNU userlands share (the suites are not: GNU sed
 escapes, `timeout`, `/proc`, `strace`).  The smoke runs in the Linux rust leg

@@ -274,10 +274,10 @@ jobs:
         if: matrix.renderer == 'rust'
         run: cargo test --locked --features macos-picker --manifest-path rust/Cargo.toml --test mac_poke
 
-      # The resident local connection's lifetime tests (idle demotion, the
-      # lazy expiry checks, exit-on-empty linger) shorten its 15 min / 2 h /
-      # 60 s bounds through INTERDIMUX_LOCAL_POLICY, which only a debug imux
-      # reads, so under --release they skip themselves too.
+      # The warm local connection's lifetime tests (the lazy expiry checks,
+      # exit-on-empty linger) shorten its 2 h / 60 s bounds through
+      # INTERDIMUX_LOCAL_POLICY, which only a debug imux reads, so under
+      # --release they skip themselves too.
       - name: Rust local-connection policy tests (debug)
         if: matrix.renderer == 'rust'
         run: cargo test --locked --features macos-picker --manifest-path rust/Cargo.toml --test mac_picker local_policy

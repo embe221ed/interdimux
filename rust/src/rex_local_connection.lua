@@ -1,9 +1,20 @@
 -- imux-local-connection v1
--- The native helper's resident local connection (M-813): one `rex do -e`
--- child that answers one JSON request per line until its stdin closes.
--- Rust prepends `snapshot` (rex_snapshot.lua as a function) and `history`
--- (rex_history.lua, loaded once). Test stubs recognise this child by the
--- first line above, so keep it the script's first line.
+-- The native helper's warm local connection (M-813): one `rex do -e` child
+-- that answers one JSON request per line until its stdin closes, or until it
+-- has answered a request marked `last`. Rust prepends `snapshot`
+-- (rex_snapshot.lua as a function) and `history` (rex_history.lua, loaded
+-- once). Test stubs recognise this child by the first line above, so keep it
+-- the script's first line.
+--
+-- A collection subscribes this connection to events (the snapshot's
+-- session.attach_all; session methods fail on a connection that has not
+-- attached), and the CLI keeps every event it is sent for the rest of its
+-- life. session.detach does not end that: on a private server (preview.21) a
+-- child that ran session.attach then session.detach on every session grew by
+-- the same ~25 MB per 20,000 session-scope events as an attach_all one, while
+-- a child that never attached stayed flat. So the helper marks each
+-- collection `last`, and the child exits right after its reply; a fresh
+-- spare (handshake only, no subscription) waits for the next open.
 if not (rex.json and rex.json.encode and rex.json.decode and io and io.read and io.lines and io.write and io.flush) then
   return "imux-local-oneshot"
 end
@@ -74,10 +85,11 @@ local function call(request)
 end
 
 for line in io.lines() do
-  local seq
+  local seq, last
   local ok, reply = pcall(function()
     local request = rex.json.decode(line)
     seq = request.seq
+    last = request.last == true
     if request.op == "collect_native" or request.op == "collect" then return collect(request) end
     if request.op == "call" then return call(request) end
     error("unknown op " .. tostring(request.op), 0)
@@ -85,4 +97,6 @@ for line in io.lines() do
   if not ok then reply = { error = tostring(reply) } end
   reply.seq = seq
   emit(reply)
+  -- Even after an in-band error: the request may have subscribed already.
+  if last then return end
 end

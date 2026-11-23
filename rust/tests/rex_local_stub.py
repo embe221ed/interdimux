@@ -4,6 +4,9 @@
 Never contacts a server. Control files live in $IMUX_TEST_ROOT:
   spawns       one line per invocation: "resident|oneshot|other <pid>"
   requests     one line per request the resident child read: "<pid> <line>"
+  exits        "<pid> last": a child that exited after a request marked last
+  readies      "<pid>": a child that has answered ready=true (its instance_id
+               is fixed from then on)
   unread_requests  a line written before `ready` was read, on a child that
                answers ready=false ("<pid> <line>"): a state-changing call
                must never put one here
@@ -118,6 +121,7 @@ def resident():
         time.sleep(float(delay))
     emit({"imux_local": 1, "ready": True, "instance_id": text("instance", "instance:1"),
           "host_id": "local", "exit_empty": os.path.exists(path("exit_empty"))})
+    log("readies", str(os.getpid()))
     while True:
         line = stdin.readline()
         if not line:
@@ -152,6 +156,10 @@ def resident():
         else:
             reply["error"] = "unknown op"
         emit(reply)
+        # Like rex_local_connection.lua: a request marked last ends the child.
+        if request.get("last"):
+            log("exits", f"{os.getpid()} last")
+            return
 
 
 def main():
