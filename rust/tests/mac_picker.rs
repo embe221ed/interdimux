@@ -685,6 +685,161 @@ esac
     fs::remove_dir_all(temp).unwrap();
 }
 
+/// M-799: on the connection kept from a layout read, a tab row and a single-pane
+/// row are answered as soon as the Mac switched. Focus follows on that
+/// connection; a failure there reaches the next open once, and is never resent.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn an_early_remote_reply_leaves_a_late_focus_failure_to_the_next_open() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let temp = std::env::temp_dir().join(format!("imux-early-reply-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp);
+    fs::create_dir(&temp).unwrap();
+    let rex = temp.join("rex");
+    fs::write(&rex, r#"#!/bin/sh
+root=$IMUX_TEST_ROOT
+for payload do :; done
+layout='{"host_id":"fast","layouts":{"session:a":[{"window_id":"window:split","label":"Split tab","panes":[{"block_id":"block:s1","label":"one","terminal":true,"focused":true},{"block_id":"block:s2","label":"two","terminal":true}]},{"window_id":"window:solo","label":"Solo tab","panes":[{"block_id":"block:solo","label":"solo","terminal":true,"focused":true}]}]}}'
+case " $* " in
+    *' hosts list --json '*)
+        echo '{"hosts":[{"label":"fast-vps","host_id":"fast"}]}' ;;
+    *' --server=fast-vps api call session.bootstrap '*)
+        echo '{"server_status":{"host_id":"fast"},"attach_all":{"sessions":[{"session_id":"session:a","label":"Alpha"}]}}' ;;
+    *' --server=fast-vps '*'com.superlogical.terminal.title'*)
+        echo '{"host_id":"fast","metadata":{}}' ;;
+    *' --server=fast-vps '*'imux_focus_connection'*)
+        # The kept connection: its layout, then the answer's lines for each commit, in one write.
+        printf '%s\n' "${layout%\}},\"imux_focus_connection\":true}"
+        while IFS= read -r line; do
+            printf '%s\n' "$line" >> "$root/commits"
+            cat "$root/answer"
+        done ;;
+    *' --server=fast-vps '*'session.attach_all'*)
+        printf '%s\n' "$layout" ;;
+    *' --server=picker-home api call client.action '*)
+        printf '%s\n' "$payload" >> "$root/lookup"
+        case "$payload" in
+            *'"phase":"prepare"'*) echo '{"result":{}}' ;;
+            *'"phase":"take"'*) echo '{"result":{"client_id":"client:on-fast"}}' ;;
+            *) exit 2 ;;
+        esac ;;
+    # Any other remote call, such as a one-shot focus commit, fails.
+    *' --server=fast-vps '*) exit 3 ;;
+    *)
+        source=$(cat)
+        snapshot='{"version":1,"local_host_id":"local","sessions":[{"session_id":"session:local","label":"Local workspace"}],"views":{"session:local":{"windows":[]}}}'
+        case "$source" in
+            *'return {clients=clients,snapshot='*)
+                printf '{"clients":{"clients":[{"client_id":"client:mac","info":{"kind":"app","platform":"macos"},"principal":{"kind":"peer","transport":"unix","pid":%s}}]},"snapshot":%s}\n' "$IMUX_TEST_APP_PID" "$snapshot" ;;
+            *) echo "$snapshot" ;;
+        esac ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&rex, fs::Permissions::from_mode(0o700)).unwrap();
+    let contents = temp.join("Test Picker.app/Contents");
+    fs::create_dir_all(contents.join("MacOS")).unwrap();
+    fs::create_dir_all(contents.join("Helpers")).unwrap();
+    let helper = contents.join("Helpers/imux");
+    fs::copy(env!("CARGO_BIN_EXE_imux"), &helper).unwrap();
+    let app = contents.join("MacOS/InterdimuxPicker");
+    fs::write(&app, r#"#!/bin/sh
+[ "$#" -eq 5 ] && [ "$2" = "$IMUX_TEST_APP_PID" ] && [ "$4" = fast-vps ] && [ "$5" = session:a ] || exit 2
+case "$1" in
+    --prepare-remote-client|--identify-remote-client)
+        printf '"%s"\n' "$1" >> "$IMUX_TEST_ROOT/lookup"
+        echo '{"identified":true}' ;;
+    *) exit 2 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = Command::new(&helper);
+    command.env("INTERDIMUX_LOCAL_CONNECTION", "off")
+        .env("HOME", &temp)
+        .env("INTERDIMUX_REX_BIN", &rex)
+        .env("REX_SERVER", "picker-home")
+        .env("IMUX_TEST_ROOT", &temp)
+        .env("IMUX_TEST_APP_PID", std::process::id().to_string())
+        .env("INTERDIMUX_SHOW_DIRS", "off");
+    let read = |name: &str| fs::read_to_string(temp.join(name)).unwrap_or_default();
+    let answer = |lines: &[Value]| {
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        fs::write(temp.join("answer"), text).unwrap();
+    };
+    let commits = || -> Vec<Value> { read("commits").lines().map(|line| serde_json::from_str(line).unwrap()).collect() };
+    let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let local = json!({"type":"open","context":{"client_id":"client:mac","session_id":"session:local"}});
+    let mut serve = Serve::spawn(command);
+    serve.exchange(local.clone());
+    // The layout's rows, and the id the fresh inventory prefilled.
+    let mut rows = Vec::new();
+    until("the remote layout and the prefilled id", &mut || {
+        serve.exchange(json!({"type":"remote_update"}));
+        rows = serve.exchange(json!({"type":"query","query":"","scope":"all"}))["rows"].as_array().unwrap().clone();
+        rows.iter().any(|row| row["host"] == "fast-vps" && row["kind"] == "pane")
+            && read("lookup").contains(r#""phase":"take""#)
+    });
+    let row = |kind: &str, field: &str, value: &str| rows.iter()
+        .find(|row| row["host"] == "fast-vps" && row["kind"] == kind && row[field] == value)
+        .unwrap_or_else(|| panic!("no {kind} row with {field} {value}: {rows:?}"))["id"].clone();
+    let split = row("window", "window_id", "window:split");
+    let solo = row("window", "window_id", "window:solo");
+    let pane = row("pane", "block_id", "block:s2");
+    assert!(rows.iter().any(|r| r["id"] == solo && r["combined"] == true), "{rows:?}");
+    let activate = |serve: &mut Serve, target: &Value| {
+        let response = serve.exchange(json!({"type":"activate","target_id":target}));
+        assert_eq!(response["type"], "activated", "{response}");
+        assert_eq!(response["served_by_parked_connection"], true, "{response}");
+        response["focus_pending"].as_bool().unwrap()
+    };
+    let early = json!({"selected":true,"focus_pending":true});
+    let focused = json!({"selected":true,"focused":true});
+
+    // A tab row and a single-pane row: answered by the early line.
+    answer(&[early.clone(), focused.clone()]);
+    assert!(activate(&mut serve, &split));
+    assert!(activate(&mut serve, &solo));
+    // A pane of a split tab: one reply, after its exact focus.
+    answer(std::slice::from_ref(&focused));
+    assert!(!activate(&mut serve, &pane));
+    let sent: Vec<_> = commits().iter()
+        .map(|c| (c["window_id"].clone(), c["block_id"].clone(), c["single_pane"].clone(), c["client_id"].clone()))
+        .collect();
+    assert_eq!(sent, [
+        (json!("window:split"), Value::Null, json!(false), json!("client:on-fast")),
+        (json!("window:solo"), json!("block:solo"), json!(true), json!("client:on-fast")),
+        (json!("window:split"), json!("block:s2"), json!(false), json!("client:on-fast")),
+    ]);
+    assert!(serve.exchange(local.clone()).get("notice").is_none());
+
+    // Focus fails after the early line: activated now, reported by one later open.
+    answer(&[early, json!({"error":"The session opened, but Rex could not focus the selection: code=not_found",
+                           "outcome":"switched"})]);
+    assert!(activate(&mut serve, &split));
+    let mut notice = None;
+    until("the late focus notice", &mut || {
+        notice = serve.exchange(local.clone()).get("notice").cloned();
+        notice.is_some()
+    });
+    let notice = notice.unwrap();
+    assert!(notice.as_str().unwrap().starts_with("Split tab on fast-vps: The session opened"), "{notice}");
+    assert!(serve.exchange(local.clone()).get("notice").is_none());
+    // Nothing was resent, and the kept connection still serves Enter.
+    assert_eq!(commits().len(), 4);
+    answer(&[focused]);
+    assert!(!activate(&mut serve, &pane));
+    assert_eq!(commits().len(), 5);
+    serve.close();
+    fs::remove_dir_all(temp).unwrap();
+}
+
 #[test]
 fn reveal_callback_rejects_replaced_local_process_before_automation() {
     let output = Command::new(env!("CARGO_BIN_EXE_imux"))

@@ -1,7 +1,9 @@
 -- The body of `local function focus(target, conn)`. The one-shot command calls
 -- it with rex.args and no connection; a kept connection calls it per line.
 -- `target` names the exact tab or pane and the client id Rust proved:
--- {host_id, session_id, window_id, block_id, client_id, check_attached}.
+-- {host_id, session_id, window_id, block_id, single_pane, client_id, check_attached}.
+-- `conn` exists only on a connection that verified its host itself:
+-- {host_id, emit}. Nothing in `target` can stand in for it.
 -- Failures are returned, never raised, with what they mean for the Mac:
 -- outcome "none" (nothing changed), "unknown" (it may have switched) or
 -- "switched" (the select succeeded and a later step failed).
@@ -12,6 +14,7 @@ local function call(method, args)
 end
 
 local pane_missing = "The selected Rex pane moved or closed. Refresh the picker."
+local tab_missing = "The selected Rex tab no longer exists. Refresh the picker."
 local function check_view(view)
   if not view or view.session_id ~= target.session_id then
     error("The selected Rex session no longer exists. Refresh the picker.", 0)
@@ -27,7 +30,7 @@ local function check_view(view)
       error(pane_missing, 0)
     end
   end
-  error("The selected Rex tab no longer exists. Refresh the picker.", 0)
+  error(tab_missing, 0)
 end
 
 -- Bootstrap gets the server identity and this session's exact view in one RPC.
@@ -57,7 +60,41 @@ local function check_destination()
   check_view(view)
 end
 
-local checked, check_error = pcall(check_destination)
+-- A connection that verified this host checks the exact tab, or the exact pane
+-- of a pane row or a single-pane tab, with one scoped lookup. It needs no
+-- attachment. Returns false only when the server lacks the method.
+local function resolve_destination()
+  local found, err
+  if target.block_id then
+    found, err = rex.call("target.resolve", {
+      kinds = {"block"}, queries = {target.block_id},
+      scope = { session = target.session_id, window = target.window_id },
+    })
+  else
+    found, err = rex.call("target.resolve", {
+      kinds = {"window"}, queries = {target.window_id}, scope = { session = target.session_id },
+    })
+  end
+  if not found then
+    if tostring(err):find("code=method_not_found", 1, true) then return false end
+    error(err, 0)
+  end
+  local result = (found.results or {})[1]
+  local match = result and result.status == "resolved" and result.target
+  if not match or match.session_id ~= target.session_id or match.window_id ~= target.window_id
+      or (target.block_id and match.block_id ~= target.block_id) then
+    -- Shown to the person, never parsed.
+    local reason = type(result) == "table" and type(result.reason) == "string" and result.reason or ""
+    local text = target.block_id and pane_missing or tab_missing
+    error(reason:find("%S") and text .. " (" .. reason .. ")" or text, 0)
+  end
+  return true
+end
+
+local verified = conn ~= nil and type(conn.host_id) == "string" and conn.host_id == target.host_id
+local checked, check_error = pcall(function()
+  if not (verified and resolve_destination()) then check_destination() end
+end)
 if not checked then return { error = tostring(check_error), outcome = "none" } end
 
 local client_id = target.client_id
@@ -130,8 +167,19 @@ if type(performed) ~= "table" or performed.performed_by ~= client_id then
                  outcome = "unknown", stale_client = true })
 end
 
+-- The Mac switched. A tab row, or a tab with one pane, can let the picker go
+-- now: the pane it lands on is the intended one. A pane of a split tab waits
+-- for its exact focus, or keys typed meanwhile could reach another pane.
+if conn and conn.emit and (not target.block_id or target.single_pane) then
+  conn.emit(reply({ selected = true, focus_pending = true }))
+end
+
 local function focus_selection()
-  if target.block_id then
+  if target.block_id and target.single_pane then
+    -- Its pane was checked before dispatch; this keeps that exact pane even if
+    -- the tab was split since the picker opened.
+    call("session.focus_block", { session_id = target.session_id, block_id = target.block_id })
+  elseif target.block_id then
     local found, err = rex.call("target.resolve", {
       kinds = {"block"}, queries = {target.block_id},
       scope = { session = target.session_id, window = target.window_id },
@@ -160,4 +208,4 @@ if not focused then
   return reply({ error = "The session opened, but Rex could not focus the selection: " .. tostring(focus_error),
                  outcome = "switched" })
 end
-return reply({ focused = true })
+return reply({ selected = true, focused = true })

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 #[path = "mac_picker_connection.rs"]
 mod connection;
-use connection::{socket_identity, Connections};
+use connection::{socket_identity, Connections, FocusNotice};
 #[path = "mac_picker_focus.rs"]
 mod focus;
 use focus::{ClientIds, ClientKey, ClientLookup, Found, Miss, Source};
@@ -245,6 +245,30 @@ struct Notice {
     at: Instant,
 }
 
+/// What happened after an Enter's reply, held for the next open. Shared with
+/// the kept connections, whose focus phase can end after the reply (M-799).
+#[derive(Clone, Default)]
+pub(super) struct Notices(Arc<Mutex<VecDeque<Notice>>>);
+
+impl Notices {
+    pub fn push(&self, text: String) {
+        let mut notices = self.0.lock().unwrap();
+        notices.push_back(Notice { text, at: Instant::now() });
+        while notices.len() > NOTICE_LIMIT {
+            notices.pop_front();
+        }
+    }
+
+    /// Delivered once; a notice older than its lifetime is dropped unseen.
+    pub fn take(&self) -> Option<String> {
+        let notices: Vec<_> = self.0.lock().unwrap().drain(..)
+            .filter(|notice| notice.at.elapsed() < NOTICE_LIFETIME)
+            .map(|notice| notice.text)
+            .collect();
+        (!notices.is_empty()).then(|| notices.join(" · "))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RemoteCatalog {
     sessions: BTreeMap<Host, Vec<RemoteSession>>,
@@ -255,7 +279,7 @@ pub(super) struct RemoteCatalog {
     /// The refresh generation in which each host label's inventory last answered.
     confirmed: HashMap<String, u64>,
     refresh_generation: u64,
-    notices: VecDeque<Notice>,
+    notices: Notices,
     enter_budget: EnterBudget,
     tried_app_catalog: bool,
     next_catalog_token: u64,
@@ -360,19 +384,12 @@ impl RemoteCatalog {
     }
 
     fn push_notice(&mut self, text: String) {
-        self.notices.push_back(Notice { text, at: Instant::now() });
-        while self.notices.len() > NOTICE_LIMIT {
-            self.notices.pop_front();
-        }
+        self.notices.push(text);
     }
 
     /// What happened after an earlier reply, delivered once at the next open.
     pub fn take_notice(&mut self) -> Option<String> {
-        let notices: Vec<_> = self.notices.drain(..)
-            .filter(|notice| notice.at.elapsed() < NOTICE_LIFETIME)
-            .map(|notice| notice.text)
-            .collect();
-        (!notices.is_empty()).then(|| notices.join(" · "))
+        self.notices.take()
     }
 
     pub fn take_catalog_offer(&mut self, app: Option<&LocalApp>) -> Option<Value> {
@@ -1361,6 +1378,10 @@ fn one_shot_focus() -> &'static str {
     SCRIPT.get_or_init(|| format!("local function focus(target, conn)\n{FOCUS_REMOTE}\nend\nreturn focus(rex.args, nil)\n"))
 }
 
+/// The previous Enter's focus phase held the host's kept connection until too
+/// little of this Enter was left. Nothing was sent.
+const STILL_FOCUSING: &str = "Rex was still finishing the previous switch to this host. Press Enter again.";
+
 /// A commit's reply, read the same way from the kept connection and the one-shot CLI.
 struct Commit {
     reply: Value,
@@ -1368,8 +1389,15 @@ struct Commit {
 }
 
 impl Commit {
+    /// The Mac switched: focused, or, on a kept connection, focusing after this reply.
     fn success(&self) -> bool {
-        self.reply["focused"] == true
+        self.reply["focused"] == true || self.focus_pending()
+    }
+
+    /// The early line of a tab or single-pane row (M-799). The connection reads
+    /// the final line itself and leaves a failure for the next open.
+    fn focus_pending(&self) -> bool {
+        self.reply["selected"] == true && self.reply["focus_pending"] == true
     }
 
     /// For a failure: `none`, `switched`, or `unknown` (also when absent).
@@ -1425,10 +1453,13 @@ fn millis(duration: Duration) -> f64 {
     (duration.as_secs_f64() * 100_000.0).round() / 100.0
 }
 
+/// `single_pane`: the row is a tab with one pane, activated with that pane's id.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn activate(
     session: &RemoteSessionInfo,
     window_id: Option<&str>,
     block_id: Option<&str>,
+    single_pane: bool,
     label: &str,
     app: Option<&LocalApp>,
     context: &rex::RexContext,
@@ -1448,19 +1479,22 @@ pub(super) fn activate(
         return shown.map(|()| json!({})).map_err(ActivationFailure::plain);
     };
     let binary = rex::resolve_binary().map_err(ActivationFailure::none)?;
-    activate_tab(&binary, session, window_id, block_id, label, app, context, catalog)
+    activate_tab(&binary, session, window_id, block_id, single_pane, label, app, context, catalog)
 }
 
 /// Switch the Mac to an exact remote tab or pane, through this Mac's own client
 /// on the destination. The id comes from the cache, a running background
 /// lookup, or one inline lookup; every successful lookup is kept. A second
 /// `client.perform` is sent only when nothing can have been delivered (M-716).
+/// On a kept connection a tab or single-pane row replies once the Mac switched;
+/// focus follows on that connection, and a failure there is a notice.
 #[allow(clippy::too_many_arguments)]
 fn activate_tab(
     binary: &Path,
     session: &RemoteSessionInfo,
     window_id: &str,
     block_id: Option<&str>,
+    single_pane: bool,
     label: &str,
     app: &LocalApp,
     context: &rex::RexContext,
@@ -1497,15 +1531,18 @@ fn activate_tab(
         "session_id": session.session_id,
         "window_id": window_id,
         "block_id": block_id,
+        "single_pane": single_pane && block_id.is_some(),
         "client_id": client,
         "check_attached": check,
     }).to_string();
-    let mut commit = catalog.commit_within(binary, session, &args(&client, check), end, &mut timing)?;
+    // Rust keeps the row's name; it never reaches Lua.
+    let late = format!("{label} on {host}");
+    let mut commit = catalog.commit_within(binary, session, &args(&client, check), &late, end, &mut timing)?;
     if commit.not_attached() {
         // Nothing was sent. The lookup attaches the session through the app's own action.
         client = inline(catalog, &mut timing).map_err(ActivationFailure::none)?;
         source = Source::AttachMiss;
-        commit = catalog.commit_within(binary, session, &args(&client, false), end, &mut timing)?;
+        commit = catalog.commit_within(binary, session, &args(&client, false), &late, end, &mut timing)?;
     }
     catalog.apply_flags(&key, &session.session_id, &commit);
     if commit.retryable() {
@@ -1526,7 +1563,7 @@ fn activate_tab(
         }
         client = fresh;
         source = Source::Retry;
-        commit = catalog.commit_within(binary, session, &args(&client, false), end, &mut timing)?;
+        commit = catalog.commit_within(binary, session, &args(&client, false), &late, end, &mut timing)?;
         catalog.apply_flags(&key, &session.session_id, &commit);
     }
     if !commit.success() && commit.outcome() != "switched" {
@@ -1534,12 +1571,13 @@ fn activate_tab(
     }
     if !commit.success() {
         // The Mac switched; never replay it. Say so when the picker opens next.
-        catalog.push_notice(format!("{label} on {host}: {}", commit.error()));
+        catalog.push_notice(format!("{late}: {}", commit.error()));
     }
     Ok(json!({
         "prepared_client_used": source.prepared(),
         "client_source": source.name(),
         "served_by_parked_connection": commit.parked,
+        "focus_pending": commit.focus_pending(),
         "timing_ms": {
             "wait": millis(timing.wait),
             "lookup": millis(timing.lookup),
@@ -1550,8 +1588,9 @@ fn activate_tab(
 
 impl RemoteCatalog {
     /// One commit, on a kept connection when there is one, else the one-shot CLI.
-    /// It never starts with less than `commit_min` of the Enter left.
-    fn commit_within(&mut self, binary: &Path, session: &RemoteSessionInfo, args: &str, end: Instant,
+    /// It never starts with less than `commit_min` of the Enter left. `late`
+    /// names the row in a notice for a focus failure after an early reply.
+    fn commit_within(&mut self, binary: &Path, session: &RemoteSessionInfo, args: &str, late: &str, end: Instant,
                      timing: &mut EnterTiming) -> Result<Commit, ActivationFailure> {
         let started = Instant::now();
         let budget = self.enter_budget;
@@ -1560,13 +1599,30 @@ impl RemoteCatalog {
         }
         let deadline = (started + budget.commit_cap).min(end);
         let endpoint = session.endpoint();
-        let warm = self.sessions.keys().find(|host| host.label == session.host)
-            .and_then(|host| self.connections.activate(binary, host, &session.host_id, endpoint, args, deadline));
+        let notice = FocusNotice { notices: self.notices.clone(), label: late.to_owned() };
+        let warm = self.sessions.keys().find(|host| host.label == session.host).and_then(|host| {
+            self.connections.activate(binary, host, &session.host_id, endpoint, args, deadline, budget.commit_min,
+                                      notice)
+        });
         let parked = warm.is_some();
-        let reply = warm.unwrap_or_else(|| request_with(
-            binary, Some(endpoint), &["do", "-e", one_shot_focus(), "--args", args],
-            deadline.saturating_duration_since(Instant::now()), || false, FOCUS_CLI_TIMEOUT,
-        ));
+        let reply = match warm {
+            Some(reply) => reply,
+            None => {
+                // Nothing was written, but the commit may have waited behind an
+                // earlier Enter's focus phase on that connection: it starts afresh
+                // only with `commit_min` of the Enter left.
+                let now = Instant::now();
+                if end.saturating_duration_since(now) < budget.commit_min {
+                    timing.check_and_perform += started.elapsed();
+                    return Err(ActivationFailure::none(format!("{}: {STILL_FOCUSING}", session.host)));
+                }
+                let deadline = (now + budget.commit_cap).min(end);
+                request_with(
+                    binary, Some(endpoint), &["do", "-e", one_shot_focus(), "--args", args],
+                    deadline.saturating_duration_since(now), || false, FOCUS_CLI_TIMEOUT,
+                )
+            }
+        };
         timing.check_and_perform += started.elapsed();
         match reply {
             Ok(reply) if reply.is_object() => Ok(Commit { reply, parked }),
@@ -2429,7 +2485,14 @@ function resolve(pid) { return makeApp(pid); }
 root=${0%/*}
 reply() {
     n=$(wc -l < "$root/commits" | tr -d ' ')
-    if [ -f "$root/reply.$n" ]; then cat "$root/reply.$n"; else cat "$root/reply"; fi
+    file="$root/reply"
+    [ -f "$root/reply.$n" ] && file="$root/reply.$n"
+    if [ -f "$root/slow.$n" ]; then
+        # The first line, then the rest after a pause: a slow focus phase.
+        head -n 1 "$file"; sleep "$(cat "$root/slow.$n")"; tail -n +2 "$file"
+    else
+        cat "$file"
+    fi
     echo
 }
 printf '%s %s %s\n' "$3" "$5" "$6" >> "$root/argv"
@@ -2527,9 +2590,25 @@ reply
             std::fs::write(self.dir.join(format!("reply.{n}")), reply.to_string()).unwrap();
         }
 
+        /// Several lines for commit `n`, written by the fake in one write.
+        fn replies(&self, n: usize, lines: &[Value]) {
+            let text: Vec<_> = lines.iter().map(Value::to_string).collect();
+            std::fs::write(self.dir.join(format!("reply.{n}")), text.join("\n")).unwrap();
+        }
+
+        /// Commit `n` answers its first line at once and the rest after `pause`.
+        fn slow(&self, n: usize, pause: Duration) {
+            std::fs::write(self.dir.join(format!("slow.{n}")), format!("{:.3}", pause.as_secs_f64())).unwrap();
+        }
+
         fn enter(&mut self) -> Result<Value, ActivationFailure> {
-            activate_tab(&self.rex, &self.session, "window:tab", None, "Build tab", &self.app, &self.context,
-                         &mut self.catalog)
+            self.enter_row(None, false)
+        }
+
+        /// A pane row, or with `single_pane` a tab whose only pane is `block`.
+        fn enter_row(&mut self, block: Option<&str>, single_pane: bool) -> Result<Value, ActivationFailure> {
+            activate_tab(&self.rex, &self.session, "window:tab", block, single_pane, "Build tab", &self.app,
+                         &self.context, &mut self.catalog)
         }
 
         fn commits(&self) -> Vec<Value> {
@@ -2787,31 +2866,135 @@ reply
         assert_eq!((enter.commits().len(), enter.lookups().len()), (0, 1));
     }
 
+    /// M-799: a commit that waited behind the previous Enter's focus phase on the
+    /// kept connection is not written there with too little time left. It starts
+    /// afresh on the one-shot CLI only with `commit_min` of the Enter left;
+    /// otherwise the Enter fails with outcome none, and nothing was sent.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    fn a_kept_connection_serves_enter_and_an_attach_miss_recovers_on_the_one_shot_path() {
+    fn a_commit_queued_behind_a_focus_phase_rechecks_the_enter_budget() {
+        let early = json!({"selected":true, "focus_pending":true});
+        let focused = json!({"selected":true, "focused":true});
+        let mut enter = Enter::new("behind");
+        enter.park();
+        enter.cached("client:old");
+        enter.catalog.enter_budget = EnterBudget {
+            total: Duration::from_millis(2000), commit_min: Duration::from_millis(1000),
+            commit_cap: Duration::from_millis(1500), retry_extra: Duration::from_millis(500),
+        };
+        // The first Enter's focus phase holds the connection for 1.2 s after its reply.
+        enter.replies(1, &[early.clone(), focused.clone()]);
+        enter.slow(1, Duration::from_millis(1200));
+        assert_eq!(enter.enter().unwrap()["focus_pending"], true);
+        // The second waited behind it: 300 ms of its commit and 800 ms of the Enter left.
+        let started = Instant::now();
+        let failure = enter.enter().unwrap_err();
+        assert!(started.elapsed() >= Duration::from_millis(1000), "the commit did not wait");
+        assert_eq!(failure.outcome, Some("none"));
+        assert_eq!(failure.message, format!("build: {STILL_FOCUSING}"));
+        assert_eq!((enter.commits().len(), enter.routes()), (1, vec!["parked".to_owned()]));
+
+        // The connection was fine. With enough of the Enter left, the commit that
+        // waited starts afresh on the one-shot CLI, with its own commit deadline.
+        enter.catalog.enter_budget.total = Duration::from_millis(3000);
+        enter.replies(2, &[early.clone(), focused.clone()]);
+        enter.slow(2, Duration::from_millis(1200));
+        assert_eq!(enter.enter().unwrap()["served_by_parked_connection"], true);
+        let behind = enter.enter().unwrap();
+        assert_eq!((behind["served_by_parked_connection"].as_bool(), behind["focus_pending"].as_bool()),
+                   (Some(false), Some(false)), "{behind}");
+        assert_eq!(enter.routes(), ["parked", "parked", "oneshot"]);
+        assert_eq!(enter.catalog.take_notice(), None);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_kept_connection_serves_enter_and_keeps_serving_after_an_attach_miss() {
         let mut enter = Enter::new("parked");
         enter.park();
         enter.cached("client:old");
         let activated = enter.enter().unwrap();
         assert_eq!(activated["served_by_parked_connection"], true, "{activated}");
-        assert_eq!(activated["client_source"], "cache");
-        // A failed attachment check on that connection ends it; after the lookup,
-        // the second commit goes through the one-shot CLI.
+        assert_eq!((activated["client_source"].as_str(), activated["focus_pending"].as_bool()),
+                   (Some("cache"), Some(false)));
+        // A failed attachment check is a classified answer about the app's
+        // client, so the connection stays: after the lookup it serves the
+        // second commit too (M-799 slot rule).
         enter.session.session_id = "session:new".into();
         enter.reply(2, json!({"error":"not attached", "not_attached":true, "outcome":"none"}));
         *enter.lookup_delay.lock().unwrap() = Duration::from_millis(100);
         enter.ids.lock().unwrap().push_back("client:old".into());
         let recovered = enter.enter().unwrap();
         assert_eq!((recovered["client_source"].as_str(), recovered["served_by_parked_connection"].as_bool()),
-                   (Some("attach_miss"), Some(false)), "{recovered}");
-        assert_eq!(enter.routes(), ["parked", "parked", "oneshot"]);
+                   (Some("attach_miss"), Some(true)), "{recovered}");
+        assert_eq!(enter.routes(), ["parked", "parked", "parked"]);
         let commits = enter.commits();
         assert_eq!(commits.iter().map(|c| c["check_attached"].as_bool().unwrap()).collect::<Vec<_>>(),
                    [false, true, false]);
         assert_eq!(enter.lookups(), [("session:new".to_owned(), false)]);
         let argv = std::fs::read_to_string(enter.dir.join("argv")).unwrap();
         assert!(argv.lines().all(|line| line == "--timeout=10s do -e"), "{argv}");
+        // A script error may have switched the Mac: unknown, and the connection
+        // ends before that reply, so the next Enter goes one-shot at once.
+        enter.reply(4, json!({"error":"attempt to index a nil value", "outcome":"unknown", "uncaught":true}));
+        assert_eq!(enter.enter().unwrap_err().outcome, Some("unknown"));
+        assert_eq!(enter.enter().unwrap()["served_by_parked_connection"], false);
+        assert_eq!(enter.routes(), ["parked", "parked", "parked", "parked", "oneshot"]);
+    }
+
+    /// M-799: on a kept connection a tab or single-pane row is answered once the
+    /// Mac switched; focus follows there, and a failure is the next open's notice.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn an_early_reply_activates_at_once_and_a_late_focus_failure_waits_for_the_next_open() {
+        let early = json!({"selected":true, "focus_pending":true});
+        let mut enter = Enter::new("early");
+        enter.park();
+        enter.cached("client:old");
+        // Both lines arrive in one write; the Enter is answered by the first.
+        enter.replies(1, &[early.clone(), json!({"error":"The session opened, but Rex could not focus the selection: \
+                                                         Rex RPC code=not_found", "outcome":"switched"})]);
+        let activated = enter.enter().unwrap();
+        assert_eq!((activated["focus_pending"].as_bool(), activated["served_by_parked_connection"].as_bool()),
+                   (Some(true), Some(true)), "{activated}");
+        assert_eq!(activated["client_source"], "cache");
+        // The notice comes from the connection's own read of the final line.
+        let until = Instant::now() + Duration::from_secs(3);
+        let notice = loop {
+            if let Some(notice) = enter.catalog.take_notice() {
+                break notice;
+            }
+            assert!(Instant::now() < until, "the late focus failure left no notice");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(notice.starts_with("Build tab on build: The session opened, but"), "{notice}");
+        assert_eq!(enter.catalog.take_notice(), None);
+        // One commit, no lookup, and the id and its session stay.
+        assert_eq!((enter.commits().len(), enter.lookups().len()), (1, 0));
+        assert_eq!(enter.found(), Found::Cache("client:old".into()));
+
+        // A single-pane tab is dispatched as a tab, bound to its exact pane.
+        enter.replies(2, &[early.clone(), json!({"selected":true, "focused":true})]);
+        let single = enter.enter_row(Some("block:solo"), true).unwrap();
+        assert_eq!(single["focus_pending"], true, "{single}");
+        // A pane of a split tab waits for its focus: one final line.
+        enter.reply(3, json!({"selected":true, "focused":true}));
+        let pane = enter.enter_row(Some("block:split"), false).unwrap();
+        assert_eq!(pane["focus_pending"], false, "{pane}");
+        let commits = enter.commits();
+        let rows: Vec<_> = commits.iter().map(|c| (c["block_id"].clone(), c["single_pane"].clone())).collect();
+        assert_eq!(rows, [(Value::Null, json!(false)), (json!("block:solo"), json!(true)),
+                          (json!("block:split"), json!(false))]);
+        assert_eq!(enter.routes(), ["parked"; 3]);
+        assert_eq!(enter.catalog.take_notice(), None);
+
+        // The one-shot path never answers early: its single reply waited for focus.
+        let mut enter = Enter::new("oneshot-single");
+        enter.cached("client:old");
+        let single = enter.enter_row(Some("block:solo"), true).unwrap();
+        assert_eq!((single["focus_pending"].as_bool(), single["served_by_parked_connection"].as_bool()),
+                   (Some(false), Some(false)));
+        assert_eq!(enter.commits()[0]["single_pane"], true);
     }
 
     #[test]
@@ -2824,10 +3007,10 @@ reply
         assert_eq!(catalog.take_notice(), None);
         // A notice older than its lifetime is dropped unseen.
         if let Some(at) = Instant::now().checked_sub(NOTICE_LIFETIME + Duration::from_secs(1)) {
-            catalog.notices.push_back(Notice { text: "stale".into(), at });
+            catalog.notices.0.lock().unwrap().push_back(Notice { text: "stale".into(), at });
             catalog.push_notice("fresh".into());
             assert_eq!(catalog.take_notice().as_deref(), Some("fresh"));
-            catalog.notices.push_back(Notice { text: "stale".into(), at });
+            catalog.notices.0.lock().unwrap().push_back(Notice { text: "stale".into(), at });
             assert_eq!(catalog.take_notice(), None);
         }
     }

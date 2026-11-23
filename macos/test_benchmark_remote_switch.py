@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 import unittest
 
@@ -741,8 +742,15 @@ class FakeApp:
 class DryHelper:
     """Rows for every fake session; activation moves the fake Mac like the helper's focus."""
 
-    def __init__(self, remote, app, failures=(), waits=True):
+    def __init__(self, remote, app, failures=(), waits=True, focus_delay=None):
         self.remote, self.app, self.failures = remote, app, list(failures)
+        # M-799: with a delay, tab rows (single-pane ones included) reply with focus_pending
+        # and the destination focuses that long after the reply; "never" leaves it unfocused.
+        self.focus_delay = focus_delay
+        # Like the kept connection, a later activation waits for the previous focus phase.
+        # Each wait counts here: the benchmark itself should have let it finish.
+        self.pending_focus = None
+        self.focus_still_running = 0
         self.process = subprocess.Popen(["/bin/sleep", "60"])
         self.serial = 0
         self.activated = []
@@ -775,6 +783,11 @@ class DryHelper:
         if request_type == "remote_update":
             return {"type": "remote_update", "pending": False, "changed": False}
         if request_type == "activate":
+            if self.pending_focus is not None:
+                if self.pending_focus.is_alive():
+                    self.focus_still_running += 1
+                self.pending_focus.join()
+                self.pending_focus = None
             if self.failures:
                 failure = self.failures.pop(0)
                 if isinstance(failure, dict):
@@ -788,13 +801,23 @@ class DryHelper:
             if kind == "W":
                 w = next(w for w in self.remote.sessions[sid]["windows"] if w["window_id"] == window)
                 block = w["blocks"][0] if len(w["blocks"]) == 1 else None
-                if block is None:
+
+            def focus():
+                if block:
+                    self.remote.focus(sid, block)
+                elif kind == "W":
                     self.remote.sessions[sid]["active"] = window
-            if block:
-                self.remote.focus(sid, block)
+            pending = self.focus_delay is not None and kind == "W"
+            if not pending:
+                focus()
+            elif self.focus_delay != "never":
+                timer = threading.Timer(self.focus_delay, focus)
+                timer.daemon = True
+                timer.start()
+                self.pending_focus = timer
             self.app.arrive("hostkey/" + sid, window)
             self.activated.append(fields["target_id"])
-            return {"type": "activated"}
+            return {"type": "activated", "focus_pending": True} if pending else {"type": "activated"}
         return {"type": expected}
 
 
@@ -807,10 +830,11 @@ class FakeRex:
 
 
 class DryRun(bench.LiveRun):
-    def __init__(self, args, single_zoom=True, failures=(), waits=True):
+    def __init__(self, args, single_zoom=True, failures=(), waits=True, focus_delay=None):
         self.fake_remote = FakeRemote(single_zoom=single_zoom)
         self.fake_app = FakeApp(self.fake_remote)
-        self.dry_helpers = [DryHelper(self.fake_remote, self.fake_app, failures, waits) for _ in range(args.instances)]
+        self.dry_helpers = [DryHelper(self.fake_remote, self.fake_app, failures, waits, focus_delay)
+                            for _ in range(args.instances)]
         super().__init__(args, {"current": self.dry_helpers}, FakeRex(), None)
 
     def connect(self):
@@ -1029,6 +1053,91 @@ class DryRunTests(unittest.TestCase):
         for row in rows:
             self.assertGreaterEqual(row["parked_sampled_ms_before_enter"], 30, row)
 
+    def test_a_pending_focus_is_awaited_before_the_post_reply_checks(self):
+        # B7: the destination focuses 80 ms after the reply; the checks wait for it.
+        run = DryRun(dry_args(targets=("window", "pane", "single", "same"), compare_remembered_tab=False,
+                              reference=False, rounds=1), focus_delay=.08)
+        lines = dry_output(run)
+        rows = [line for line in lines if "round" in line]
+        self.assertEqual([row for row in rows if row.get("error") or row.get("trial_error")], [])
+        pending = [row for row in rows if row.get("focus_pending")]
+        self.assertEqual({row["target"] for row in pending}, {"window", "single", "same"})
+        for row in pending:
+            self.assertIsInstance(row["focus_first_read_matched"], bool, row)
+            if row["focus_first_read_matched"]:
+                # Already shown at the first read: only an upper bound, never a landing time.
+                self.assertIsNone(row["focus_done_ms"], row)
+                self.assertLessEqual(row["focus_wait_started_ms"], row["focus_done_by_ms"], row)
+            else:
+                self.assertLessEqual(row["focus_wait_started_ms"], row["focus_done_ms"], row)
+        # These trials first focus another tab, so the reads see the focus land.
+        for row in pending:
+            if row["target"] in ("window", "same"):
+                self.assertFalse(row["focus_first_read_matched"], row)
+                self.assertGreaterEqual(row["focus_done_ms"], 80, row)
+        # A drawn single-pane tab its destination already shows matches at once; the trial
+        # still lets that focus phase end before the next activation.
+        self.assertTrue(any(row["focus_first_read_matched"] for row in pending if row["target"] == "single"))
+        self.assertEqual([helper.focus_still_running for helper in run.dry_helpers], [0])
+        # A pane of a split tab is answered after its focus: there is nothing to wait for.
+        panes = [row for row in rows if row["target"] == "pane"]
+        self.assertTrue(panes)
+        self.assertTrue(all("focus_done_ms" not in row for row in panes))
+        summary = next(line for line in lines if line.get("target") == "window" and "round" not in line
+                       and "trials" in line)
+        self.assertGreaterEqual(summary["median"]["focus_done_ms"], 80)
+        self.assertEqual(summary["focus_first_read_matched_reported"], 1)
+        self.assertEqual(summary["focus_first_read_matched_trials"], 0)
+        self.assertNotIn("trial_errors", summary)
+
+    def patched_focus_bounds(self, wait, phase):
+        saved = bench.FOCUS_WAIT_S, bench.FOCUS_PHASE_S
+        bench.FOCUS_WAIT_S, bench.FOCUS_PHASE_S = wait, phase
+        self.addCleanup(lambda: setattr(bench, "FOCUS_WAIT_S", saved[0]))
+        self.addCleanup(lambda: setattr(bench, "FOCUS_PHASE_S", saved[1]))
+
+    def test_a_focus_that_never_lands_is_a_trial_error_and_the_run_goes_on(self):
+        self.patched_focus_bounds(.1, .3)
+        run = DryRun(dry_args(targets=("window", "pane"), compare_remembered_tab=False, reference=False,
+                              rounds=2), focus_delay="never")
+        started = time.monotonic()
+        lines = dry_output(run)
+        rows = [line for line in lines if "round" in line]
+        tabs = [row for row in rows if row["target"] == "window"]
+        self.assertEqual(len(tabs), 2)
+        # Each failed trial kept watching for a late focus until the helper's commit ended.
+        self.assertGreaterEqual(time.monotonic() - started, .6)
+        for row in tabs:
+            self.assertIsNone(row["focus_done_ms"])
+            self.assertIsNone(row["focus_late_ms"])
+            self.assertIn("did not focus the selected tab", row["trial_error"])
+            self.assertNotIn("error", row)
+            # The Mac still arrived, so the arrival is kept.
+            self.assertIsInstance(row["app_selected_ms"], float)
+        # The run went on, and the pane trials were checked as usual.
+        panes = [row for row in rows if row["target"] == "pane"]
+        self.assertEqual(len(panes), 2)
+        self.assertTrue(all("trial_error" not in row and "error" not in row for row in panes))
+        summary = next(line for line in lines if line.get("target") == "window" and "round" not in line
+                       and "trials" in line)
+        self.assertEqual((summary["trials"], summary["errors"], summary["trial_errors"]), (2, 0, 2))
+
+    def test_a_focus_that_lands_late_is_awaited_before_the_next_trial(self):
+        # The focus lands after the 50 ms bound: a trial error, and the trial watches until it
+        # lands, so it cannot turn the next trial's primed tab into its target.
+        self.patched_focus_bounds(.05, 2)
+        run = DryRun(dry_args(targets=("window",), compare_remembered_tab=False, reference=False, rounds=2),
+                     focus_delay=.2)
+        lines = dry_output(run)
+        rows = [line for line in lines if "round" in line]
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertIn("did not focus the selected tab within 50 ms", row["trial_error"])
+            self.assertFalse(row["focus_first_read_matched"], row)
+            self.assertNotIn("error", row)
+            self.assertGreaterEqual(row["focus_late_ms"], 200, row)
+            self.assertLess(row["focus_late_ms"], 2000, row)
+        self.assertEqual([helper.focus_still_running for helper in run.dry_helpers], [0])
 
 if __name__ == "__main__":
     unittest.main()

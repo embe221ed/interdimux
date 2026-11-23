@@ -1512,8 +1512,9 @@ impl Picker {
                         self.pending_remote_reveal = Some((id, session.clone()));
                         return Ok(response);
                     }
-                    match remote::activate(session, window_id.as_deref(), block_id.as_deref(), &row.title,
-                            self.local_app.as_ref(), context, &mut self.remote_catalog) {
+                    // A combined row is a tab with one pane, bound to that pane's id.
+                    match remote::activate(session, window_id.as_deref(), block_id.as_deref(), row.combined,
+                            &row.title, self.local_app.as_ref(), context, &mut self.remote_catalog) {
                         Ok(Value::Object(fields)) => response.as_object_mut().unwrap().extend(fields),
                         Ok(_) => {}
                         // No visit is recorded: the Mac stayed, or may have switched.

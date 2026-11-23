@@ -68,11 +68,11 @@ CELL_KEYS = ("target", "origin", "load", "prior_tab", "dwell_ms", "enter_after_o
 METRICS = ("app_selected_ms", "ack_ms", "t1_ms", "t2_ms", "t3_ms", "t4_ms", "t4_after_ms",
            "home_client_changed_ms", "open_to_row_ms", "open_reply_ms", "prepare_ack_ms", "enter_late_ms",
            "helper_idle_s", "route_idle_s", "burst_bytes_in", "burst_bytes_out",
-           "tunnel_bytes_in", "tunnel_bytes_out")
+           "tunnel_bytes_in", "tunnel_bytes_out", "focus_done_ms")
 ROUTE_METRICS = ("app_selected_ms", "ack_ms", "t1_ms", "t2_ms", "t3_ms", "t4_ms")
 FLAGS = ("prepared_client_used", "served_by_parked_connection", "prepare_sent", "row_in_open_reply",
          "parked_at_enter", "oneshot_focus", "lookup_started", "parked_same_process", "ui_enter",
-         "displayed_check", "marks_valid", "burst_complete")
+         "displayed_check", "marks_valid", "burst_complete", "focus_first_read_matched")
 MISSING = object()
 # The parked connection idles out after 45 s (rust/src/mac_picker_connection.rs:17).
 PARKED_IDLE_S = 45
@@ -80,6 +80,14 @@ IDLE_FOR_COLD_ENTER_S = PARKED_IDLE_S + 1
 # client.perform timeout_ms in rex_focus_remote.lua (7 s), plus one round trip. Killing
 # the CLI does not retract a perform the server already queued for the app.
 PERFORM_WINDOW_S = 8.0
+# A reply with focus_pending (M-799) comes before the destination focuses the tab or
+# pane. The post-reply checks poll for that focus within this bound (B7).
+FOCUS_WAIT_S = 1.0
+FOCUS_POLL_S = .025
+# The helper reads a pending focus's result under its commit deadline (commit_cap, 15 s,
+# in mac_picker_remote.rs), which began before the reply; plus one round trip. Killing
+# the CLI then does not retract a focus RPC the server already took.
+FOCUS_PHASE_S = 16.0
 # Above the helper's 25 s Enter budget (ENTER_BUDGET in mac_picker_remote.rs).
 ACTIVATE_TIMEOUT_S = 30
 # An old helper ignores `wait` and starts a row lookup, which the stagger cancels at once.
@@ -581,6 +589,22 @@ def app_client(rex, requested):
 
 def ms(start, end):
     return round((end - start) * 1000, 2)
+
+
+def await_focus(remote, session, window, block, until):
+    """The first time the destination's active tab, and with `block` that tab's focused
+    pane, match, and how many reads that took; (None, reads) once `until` passes.
+    Read-only: it never changes the focus."""
+    reads = 0
+    while True:
+        state = remote.view(session)
+        reads += 1
+        chosen = next((w for w in state.get("windows") or () if w.get("window_id") == window), None)
+        if state.get("active_window_id") == window and (block is None or (chosen or {}).get("focused_block_id") == block):
+            return time.monotonic(), reads
+        if time.monotonic() >= until:
+            return None, reads
+        time.sleep(FOCUS_POLL_S)
 
 
 def sleep_until(deadline):
@@ -1282,6 +1306,10 @@ def summarize(rows, arm_order):
             trials = groups[cell][arm]
             ok = [r for r in trials if not r.get("error")]
             summary = {"helper": arm, **dict(cell), "trials": len(trials), "errors": len(trials) - len(ok)}
+            # Trials whose focus never landed after an early reply (B7); their arrival still counts.
+            focus_errors = sum(1 for r in trials if r.get("trial_error"))
+            if focus_errors:
+                summary["trial_errors"] = focus_errors
             median, p95 = {}, {}
             for metric in METRICS:
                 values = numbers(ok, metric)
@@ -1951,6 +1979,32 @@ class LiveRun:
         if instance:
             row["parked_after_reply"] = len(own_parked(process_table([instance.helper.process.pid]),
                                                        instance.helper.process.pid, self.endpoints()))
+        # B7: a reply with focus_pending came before the destination focused the tab or pane.
+        # Poll for it, after the marks and the tunnel bytes, so the Zoom Pane probe and the
+        # checks below never race the focus phase. A focus that never lands is this trial's
+        # error, not the run's.
+        if not error and reply is not None and reply.get("focus_pending") is True and kind != "session":
+            focus_block = block if kind in ("pane", "single") else None
+            began = time.monotonic()
+            done, reads = await_focus(remote, dest.session, window, focus_block, began + FOCUS_WAIT_S)
+            # A match on the first read is no landing time: the reads begin after the marks
+            # and the tunnel bytes, and the destination may have shown the target before
+            # Enter. focus_done_ms is kept only when the reads saw the focus land.
+            first = done is not None and reads == 1
+            row.update(focus_wait_started_ms=ms(start, began), focus_first_read_matched=first,
+                       focus_done_ms=ms(start, done) if done is not None and not first else None)
+            if first:
+                row["focus_done_by_ms"] = ms(start, done)
+                # Its focus phase may still be running. It ends in the same state, but it
+                # must not reach the probes below or the next trial's priming.
+                sleep_until(finished + FOCUS_WAIT_S)
+            elif done is None:
+                row["trial_error"] = "The destination did not focus the selected %s within %d ms" % (
+                    "pane" if focus_block else "tab", round(FOCUS_WAIT_S * 1000))
+                # It can still land until the helper's commit deadline. Keep watching, so it
+                # cannot change the destination under the next trial.
+                late, _ = await_focus(remote, dest.session, window, focus_block, finished + FOCUS_PHASE_S)
+                row["focus_late_ms"] = ms(start, late) if late is not None else None
         # Arrival bookkeeping runs whether or not the helper reported an error.
         if kind == "single" and stamp is not None:
             shown = block
@@ -1963,7 +2017,10 @@ class LiveRun:
             raise StopRun(row, error)
         if error:
             return
+        # An outside change, so it still stops the run.
         require(app.view()["id"] == dest.scripting_id, "Mac selected another session")
+        if row.get("trial_error"):
+            return
         if probe_first_tab:
             first_displayed = read_zoomed_block(remote, dest.session)
             require(dest.layout.get(first_displayed) == window,

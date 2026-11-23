@@ -106,6 +106,9 @@ pub(crate) struct BoundedCommand {
     deadline: Instant,
     limit: usize,
     finished: bool,
+    /// Output read past the last returned line: two lines can arrive in one read.
+    #[cfg(feature = "macos-picker")]
+    pending: Vec<u8>,
 }
 
 impl BoundedCommand {
@@ -142,6 +145,8 @@ impl BoundedCommand {
             deadline,
             limit,
             finished: false,
+            #[cfg(feature = "macos-picker")]
+            pending: Vec::new(),
         };
         nonblocking(&result.stdout)?;
         if let Some(pipe) = &result.child.stdin {
@@ -166,35 +171,51 @@ impl BoundedCommand {
     /// Read a first newline-delimited reply while the command waits for input.
     #[cfg(feature = "macos-picker")]
     pub(crate) fn first_line(&mut self, cancelled: impl Fn() -> bool) -> io::Result<Vec<u8>> {
-        let mut line = Vec::new();
+        self.read_line(cancelled)
+    }
+
+    /// Exactly one newline-delimited line, without its newline. Output read past
+    /// it stays buffered for the next call, so two lines that arrive in one read
+    /// are returned one at a time.
+    #[cfg(feature = "macos-picker")]
+    pub(crate) fn read_line(&mut self, cancelled: impl Fn() -> bool) -> io::Result<Vec<u8>> {
         let mut errors = Vec::new();
         let mut eof = false;
         let mut stderr_eof = false;
+        let mut scanned = 0;
         loop {
-            if cancelled() || Instant::now() >= self.deadline {
-                return Err(command_timed_out());
-            }
-            let offset = line.len();
-            let progress = read_command_pipe(&mut self.stdout, &mut line, &mut eof, self.limit)?;
-            if line[offset..].contains(&b'\n') {
+            if let Some(end) = self.pending[scanned..].iter().position(|&byte| byte == b'\n') {
+                let rest = self.pending.split_off(scanned + end + 1);
+                let mut line = std::mem::replace(&mut self.pending, rest);
+                line.pop();
                 return Ok(line);
             }
-            if let Some(stderr) = self.stderr.as_mut().filter(|_| !stderr_eof) {
-                read_command_pipe(stderr, &mut errors, &mut stderr_eof, self.limit)?;
+            scanned = self.pending.len();
+            if cancelled() || Instant::now() >= self.deadline {
+                return Err(command_timed_out());
             }
             if eof {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, String::from_utf8_lossy(&errors).trim().to_owned()));
             }
-            if !progress { std::thread::sleep(Duration::from_millis(5)); }
+            let progress = read_command_pipe(&mut self.stdout, &mut self.pending, &mut eof, self.limit)?;
+            if let Some(stderr) = self.stderr.as_mut().filter(|_| !stderr_eof) {
+                read_command_pipe(stderr, &mut errors, &mut stderr_eof, self.limit)?;
+            }
+            if !progress && !eof { std::thread::sleep(Duration::from_millis(5)); }
         }
     }
 
     /// Commit one bounded command line. A closed pipe before the first byte
     /// permits a cold retry. Once any input went through, report the outcome.
+    /// Unread output from before the request writes nothing: a reply must
+    /// never be taken from an earlier exchange.
     #[cfg(feature = "macos-picker")]
     pub(crate) fn exchange_line(&mut self, line: &[u8], deadline: Instant, cancelled: impl Fn() -> bool) -> Option<io::Result<Vec<u8>>> {
         use std::io::Write;
         self.deadline = deadline;
+        if !self.pending.is_empty() {
+            return None;
+        }
         let input = self.child.stdin.as_mut()?;
         let mut offset = 0;
         while offset < line.len() {
@@ -209,7 +230,7 @@ impl BoundedCommand {
                 Err(e) => return (offset != 0).then_some(Err(e)),
             }
         }
-        Some(self.first_line(cancelled))
+        Some(self.read_line(cancelled))
     }
 
     fn stop(&mut self) {
@@ -703,5 +724,36 @@ mod tests {
             !alive(pid),
             "dropping uncollected enrichment did not kill/reap it"
         );
+    }
+
+    /// Two lines in one write come back one at a time; a later exchange never
+    /// takes a line that was already waiting (M-799).
+    #[cfg(all(unix, feature = "macos-picker"))]
+    #[test]
+    fn read_line_splits_buffered_lines_and_keeps_the_rest() {
+        let mut command = Command::new("/bin/sh");
+        // One printf, so both lines usually arrive in one read; then a partial
+        // line, completed after the next request.
+        command.args(["-c", "printf 'one\\ntwo\\npart'; read -r line; printf 'ial %s\\n' \"$line\"; \
+                             read -r line; printf '%s\\n' \"$line\"; sleep 30"]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut child = BoundedCommand::interactive(command, deadline, 1024).unwrap();
+        assert_eq!(child.first_line(|| false).unwrap(), b"one");
+        // "two" is still buffered, so nothing is written for this request.
+        assert!(child.exchange_line(b"ignored\n", deadline, || false).is_none());
+        assert_eq!(child.read_line(|| false).unwrap(), b"two");
+        // The partial line waits for the rest of its bytes.
+        let started = Instant::now();
+        let short = started + Duration::from_millis(100);
+        child.deadline = short;
+        assert_eq!(child.read_line(|| false).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(child.pending, b"part");
+        child.deadline = deadline;
+        // A partial line is still unread output, so it blocks the next exchange too.
+        assert!(child.exchange_line(b"first\n", deadline, || false).is_none());
+        child.pending.clear();
+        assert_eq!(child.exchange_line(b"first\n", deadline, || false).unwrap().unwrap(), b"ial first");
+        assert_eq!(child.exchange_line(b"second\n", deadline, || false).unwrap().unwrap(), b"second");
+        assert!(child.pending.is_empty());
     }
 }
