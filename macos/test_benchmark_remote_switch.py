@@ -190,6 +190,12 @@ class Processes(unittest.TestCase):
         kinds = {pid: bench.process_kind(command, endpoints) for pid, (_, command) in table.items()}
         self.assertEqual(kinds, {201: "parked", 202: None, 203: "parked", 204: "oneshot", 205: "lookup",
                                  206: "prepare", 401: "parked"})
+        # From M-804 the one-shot script is the focus body wrapped as a function, and
+        # an inline lookup is the picker binary started by the helper itself.
+        current = ("/path/rex --autostart=false --server=" + ROUTE
+                   + " do -e local function focus(target, conn)\n-- body")
+        self.assertEqual(bench.process_kind(current, endpoints), "oneshot")
+        self.assertEqual(bench.process_kind("/p/InterdimuxPicker --identify-remote-client 7415 b h s", endpoints), "lookup")
         self.assertEqual(bench.own_parked(table, 200, endpoints), [201, 203])
         self.assertEqual(bench.own_parked(table, 200, ("/elsewhere.sock",)), [])
 
@@ -282,12 +288,47 @@ class Helpers(unittest.TestCase):
 
     def test_reply_fields_tolerate_old_helpers(self):
         self.assertEqual(bench.reply_fields({"id": 3, "type": "activated"}),
-                         {"prepared_client_used": None, "served_by_parked_connection": None, "timing_ms": None})
+                         {"prepared_client_used": None, "served_by_parked_connection": None, "timing_ms": None,
+                          "client_source": None, "focus_pending": None, "outcome": None})
         fields = bench.reply_fields({"id": 3, "type": "activated", "prepared_client_used": True,
-                                     "served_by_parked_connection": False, "timing_ms": {"perform": 51.2},
+                                     "served_by_parked_connection": False, "client_source": "cache",
+                                     "timing_ms": {"wait": 0.1, "lookup": 0.0, "check_and_perform": 51.2},
                                      "route": "parked"})
-        self.assertEqual(fields["timing_ms"], {"perform": 51.2})
+        self.assertEqual(fields["timing_ms"]["check_and_perform"], 51.2)
+        self.assertEqual(fields["client_source"], "cache")
         self.assertEqual(fields["reply_extra"], {"route": "parked"})
+
+    def test_parked_possible_marks_a_cell_whose_old_helper_routes_mix(self):
+        rows = [{"helper": "old", "target": "window", "dwell_ms": 0, "parked_at_enter": n, "ack_ms": 1.0}
+                for n in (0, 1, 1)]
+        self.assertTrue(bench.summarize(rows, ["old"])[0]["parked_possible"])
+        self.assertNotIn("parked_possible", bench.summarize(rows[1:], ["old"])[0])
+        # A helper that reports its route needs no label.
+        reported = [dict(row, served_by_parked_connection=bool(row["parked_at_enter"])) for row in rows]
+        self.assertNotIn("parked_possible", bench.summarize(reported, ["old"])[0])
+
+    def test_helper_request_timeout_and_reply_types(self):
+        import tempfile
+        from test_live_actions import Helper
+        with tempfile.TemporaryDirectory() as temp:
+            fake = Path(temp) / "imux"
+            fake.write_text("#!/bin/sh\nread line\nsleep \"$IMUX_FAKE_DELAY\"\n"
+                            "echo '{\"id\":1,\"type\":\"error\",\"message\":\"m\",\"outcome\":\"none\"}'\n"
+                            "exec sleep 30\n")
+            fake.chmod(0o700)
+            for delay, timeout, ok in (("0", 5, True), ("2", .3, False)):
+                helper = Helper(fake, dict(os.environ, IMUX_FAKE_DELAY=delay), Path(temp) / "log")
+                try:
+                    started = time.monotonic()
+                    if ok:
+                        reply = helper.request("activate", expected=("activated", "error"), timeout=timeout)
+                        self.assertEqual(reply["outcome"], "none")
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "Helper timed out"):
+                            helper.request("activate", expected=("activated", "error"), timeout=timeout)
+                        self.assertLess(time.monotonic() - started, 1.5)
+                finally:
+                    helper.stop()
 
     def test_cases(self):
         cases = list(bench.trial_cases(("session", "window", "single"), True, [0, 500], None))
@@ -329,6 +370,13 @@ class Helpers(unittest.TestCase):
         self.assertEqual(new["by_route"]["parked"]["app_selected_ms"], 150.0)
         self.assertEqual(new["by_route"]["oneshot"]["ack_ms"], 400.0)
         self.assertEqual(old["by_route"]["unknown"], {"trials": 1, "errors": 1})
+        self.assertNotIn("client_sources", old)
+        rows[0].update(client_source="inline")
+        rows[1].update(client_source="cache")
+        rows[2].update(client_source="cache")
+        rows[4].update(outcome="unknown")
+        old, new = bench.summarize(rows, ["old", "new"])
+        self.assertEqual((new["client_sources"], old["outcomes"]), ({"inline": 1, "cache": 2}, {"unknown": 1}))
         self.assertEqual(bench.percentile([5.0], .95), 5.0)
 
     def test_pane_command_and_loads(self):
@@ -693,11 +741,14 @@ class FakeApp:
 class DryHelper:
     """Rows for every fake session; activation moves the fake Mac like the helper's focus."""
 
-    def __init__(self, remote, app, failures=()):
+    def __init__(self, remote, app, failures=(), waits=True):
         self.remote, self.app, self.failures = remote, app, list(failures)
         self.process = subprocess.Popen(["/bin/sleep", "60"])
         self.serial = 0
         self.activated = []
+        self.sent = []
+        # Helpers from M-804 on answer `prepare_remote_focus{wait}` with the lookup's state.
+        self.waits = waits
 
     def rows(self):
         rows = []
@@ -711,15 +762,26 @@ class DryHelper:
                           "session_id": sid, "window_id": w["window_id"], "block_id": b} for b in w["blocks"]]
         return rows
 
-    def request(self, request_type, expected="results", **fields):
+    def request(self, request_type, expected="results", timeout=25, **fields):
         self.serial += 1
+        self.sent.append((request_type, fields, time.monotonic()))
+        if request_type == "prepare_remote_focus":
+            reply = {"type": "remote_focus_prepared"}
+            if self.waits and fields.get("wait"):
+                reply.update(client_state="ready", lookup_ms=12.5)
+            return reply
         if request_type in ("open", "query"):
             return {"type": "results", "rows": self.rows(), "remote_pending": False}
         if request_type == "remote_update":
             return {"type": "remote_update", "pending": False, "changed": False}
         if request_type == "activate":
             if self.failures:
-                raise RuntimeError(self.failures.pop(0))
+                failure = self.failures.pop(0)
+                if isinstance(failure, dict):
+                    return failure
+                if isinstance(failure, BaseException):
+                    raise failure
+                raise RuntimeError(failure)
             kind, sid, *rest = fields["target_id"].split("|")
             window = rest[0] if rest else None
             block = rest[1] if len(rest) > 1 else None
@@ -745,10 +807,10 @@ class FakeRex:
 
 
 class DryRun(bench.LiveRun):
-    def __init__(self, args, single_zoom=True, failures=()):
+    def __init__(self, args, single_zoom=True, failures=(), waits=True):
         self.fake_remote = FakeRemote(single_zoom=single_zoom)
         self.fake_app = FakeApp(self.fake_remote)
-        self.dry_helpers = [DryHelper(self.fake_remote, self.fake_app, failures) for _ in range(args.instances)]
+        self.dry_helpers = [DryHelper(self.fake_remote, self.fake_app, failures, waits) for _ in range(args.instances)]
         super().__init__(args, {"current": self.dry_helpers}, FakeRex(), None)
 
     def connect(self):
@@ -867,7 +929,9 @@ class DryRunTests(unittest.TestCase):
         try:
             run = DryRun(dry_args(targets=("session", "window"), compare_remembered_tab=False, reference=False),
                          failures=["Helper timed out: activate"])
+            started = time.monotonic()
             lines = dry_output(run, expect_error="without a reply")
+            self.assertGreaterEqual(time.monotonic() - started, .1)
         finally:
             bench.PERFORM_WINDOW_S = bench_window
         rows = [line for line in lines if "round" in line]
@@ -876,6 +940,94 @@ class DryRunTests(unittest.TestCase):
         self.assertTrue(any("trials" in line and "round" not in line for line in lines))
         self.assertTrue(run.fake_remote.cleaned)
         self.assertEqual(run.fake_app.current, "home/session:original")
+        # The stuck helper itself was stopped, and the view was read again after cleanup.
+        self.assertIsNotNone(run.dry_helpers[0].process.poll())
+        after = next(line["post_restore_view"] for line in lines if "post_restore_view" in line)
+        self.assertEqual((after["changed"], after["original"]), (False, True))
+
+    def test_classified_error_reply_is_recorded_without_raising(self):
+        bench_window = bench.PERFORM_WINDOW_S
+        bench.PERFORM_WINDOW_S = .1
+        try:
+            # Two trials: the error reply keeps the helper usable, so the run goes on.
+            run = DryRun(dry_args(targets=("window",), compare_remembered_tab=True, reference=False, rounds=1),
+                         failures=[{"type": "error", "message": "build: code=timeout The switch may still happen.",
+                                    "outcome": "unknown"}])
+            lines = dry_output(run)
+        finally:
+            bench.PERFORM_WINDOW_S = bench_window
+        failed, passed = [line for line in lines if "round" in line]
+        self.assertEqual((failed["error"], failed["outcome"]),
+                         ("Helper activate failed: build: code=timeout The switch may still happen.", "unknown"))
+        self.assertIsInstance(failed["parked_sampled_ms_before_enter"], float)
+        self.assertNotIn("error", passed)
+        summary = next(line for line in lines if line.get("trials") == 1 and line.get("errors") == 1)
+        self.assertEqual(summary["helper"], "current")
+
+    def test_an_interrupt_during_activation_stops_the_helper_and_waits(self):
+        class Interrupted(BaseException):
+            pass
+        bench_window = bench.PERFORM_WINDOW_S
+        bench.PERFORM_WINDOW_S = .2
+        try:
+            run = DryRun(dry_args(targets=("window",), compare_remembered_tab=False, reference=False, rounds=1),
+                         failures=[Interrupted()])
+            started = time.monotonic()
+            with self.assertRaises(Interrupted):
+                dry_output(run)
+            self.assertGreaterEqual(time.monotonic() - started, .2)
+        finally:
+            bench.PERFORM_WINDOW_S = bench_window
+        self.assertIsNotNone(run.dry_helpers[0].process.poll())
+        self.assertTrue(run.fake_remote.cleaned)
+        self.assertEqual(run.fake_app.current, "home/session:original")
+
+    def test_prefill_is_staggered_across_helpers_before_the_first_trial(self):
+        for waits in (True, False):
+            pause = bench.OLD_HELPER_PREFILL_PAUSE_S
+            bench.OLD_HELPER_PREFILL_PAUSE_S = .15
+            try:
+                run = DryRun(dry_args(targets=("window",), compare_remembered_tab=False, reference=False, rounds=1,
+                                      instances=2), waits=waits)
+                lines = dry_output(run)
+            finally:
+                bench.OLD_HELPER_PREFILL_PAUSE_S = pause
+            prefill = next(line["setup"]["prefill"] for line in lines if "setup" in line)
+            self.assertEqual([entry["instance"] for entry in prefill], [1, 2])
+            self.assertEqual({entry["client_state"] for entry in prefill}, {"ready"} if waits else {None})
+            first, second = run.dry_helpers
+            prepared = [(fields, stamp) for kind, fields, stamp in first.sent if kind == "prepare_remote_focus"]
+            self.assertEqual(len(prepared), 1)
+            self.assertTrue(prepared[0][0]["wait"])
+            second_open = next(stamp for kind, _, stamp in second.sent if kind == "open")
+            # The second helper opens only after the first one's prefill (or pause) ended.
+            self.assertGreaterEqual(second_open - prepared[0][1], 0 if waits else .15)
+            self.assertTrue(all(kind != "open" for kind, _, stamp in second.sent if stamp < prepared[0][1]))
+            for helper in run.dry_helpers:
+                kinds = [kind for kind, _, _ in helper.sent]
+                if waits:
+                    self.assertNotIn("cancel_remote_focus", kinds)
+                else:
+                    # An old helper's row lookup is stopped before its pause, not left to run.
+                    after = helper.sent[kinds.index("prepare_remote_focus") + 1]
+                    self.assertEqual((after[0], after[1]["target_id"]),
+                                     ("cancel_remote_focus", prepared[0][0]["target_id"]))
+
+    def test_the_parked_sample_records_how_long_before_enter_it_was_read(self):
+        real = bench.process_table
+
+        def slow(roots):
+            time.sleep(.03)
+            return real(roots)
+        bench.process_table = slow
+        try:
+            run = DryRun(dry_args(targets=("window",), compare_remembered_tab=False, reference=False, rounds=1))
+            rows = [line for line in dry_output(run) if "round" in line]
+        finally:
+            bench.process_table = real
+        self.assertTrue(rows)
+        for row in rows:
+            self.assertGreaterEqual(row["parked_sampled_ms_before_enter"], 30, row)
 
 
 if __name__ == "__main__":

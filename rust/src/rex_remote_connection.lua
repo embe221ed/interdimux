@@ -13,7 +13,8 @@ end
 catalog.imux_focus_connection = true
 emit(catalog)
 for line in io.lines() do
-  rex.args = rex.json.decode(line)
-  local ok, result = pcall(focus)
-  emit(ok and result or {error = tostring(result)})
+  -- focus returns its classified failures. Anything raised is a script error,
+  -- after which Rust cannot tell whether the select was sent.
+  local ok, result = pcall(function() return focus(rex.json.decode(line), nil) end)
+  emit(ok and result or {error = tostring(result), outcome = "unknown", uncaught = true})
 end

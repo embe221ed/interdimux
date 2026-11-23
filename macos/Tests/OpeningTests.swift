@@ -878,6 +878,8 @@ struct OpeningTests {
     }
 
     private static func remoteFocusPreparation() throws {
+        // The helper fills this Mac's client id per host at open and poll. The
+        // picker sends nothing for it: not on highlight, typing, scope or dismissal.
         let picker = PickerApplication()
         picker.setupPanel()
         picker.panel.isReleasedWhenClosed = false
@@ -897,7 +899,6 @@ struct OpeningTests {
             ["id": "remote-pane", "kind": "pane", "host": "build", "session_id": "session:one"],
             ["id": "remote-combined", "kind": "window", "host": "build", "session_id": "session:one", "combined": true],
             ["id": "stale", "kind": "window", "host": "build", "stale": true],
-            ["id": "ancestor", "kind": "window", "host": "build", "context_only": true],
             ["id": "other-tab", "kind": "window", "host": "build", "session_id": "session:two"],
         ] + (0..<40).map { ["id": "local-\($0)", "kind": "window"] }
         picker.receive(["id": picker.pending, "type": "results", "rows": rows])
@@ -906,97 +907,70 @@ struct OpeningTests {
             table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
             table.scrollRowToVisible(index)
         }
-        func prepared() -> [String] {
-            picker.backend.requests.filter { $0.type == "prepare_remote_focus" }.compactMap { $0.fields["target_id"] as? String }
+        func focusRequests() -> [String] {
+            picker.backend.requests.map(\.type).filter { $0 == "prepare_remote_focus" || $0 == "cancel_remote_focus" }
         }
-        func cancellations() -> [String] {
-            picker.backend.requests.filter { $0.type == "cancel_remote_focus" }.compactMap { $0.fields["target_id"] as? String }
-        }
-        for index in [0, 1, 5, 6] {
+        // Rest on remote and local rows past the former 80 ms dwell.
+        for index in [2, 3, 4, 0, 6, 2] {
             select(index)
-            try check(picker.remoteFocusWork == nil, "A local, session, stale or context-only row scheduled remote preparation")
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.12))
         }
+        try check(focusRequests().isEmpty, "Highlighting a row sent a client-id preparation")
+        // Type while a row of the same host stays on top, then change scope.
+        picker.content.search.stringValue = "tab"
+        picker.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: picker.content.search))
+        picker.receive(["id": picker.pending, "type": "results", "query": "tab", "rows": rows, "preferred_id": "remote-tab"])
         select(2)
-        let superseded = picker.remoteFocusWork
-        select(3)
-        try check(superseded?.isCancelled == true && prepared().isEmpty,
-                  "Passing over a remote tab should leave only its successor scheduled")
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.16))
-        try check(prepared() == ["remote-pane"], "A settled remote pane must prepare after the helper resolves a Finder launch")
-        picker.receive(["id": picker.backend.serial, "type": "remote_focus_prepared"])
-        picker.updateRemoteFocusPreparation()
-        try check(picker.remoteFocusWork == nil && picker.activation == nil && picker.selectedItem?.id == "remote-pane",
-                  "A preparation acknowledgement changed selection or retriggered the same target")
-        select(4)
-        picker.remoteFocusWork?.perform()
-        try check(prepared() == ["remote-pane", "remote-combined"] && cancellations().isEmpty,
-                  "Moving from a pane to a tab in the same session discarded the pending lookup")
-
-        select(2)
-        let duringQuery = picker.remoteFocusWork
-        picker.content.search.stringValue = "new query"
-        picker.query()
-        duringQuery?.perform()
-        try check(prepared().count == 2 && cancellations() == ["remote-combined"],
-                  "An edited query kept or dispatched a lookup for its old selection")
-        picker.receive(["id": picker.pending, "type": "results", "query": "new query", "rows": rows, "preferred_id": "remote-tab"])
-        select(2)
-        table.scrollRowToVisible(rows.count - 1)
-        picker.remoteFocusWork?.perform()
-        try check(prepared().count == 2, "A selected tab outside the viewport was prepared")
-        table.scrollRowToVisible(2)
-        picker.updateRemoteFocusPreparation()
-        picker.content.scroll.isHidden = true
-        picker.remoteFocusWork?.perform()
-        try check(prepared().count == 2, "A hidden results table prepared its selected tab")
-        picker.content.scroll.isHidden = false
-        table.isEnabled = false
-        picker.updateRemoteFocusPreparation()
-        try check(picker.remoteFocusWork == nil, "A disabled table prepared its selected tab")
-        table.isEnabled = true
-        picker.dashboardVisible = true
-        picker.updateRemoteFocusPreparation()
-        try check(picker.remoteFocusWork == nil, "The dashboard prepared a hidden target")
-        picker.dashboardVisible = false
-        picker.updateRemoteFocusPreparation()
-        picker.remoteFocusWork?.perform()
-        select(7)
-        try check(cancellations().last == "remote-tab", "Switching sessions kept the previous lookup")
-        picker.remoteFocusWork?.perform()
-        select(0)
-        try check(cancellations().last == "other-tab", "Selecting a local row left a remote lookup running")
-        select(2)
-        picker.remoteFocusWork?.perform()
-        select(3)
-        let beforeHide = picker.remoteFocusWork
-        let beforeDismiss = cancellations()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.12))
+        picker.changeScope(picker.content.scopes[2])
+        picker.receive(["id": picker.pending, "type": "results", "query": "tab", "scope": "window", "rows": rows,
+                        "preferred_id": "remote-tab"])
+        select(6)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.12))
         picker.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: picker.panel))
-        beforeHide?.perform()
-        try check(beforeHide?.isCancelled == true && cancellations() == beforeDismiss + ["remote-tab"]
-                  && prepared().last == "remote-tab", "Dismissal must cancel both queued and dispatched preparation")
+        try check(focusRequests().isEmpty, "Typing, scope or dismissal sent a client-id request")
 
+        // A Finder reopen that fails must not accept a late result of the previous opening.
         let oldRequest = picker.pending
-        let beforeFailure = prepared()
         _ = picker.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
         picker.panel.orderBack(nil)
         picker.receive(["id": picker.pending, "type": "error", "message": "Ambiguous Mac client"])
         picker.receive(["id": oldRequest, "type": "results", "rows": rows, "preferred_id": "remote-tab"])
-        picker.updateRemoteFocusPreparation()
         picker.accept()
-        try check(prepared() == beforeFailure && picker.remoteFocusWork == nil && picker.activation == nil
-                  && picker.selectedItem == nil, "A failed Finder reopen accepted a previous opening's target")
+        try check(picker.activation == nil && picker.selectedItem == nil,
+                  "A failed Finder reopen accepted a previous opening's target")
 
+        // Enter on a remote pane sends only the activation.
         picker.open(context: ["client_id": "client:one", "session_id": "session:home"])
         picker.panel.orderBack(nil)
         picker.receive(["id": picker.pending, "type": "results", "rows": rows])
-        select(2)
-        picker.remoteFocusWork?.perform()
-        let beforeEnter = cancellations()
         select(3)
         picker.accept()
-        try check(cancellations() == beforeEnter && picker.backend.requests.last?.type == "activate"
+        try check(focusRequests().isEmpty && picker.backend.requests.last?.type == "activate"
                   && picker.backend.requests.last?.fields["target_id"] as? String == "remote-pane",
-                  "Quick Enter on a sibling pane cancelled its shared remote proof")
+                  "Enter on a remote pane sent more than its activation")
+        picker.receive(["id": picker.activation ?? -1, "type": "activated"])
+
+        // A notice about an earlier switch shows in this opening's status line,
+        // survives a background update, and gives way to typing.
+        let notice = "Build tab on build: The session opened, but Rex could not focus the selection"
+        picker.open(context: ["client_id": "client:one", "session_id": "session:home"])
+        picker.panel.orderBack(nil)
+        picker.receive(["id": picker.pending, "type": "results", "rows": rows, "notice": notice])
+        let status = picker.content.status
+        try check(status.stringValue == notice && status.toolTip == notice && status.textColor === Palette.accent,
+                  "The opening did not show its notice")
+        picker.receive(["id": picker.pending, "type": "results", "rows": rows])
+        try check(status.stringValue == notice, "A later result replaced the opening's notice")
+        picker.content.search.stringValue = "x"
+        picker.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: picker.content.search))
+        picker.receive(["id": picker.pending, "type": "results", "query": "x", "rows": rows])
+        try check(status.stringValue != notice && status.toolTip == nil && status.textColor !== Palette.accent,
+                  "Typing kept the earlier notice")
+        picker.open(context: ["client_id": "client:one", "session_id": "session:home"])
+        picker.panel.orderBack(nil)
+        picker.receive(["id": picker.pending, "type": "results", "rows": rows])
+        try check(status.stringValue != notice, "An opening without a notice repeated the last one")
     }
 
     private static func remoteSessions() throws {

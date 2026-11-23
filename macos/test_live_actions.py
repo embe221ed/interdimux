@@ -92,13 +92,14 @@ class Helper:
         self.serial = 0
         self.timings = []
 
-    def request(self, request_type, expected="results", **fields):
+    def request(self, request_type, expected="results", timeout=25, **fields):
+        """One request and its reply. `expected` is a reply type or a tuple of them."""
         self.serial += 1
         started = time.perf_counter()
         body = dict(fields, type=request_type, id=self.serial)
         self.process.stdin.write((json.dumps(body, ensure_ascii=False) + "\n").encode())
         self.process.stdin.flush()
-        deadline = time.monotonic() + 25
+        deadline = time.monotonic() + timeout
         while b"\n" not in self.buffer:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not select.select([self.process.stdout], [], [], remaining)[0]:
@@ -114,7 +115,7 @@ class Helper:
         elapsed = (time.perf_counter() - started) * 1000
         self.timings.append({"type": request_type, "operation": fields.get("operation"), "elapsed_ms": elapsed})
         require(response.get("id") == self.serial, "Helper replied with the wrong request ID")
-        require(response.get("type") == expected,
+        require(response.get("type") in (expected if isinstance(expected, tuple) else (expected,)),
                 "Helper " + request_type + " failed: " + str(response.get("message", response.get("type"))))
         return response
 

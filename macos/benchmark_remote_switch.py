@@ -62,7 +62,8 @@ OBSERVE_BUDGET_S = 60
 TARGETS = ("session", "window", "pane", "single", "same")
 ROW_KIND = {"session": "session", "window": "window", "pane": "pane", "single": "window", "same": "window"}
 # Reply fields newer helpers may add. Absent fields are recorded as null.
-REPLY_FIELDS = ("prepared_client_used", "served_by_parked_connection", "timing_ms")
+REPLY_FIELDS = ("prepared_client_used", "served_by_parked_connection", "timing_ms", "client_source",
+                "focus_pending", "outcome")
 CELL_KEYS = ("target", "origin", "load", "prior_tab", "dwell_ms", "enter_after_open_ms", "target_drawn_before")
 METRICS = ("app_selected_ms", "ack_ms", "t1_ms", "t2_ms", "t3_ms", "t4_ms", "t4_after_ms",
            "home_client_changed_ms", "open_to_row_ms", "open_reply_ms", "prepare_ack_ms", "enter_late_ms",
@@ -76,8 +77,15 @@ MISSING = object()
 # The parked connection idles out after 45 s (rust/src/mac_picker_connection.rs:17).
 PARKED_IDLE_S = 45
 IDLE_FOR_COLD_ENTER_S = PARKED_IDLE_S + 1
-# client.perform timeout_ms in rex_focus_remote.lua, plus a margin for the app's reply.
-PERFORM_WINDOW_S = 6.0
+# client.perform timeout_ms in rex_focus_remote.lua (7 s), plus one round trip. Killing
+# the CLI does not retract a perform the server already queued for the app.
+PERFORM_WINDOW_S = 8.0
+# Above the helper's 25 s Enter budget (ENTER_BUDGET in mac_picker_remote.rs).
+ACTIVATE_TIMEOUT_S = 30
+# An old helper ignores `wait` and starts a row lookup, which the stagger cancels at once.
+# A home-server exchange it already sent can still land within its 2 s bound (bc7c61a
+# mac_picker_focus.rs), so the next instance opens only after that.
+OLD_HELPER_PREFILL_PAUSE_S = 2.0
 # Colored filler lines for --pane-lines; the awk program contains no single quote.
 FILL = ('BEGIN{for(i=1;i<=%d;i++)printf "\\033[3%%dm%%06d interdimux benchmark filler %%s\\033[0m\\n",'
         'i%%7+1,i,"0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz"}')
@@ -514,11 +522,20 @@ def read_native(driver):
 
 
 def activate(helper, target, driver):
+    """The raw reply. An error that carries `outcome` (helpers from M-804 on) is
+    returned for the trial row; an older helper's error still raises."""
     if driver is None:
-        return helper.request("activate", expected="activated", target_id=target)
-    request = helper.request("activate", expected="reveal_remote", target_id=target, native_reveal=True)
-    send_native(driver, request)
-    return helper.request("complete_remote_reveal", expected="activated", activation_id=request["id"], result=read_native(driver))
+        reply = helper.request("activate", expected=("activated", "error"), target_id=target,
+                               timeout=ACTIVATE_TIMEOUT_S)
+    else:
+        request = helper.request("activate", expected="reveal_remote", target_id=target, native_reveal=True,
+                                 timeout=ACTIVATE_TIMEOUT_S)
+        send_native(driver, request)
+        reply = helper.request("complete_remote_reveal", expected=("activated", "error"), activation_id=request["id"],
+                               result=read_native(driver), timeout=ACTIVATE_TIMEOUT_S)
+    if reply.get("type") == "error" and "outcome" not in reply:
+        raise RuntimeError("Helper activate failed: " + str(reply.get("message", "error")))
+    return reply
 
 
 def switch_cases(kinds, compare_remembered_tab, reverse):
@@ -708,14 +725,16 @@ def process_kind(command, endpoints):
     """What a helper descendant is doing, from its arguments.
 
     parked: the layout+focus connection (mac_picker_connection.rs script(), "local function layout()").
-    oneshot: a one-shot focus, whose script starts with rex_focus_remote.lua's first line.
-    lookup: the Enter-time client lookup (mac_picker_focus.rs:46-57). prepare: a background lookup.
+    oneshot: a one-shot focus. From M-804 its script is rex_focus_remote.lua wrapped as
+    "local function focus(target, conn)"; before, it started with the file's first line.
+    lookup: an Enter-time client lookup (the helper or, from M-804, the picker binary with
+    --identify-remote-client). prepare: a background lookup.
     """
     command = command or ""
     via = any(("--server=" + endpoint) in command for endpoint in endpoints if endpoint)
     if via and " do -e local function layout()" in command:
         return "parked"
-    if via and " do -e local target = rex.args" in command:
+    if via and (" do -e local target = rex.args" in command or " do -e local function focus(target, conn)" in command):
         return "oneshot"
     if "--identify-remote-client" in command:
         return "lookup"
@@ -1278,6 +1297,20 @@ def summarize(rows, arm_order):
                 if values:
                     summary[flag + "_trials"] = sum(1 for value in values if value)
                     summary[flag + "_reported"] = len(values)
+            # Where each Enter's client id came from, and what each failure meant for the Mac.
+            for field, name in (("client_source", "client_sources"), ("outcome", "outcomes")):
+                counts = {}
+                for r in trials:
+                    if isinstance(r.get(field), str):
+                        counts[r[field]] = counts.get(r[field], 0) + 1
+                if counts:
+                    summary[name] = counts
+            # A helper that never reports its route, with a kept connection alive at
+            # some Enters and not at others: the cell may mix both routes.
+            parked = [r["parked_at_enter"] for r in trials if isinstance(r.get("parked_at_enter"), int)]
+            if (parked and min(parked) == 0 < max(parked)
+                    and not any(isinstance(r.get("served_by_parked_connection"), bool) for r in trials)):
+                summary["parked_possible"] = True
             routes = {}
             for r in trials:
                 if r.get("enter_route"):
@@ -1489,8 +1522,10 @@ class LiveRun:
             kill_tree(self.helper_pids())
         except RuntimeError as error:
             errors.append(str(error))
+        restored = None
         try:
             self.app.restore(self.original, self.owned_ids())
+            restored = self.app.view()
         except (RuntimeError, ValueError, subprocess.SubprocessError) as error:
             errors.append("restore: " + str(error))
         for server in (self.remote, self.home):
@@ -1499,6 +1534,13 @@ class LiveRun:
                     server.cleanup()
                 except RuntimeError as error:
                     errors.append(str(error))
+        # A late select would show up as a view that moved after the restore.
+        try:
+            after = self.app.view()
+            print(json.dumps({"post_restore_view": {"view": after, "changed": restored is not None and after != restored,
+                                                    "original": after == self.original}}), flush=True)
+        except (RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            errors.append("post-restore view: " + str(error))
         for recorder in self.recorders.values():
             print(json.dumps({"events_recorder": recorder.stop()}), flush=True)
         if errors and sys.exc_info()[0] is None:
@@ -1578,6 +1620,7 @@ class LiveRun:
         if solos:
             ready["single_predraw"] = [self.prepare_solo(solo) for solo in solos]
             ready["single_zoom"] = self.single_zoom
+        ready["prefill"] = self.stagger_prefill()
         if args.enter_after_open_ms:
             self.warm_instances()
         if self.tunnel:
@@ -1640,6 +1683,39 @@ class LiveRun:
         if kind == "pane":
             return [(dest.tabs[dest.other], dest.pane)]
         return [(dest.tabs[dest.other], None)]
+
+    def stagger_prefill(self):
+        """Open each helper once and let its client-id prefill finish before the next opens.
+
+        Two helpers that prefill at once replace each other's staged request in the
+        Mac app's lookup action, and the loser fails ("The remote picker request
+        changed"). Helpers from M-804 on wait with `wait`; an older one's row lookup is
+        cancelled, then it gets a pause.
+        """
+        kind = next((k for k in ("window", "pane", "single", "same") if k in self.args.targets), None)
+        if kind is None:
+            return []
+        family = "solo" if kind == "single" else "multi"
+        dest = next(group[0] for (name, _), group in self.families.items() if name == family)
+        window, block = self.targets_for("window" if kind == "same" else kind, dest)[0]
+        context = self.origins["remote"]["context"]
+        report = []
+        for group in self.instances.values():
+            for instance in group:
+                target = picker_target(instance.helper, context, dest.label, dest.session, window, block,
+                                       ROW_KIND[kind], exact_block=kind == "single")
+                reply = instance.helper.request("prepare_remote_focus", expected="remote_focus_prepared",
+                                                target_id=target, wait=True)
+                if "client_state" not in reply:
+                    # An old helper has no prefill: this request started a row lookup in it,
+                    # which could replace the next helper's staged request. Stop it at once.
+                    instance.helper.request("cancel_remote_focus", expected="remote_focus_cancelled",
+                                            target_id=target)
+                    time.sleep(OLD_HELPER_PREFILL_PAUSE_S)
+                instance.last_used = time.monotonic()
+                report.append({"helper": instance.arm, "instance": instance.index + 1,
+                               "client_state": reply.get("client_state"), "lookup_ms": reply.get("lookup_ms")})
+        return report
 
     def warm_instances(self):
         # Learn each exact row ID once, so open-then-Enter trials can use cached rows.
@@ -1977,20 +2053,33 @@ class LiveRun:
                                   prepare_ack_ms=ms(*ui.first_prepare))
         driver = self.driver if arm in args.resident and kind == "session" else None
         roots = self.helper_pids()
+        # When the read of the kept connections began, so the field says how old it is at Enter.
+        sampled = time.monotonic()
         at_enter = process_table(roots)
         start = time.monotonic()
         watch = ProcessWatch(roots).start()
         self.mark_enter(timing, start)
+        timing["parked_sampled_ms_before_enter"] = ms(sampled, start)
         if planned is not None:
             timing["enter_late_ms"] = ms(planned, start)
         reply = error = None
         no_reply = False
         try:
             reply = activate(helper, target, driver)
+            if reply.get("type") == "error":
+                # A classified failure (M-804): `none`, or `unknown` when the Mac may have switched.
+                error = "Helper activate failed: " + str(reply.get("message"))
+                timing["outcome"] = reply["outcome"]
+                reply = None
         except RuntimeError as failure:
             error = str(failure)
             # An error reply leaves the helper usable; a timeout or lost pipe does not.
             no_reply = driver is not None or not error.startswith("Helper activate failed")
+        except BaseException:
+            # Interrupted while the activation was in flight: nothing it started may land later.
+            watch.stop()
+            self.silence_helper(helper, root)
+            raise
         finished = time.monotonic()
         samples = watch.stop()
         evidence = route_evidence(at_enter, samples, root, self.endpoints(), start)
@@ -2001,10 +2090,33 @@ class LiveRun:
             timing["parked_same_process"] = (len(reopen["created"]) == 1
                                              and set(reopen["created"]) <= set(reopen["at_reopen"])
                                              and set(reopen["created"]) <= set(evidence["parked_pids_at_enter"]))
-        if error:
+        if no_reply:
+            # The helper is stuck in this activation: stop it and every process it started.
+            timing["killed_after_error"] = self.silence_helper(helper, root, wait=False)
+        elif error:
             # Nothing this helper started may still deliver a select.
             timing["killed_after_error"] = kill_tree([root])
         return start, finished, reply, error, no_reply
+
+    @staticmethod
+    def silence_helper(helper, root, wait=True):
+        """Kill a helper and its descendants, then (with `wait`) let a select the
+        server already queued for the app time out before anything else runs.
+
+        The CLI children run in their own process groups (rust/src/dirs.rs:133), so
+        killing the helper's group misses them; kill_tree walks the process tree.
+        The helper is stopped first, so it starts nothing new, and killed last, so
+        its children are still in its tree while they are found.
+        """
+        if helper.process.poll() is None:
+            os.kill(root, signal.SIGSTOP)
+        killed = kill_tree([root])
+        if helper.process.poll() is None:
+            helper.process.kill()
+            helper.process.wait(timeout=5)
+        if wait:
+            time.sleep(PERFORM_WINDOW_S)
+        return killed
 
     def await_marks(self, row, start, finished, kind, dest, window, block, control):
         dest_recorder, home = self.recorders.get("destination"), self.recorders.get("home")
@@ -2248,7 +2360,8 @@ def main():
     parser.add_argument("--resident", action="append", default=[], metavar="NAME",
                         help="use this checkout's resident Swift reveal for the named helper; repeat to compare supported builds")
     parser.add_argument("--prepare-focus", action="append", default=[], metavar="NAME",
-                        help="send the selected tab or pane to this helper for preparation before activation")
+                        help="send the selected tab or pane to this helper for preparation before activation "
+                             "(a host-level hint for helpers from M-804 on, which fill client ids at open)")
     parser.add_argument("--prepare-delay-ms", type=int, default=80,
                         help="send preparation once the row has been highlighted this long, like the native UI (default 80; "
                              "0 sends it as soon as the row is found, as M-759 measured). Enter before the delay sends none")

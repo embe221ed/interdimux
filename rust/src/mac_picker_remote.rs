@@ -3,22 +3,22 @@
 use crate::dirs::{bounded_command_output, BoundedCommand};
 use crate::rex;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 #[path = "mac_picker_connection.rs"]
 mod connection;
-use connection::Connections;
+use connection::{socket_identity, Connections};
 #[path = "mac_picker_focus.rs"]
 mod focus;
-use focus::{ClientLookup, FocusPreparation};
+use focus::{ClientIds, ClientKey, ClientLookup, Found, Miss, Source};
 
 const HOST_WORKERS: usize = 4;
 const METADATA_BATCH_SIZE: usize = 4;
@@ -27,8 +27,14 @@ const LAYOUT_BATCH_SIZE: usize = 32;
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(8);
 const ACTIVATE_TIMEOUT: Duration = Duration::from_secs(12);
-// Allow for Apple Events, two bounded proof exchanges, and remote selection.
-const FOCUS_TIMEOUT: Duration = Duration::from_secs(35);
+// The CLI's own per-request limit. A focus commit waits for the Mac app, which
+// takes about 5 s to answer for a session it cannot find (M-800).
+const CLI_TIMEOUT: &str = "--timeout=5s";
+const FOCUS_CLI_TIMEOUT: &str = "--timeout=10s";
+// Waiting for a background lookup on behalf of the benchmark.
+const CLIENT_WAIT: Duration = Duration::from_secs(8);
+const NOTICE_LIMIT: usize = 3;
+const NOTICE_LIFETIME: Duration = Duration::from_secs(600);
 const TUNNEL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 const SNAPSHOT: &str = r#"
@@ -210,13 +216,47 @@ struct NativeCatalog {
     offered: bool,
 }
 
+/// One bound for everything an Enter does, so its keys are swallowed for at most
+/// `total` (M-725 owns the request thread's own deadline around it).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EnterBudget {
+    pub total: Duration,
+    /// The perform's 7 s `timeout_ms`, plus the CLI connect, the check and the reply.
+    pub commit_min: Duration,
+    /// The deadline of one commit.
+    pub commit_cap: Duration,
+    /// A lookup whose permission is already granted, before a recommit.
+    pub retry_extra: Duration,
+}
+
+impl Default for EnterBudget {
+    fn default() -> Self {
+        Self {
+            total: Duration::from_secs(25),
+            commit_min: Duration::from_secs(9),
+            commit_cap: Duration::from_secs(15),
+            retry_extra: Duration::from_secs(3),
+        }
+    }
+}
+
+struct Notice {
+    text: String,
+    at: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct RemoteCatalog {
     sessions: BTreeMap<Host, Vec<RemoteSession>>,
     worker: Option<Worker>,
     complete_inventory: bool,
     connections: Connections,
-    focus: FocusPreparation,
+    clients: ClientIds,
+    /// The refresh generation in which each host label's inventory last answered.
+    confirmed: HashMap<String, u64>,
+    refresh_generation: u64,
+    notices: VecDeque<Notice>,
+    enter_budget: EnterBudget,
     tried_app_catalog: bool,
     next_catalog_token: u64,
 }
@@ -260,6 +300,7 @@ impl RemoteCatalog {
             })
         {
             self.tried_app_catalog |= use_app;
+            self.refresh_generation += 1;
             self.worker = Some(Worker {
                 receiver,
                 explicit,
@@ -272,16 +313,66 @@ impl RemoteCatalog {
         }
     }
 
-    pub fn invalidate_focus(&mut self) {
-        self.focus.invalidate();
+    /// At open, once the app is known. Ids of other apps or home clients go.
+    pub fn retain_clients(&mut self, app: Option<&LocalApp>, context: &rex::RexContext) {
+        self.clients.retain(app, &context.client_id, &focus::home_server(context));
     }
 
-    pub fn cancel_focus(&mut self, target_id: &str) {
-        self.focus.cancel(target_id);
+    /// One background lookup per host whose inventory answered in the current
+    /// refresh, unless its id is known or pending. The lookup attaches the origin
+    /// session when the picker opened from that host, else the host's most
+    /// recently visited session, else its first row. Cached rows alone never
+    /// start one, so a host that stopped answering holds no app action.
+    pub fn prefill_clients(&mut self, app: &LocalApp, context: &rex::RexContext, origin: Option<&str>,
+                           recent: &[&str]) {
+        for (host, rows) in &self.sessions {
+            if self.confirmed.get(&host.label) != Some(&self.refresh_generation) {
+                continue;
+            }
+            let live: Vec<_> = rows.iter().filter(|row| !row.stale && !row.info.host_id.is_empty()).collect();
+            let Some(&first) = live.first() else { continue };
+            let row = |id: &str| live.iter().copied().find(|row| row.info.row_id() == id);
+            let chosen = origin.and_then(row).or_else(|| recent.iter().find_map(|id| row(id))).unwrap_or(first);
+            let lookup = ClientLookup {
+                key: ClientKey::new(app, &chosen.info, context),
+                session_id: chosen.info.session_id.clone(),
+            };
+            self.clients.ensure(lookup, socket_identity(chosen.info.tunnel.as_deref()));
+        }
     }
 
-    pub fn prepare_focus(&mut self, target_id: &str, session: &RemoteSessionInfo, app: &LocalApp, context: &rex::RexContext) {
-        self.focus.start(target_id, ClientLookup::new(app, session, context), session);
+    /// Benchmark hook for `prepare_remote_focus`: ensure this row's host, after
+    /// forgetting its id with `fresh`.
+    pub fn ensure_for_row(&mut self, session: &RemoteSessionInfo, app: &LocalApp, context: &rex::RexContext,
+                          fresh: bool) {
+        let key = ClientKey::new(app, session, context);
+        if fresh {
+            self.clients.forget(&key);
+        }
+        let socket = socket_identity(session.tunnel.as_deref());
+        self.clients.ensure(ClientLookup { key, session_id: session.session_id.clone() }, socket);
+    }
+
+    /// Benchmark hook: wait for the row host's background lookup.
+    pub fn wait_client(&mut self, session: &RemoteSessionInfo, app: &LocalApp, context: &rex::RexContext)
+                       -> (&'static str, Option<f64>) {
+        self.clients.wait(&ClientKey::new(app, session, context), Instant::now() + CLIENT_WAIT)
+    }
+
+    fn push_notice(&mut self, text: String) {
+        self.notices.push_back(Notice { text, at: Instant::now() });
+        while self.notices.len() > NOTICE_LIMIT {
+            self.notices.pop_front();
+        }
+    }
+
+    /// What happened after an earlier reply, delivered once at the next open.
+    pub fn take_notice(&mut self) -> Option<String> {
+        let notices: Vec<_> = self.notices.drain(..)
+            .filter(|notice| notice.at.elapsed() < NOTICE_LIFETIME)
+            .map(|notice| notice.text)
+            .collect();
+        (!notices.is_empty()).then(|| notices.join(" · "))
     }
 
     pub fn take_catalog_offer(&mut self, app: Option<&LocalApp>) -> Option<Value> {
@@ -322,6 +413,7 @@ impl RemoteCatalog {
 
     /// Apply every result that is ready now. SSH is never waited on here.
     pub fn poll(&mut self) -> bool {
+        self.clients.drain();
         let mut changed = false;
         while let Some(worker) = &self.worker {
             match worker.receiver.try_recv() {
@@ -395,6 +487,9 @@ impl RemoteCatalog {
                 changed
             }
             Update::Sessions(host, Some(mut sessions)) => {
+                if !sessions.is_empty() {
+                    self.confirmed.insert(host.label.clone(), self.refresh_generation);
+                }
                 let previous = self.sessions.entry(host).or_default();
                 if previous.len() == sessions.len() && previous.iter().zip(&sessions)
                     .all(|(old, new)| !old.stale && old.info == new.info) {
@@ -1175,7 +1270,7 @@ fn read_session_layout(windows: &Value) -> Option<Vec<RemoteWindow>> {
         .collect()
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(super) struct LocalApp {
     pid: u32,
     birth: String,
@@ -1228,48 +1323,270 @@ pub(super) fn reveal_after_remote_check(session: &RemoteSessionInfo, app: &Local
     automate_session(app, &session.host, &session.session_id, AppAction::Show).map(|_| ())
 }
 
+/// An activation that did not switch, or may have. `outcome` is `none` (nothing
+/// changed in the app) or `unknown` (the Mac may have switched); it is absent
+/// for session rows, whose Show path keeps its own rules.
+#[derive(Debug)]
+pub(super) struct ActivationFailure {
+    pub message: String,
+    pub outcome: Option<&'static str>,
+}
+
+impl ActivationFailure {
+    fn plain(message: String) -> Self {
+        Self { message, outcome: None }
+    }
+
+    fn none(message: String) -> Self {
+        Self { message, outcome: Some("none") }
+    }
+
+    fn unknown(message: String) -> Self {
+        let stop = if message.ends_with(['.', '!', '?']) { "" } else { "." };
+        Self { message: format!("{message}{stop} The switch may still happen."), outcome: Some("unknown") }
+    }
+
+    pub fn reply(&self, id: u64) -> Value {
+        let mut reply = json!({"id":id, "type":"error", "message":self.message});
+        if let Some(outcome) = self.outcome {
+            reply["outcome"] = json!(outcome);
+        }
+        reply
+    }
+}
+
+/// The one-shot commit: the focus body as a function, called with `--args`.
+fn one_shot_focus() -> &'static str {
+    static SCRIPT: OnceLock<String> = OnceLock::new();
+    SCRIPT.get_or_init(|| format!("local function focus(target, conn)\n{FOCUS_REMOTE}\nend\nreturn focus(rex.args, nil)\n"))
+}
+
+/// A commit's reply, read the same way from the kept connection and the one-shot CLI.
+struct Commit {
+    reply: Value,
+    parked: bool,
+}
+
+impl Commit {
+    fn success(&self) -> bool {
+        self.reply["focused"] == true
+    }
+
+    /// For a failure: `none`, `switched`, or `unknown` (also when absent).
+    fn outcome(&self) -> &'static str {
+        match self.reply["outcome"].as_str() {
+            Some("none") => "none",
+            Some("switched") => "switched",
+            _ => "unknown",
+        }
+    }
+
+    fn code(&self) -> Option<&str> {
+        self.reply["code"].as_str()
+    }
+
+    fn stale_client(&self) -> bool {
+        self.reply["stale_client"] == true
+    }
+
+    fn not_attached(&self) -> bool {
+        self.reply["not_attached"] == true
+    }
+
+    /// `not_found` from `client.perform`: the id may be stale, and nothing was delivered.
+    fn retryable(&self) -> bool {
+        self.stale_client() && self.outcome() == "none" && self.code() == Some("not_found")
+    }
+
+    /// The only `internal` answer known to leave the Mac where it was (M-800).
+    fn session_missing(&self) -> bool {
+        self.code() == Some("internal")
+            && self.reply["error"].as_str().is_some_and(|error| error.contains("SessionNotFoundOnServerError"))
+    }
+
+    fn error(&self) -> &str {
+        self.reply["error"].as_str().unwrap_or("Rex did not acknowledge the selected tab or pane.")
+    }
+
+    fn failure(&self, host: &str) -> ActivationFailure {
+        let message = format!("{host}: {}", self.error());
+        if self.outcome() == "none" { ActivationFailure::none(message) } else { ActivationFailure::unknown(message) }
+    }
+}
+
+#[derive(Default)]
+struct EnterTiming {
+    wait: Duration,
+    lookup: Duration,
+    check_and_perform: Duration,
+}
+
+fn millis(duration: Duration) -> f64 {
+    (duration.as_secs_f64() * 100_000.0).round() / 100.0
+}
+
 pub(super) fn activate(
     session: &RemoteSessionInfo,
     window_id: Option<&str>,
     block_id: Option<&str>,
+    label: &str,
     app: Option<&LocalApp>,
     context: &rex::RexContext,
     catalog: &mut RemoteCatalog,
-) -> Result<Option<bool>, String> {
-    let app =
-        app.ok_or("Reopen the picker from a running local Rex app to switch remote sessions.")?;
+) -> Result<Value, ActivationFailure> {
+    let app = app.ok_or_else(|| ActivationFailure::plain(
+        "Reopen the picker from a running local Rex app to switch remote sessions.".into()))?;
     if block_id.is_some() && window_id.is_none() {
-        return Err("A remote Rex pane must identify its tab.".into());
+        return Err(ActivationFailure::plain("A remote Rex pane must identify its tab.".into()));
     }
-    if window_id.is_none() {
-        return match automate_session(app, &session.host, &session.session_id, AppAction::ShowVerified(&session.host_id))? {
-            AppReply::Done => Ok(None),
-            AppReply::NeedsRemoteCheck => reveal_after_remote_check(session, app).map(|()| None),
-        };
-    }
-    let binary = rex::resolve_binary()?;
-    let endpoint = session.endpoint();
-    let lookup = ClientLookup::new(app, session, context);
-    let prepared = catalog.focus.take(&lookup, session);
-    app.check_process()?;
-    let args = json!({
+    let Some(window_id) = window_id else {
+        let shown = automate_session(app, &session.host, &session.session_id, AppAction::ShowVerified(&session.host_id))
+            .and_then(|reply| match reply {
+                AppReply::Done => Ok(()),
+                AppReply::NeedsRemoteCheck => reveal_after_remote_check(session, app),
+            });
+        return shown.map(|()| json!({})).map_err(ActivationFailure::plain);
+    };
+    let binary = rex::resolve_binary().map_err(ActivationFailure::none)?;
+    activate_tab(&binary, session, window_id, block_id, label, app, context, catalog)
+}
+
+/// Switch the Mac to an exact remote tab or pane, through this Mac's own client
+/// on the destination. The id comes from the cache, a running background
+/// lookup, or one inline lookup; every successful lookup is kept. A second
+/// `client.perform` is sent only when nothing can have been delivered (M-716).
+#[allow(clippy::too_many_arguments)]
+fn activate_tab(
+    binary: &Path,
+    session: &RemoteSessionInfo,
+    window_id: &str,
+    block_id: Option<&str>,
+    label: &str,
+    app: &LocalApp,
+    context: &rex::RexContext,
+    catalog: &mut RemoteCatalog,
+) -> Result<Value, ActivationFailure> {
+    let budget = catalog.enter_budget;
+    let started = Instant::now();
+    let end = started + budget.total;
+    let lookups_until = end.checked_sub(budget.commit_min).unwrap_or(started);
+    let host = session.host.as_str();
+    let key = ClientKey::new(app, session, context);
+    let socket = socket_identity(session.tunnel.as_deref());
+    let lookup = ClientLookup { key: key.clone(), session_id: session.session_id.clone() };
+    let mut timing = EnterTiming::default();
+    app.check_process().map_err(ActivationFailure::none)?;
+    let inline = |catalog: &mut RemoteCatalog, timing: &mut EnterTiming| {
+        let started = Instant::now();
+        // The forward as it is now: it can be replaced while Enter joins a job.
+        let socket = socket_identity(session.tunnel.as_deref());
+        let found = catalog.clients.inline(&lookup, socket, lookups_until);
+        timing.lookup += started.elapsed();
+        found.map_err(|error| format!("{host}: {error}"))
+    };
+    let found = catalog.clients.get(&key, socket, &session.session_id, lookups_until);
+    timing.wait = started.elapsed();
+    let (mut client, mut source, check) = match found {
+        Found::Cache(id) => (id, Source::Cache, false),
+        Found::Joined(id) => (id, Source::Joined, false),
+        Found::Miss(Miss::NotAttached(id, source)) => (id, source, true),
+        Found::Miss(_) => (inline(catalog, &mut timing).map_err(ActivationFailure::none)?, Source::Inline, false),
+    };
+    let args = |client: &str, check: bool| json!({
         "host_id": session.host_id,
         "session_id": session.session_id,
         "window_id": window_id,
         "block_id": block_id,
-        "identify": lookup.command()?,
-        "prepared_client_id": prepared,
+        "client_id": client,
+        "check_attached": check,
     }).to_string();
-    let warm = catalog.sessions.keys().find(|host| host.label == session.host)
-        .and_then(|host| catalog.connections.activate(&binary, host, &session.host_id, endpoint, &args));
-    let reply = warm.unwrap_or_else(|| request(
-        &binary, Some(endpoint), &["do", "-e", FOCUS_REMOTE, "--args", &args],
-        FOCUS_TIMEOUT, || false,
-    )).map_err(|error| format!("{}: {error}", session.host))?;
-    if reply["focused"] != true {
-        return Err("Rex did not acknowledge the selected tab or pane.".into());
+    let mut commit = catalog.commit_within(binary, session, &args(&client, check), end, &mut timing)?;
+    if commit.not_attached() {
+        // Nothing was sent. The lookup attaches the session through the app's own action.
+        client = inline(catalog, &mut timing).map_err(ActivationFailure::none)?;
+        source = Source::AttachMiss;
+        commit = catalog.commit_within(binary, session, &args(&client, false), end, &mut timing)?;
     }
-    Ok(reply["prepared_client_used"].as_bool())
+    catalog.apply_flags(&key, &session.session_id, &commit);
+    if commit.retryable() {
+        // The server says no connected client has this id, unless the app itself
+        // answered. Only a fresh proof showing another id tells them apart.
+        let left = end.saturating_duration_since(Instant::now());
+        if !source.prepared() || left < budget.commit_min + budget.retry_extra {
+            return Err(ActivationFailure::unknown(format!("{host}: {}", commit.error())));
+        }
+        let fresh = inline(catalog, &mut timing)
+            .map_err(|_| ActivationFailure::unknown(format!("{host}: {}", commit.error())))?;
+        if fresh == client {
+            return Err(ActivationFailure::unknown(format!("{host}: {}", commit.error())));
+        }
+        if end.saturating_duration_since(Instant::now()) < budget.commit_min {
+            // The old id is proven stale, so nothing was delivered.
+            return Err(ActivationFailure::none(focus::TOO_SLOW.into()));
+        }
+        client = fresh;
+        source = Source::Retry;
+        commit = catalog.commit_within(binary, session, &args(&client, false), end, &mut timing)?;
+        catalog.apply_flags(&key, &session.session_id, &commit);
+    }
+    if !commit.success() && commit.outcome() != "switched" {
+        return Err(commit.failure(host));
+    }
+    if !commit.success() {
+        // The Mac switched; never replay it. Say so when the picker opens next.
+        catalog.push_notice(format!("{label} on {host}: {}", commit.error()));
+    }
+    Ok(json!({
+        "prepared_client_used": source.prepared(),
+        "client_source": source.name(),
+        "served_by_parked_connection": commit.parked,
+        "timing_ms": {
+            "wait": millis(timing.wait),
+            "lookup": millis(timing.lookup),
+            "check_and_perform": millis(timing.check_and_perform),
+        },
+    }))
+}
+
+impl RemoteCatalog {
+    /// One commit, on a kept connection when there is one, else the one-shot CLI.
+    /// It never starts with less than `commit_min` of the Enter left.
+    fn commit_within(&mut self, binary: &Path, session: &RemoteSessionInfo, args: &str, end: Instant,
+                     timing: &mut EnterTiming) -> Result<Commit, ActivationFailure> {
+        let started = Instant::now();
+        let budget = self.enter_budget;
+        if end.saturating_duration_since(started) < budget.commit_min {
+            return Err(ActivationFailure::none(focus::TOO_SLOW.into()));
+        }
+        let deadline = (started + budget.commit_cap).min(end);
+        let endpoint = session.endpoint();
+        let warm = self.sessions.keys().find(|host| host.label == session.host)
+            .and_then(|host| self.connections.activate(binary, host, &session.host_id, endpoint, args, deadline));
+        let parked = warm.is_some();
+        let reply = warm.unwrap_or_else(|| request_with(
+            binary, Some(endpoint), &["do", "-e", one_shot_focus(), "--args", args],
+            deadline.saturating_duration_since(Instant::now()), || false, FOCUS_CLI_TIMEOUT,
+        ));
+        timing.check_and_perform += started.elapsed();
+        match reply {
+            Ok(reply) if reply.is_object() => Ok(Commit { reply, parked }),
+            Ok(_) => Err(ActivationFailure::unknown(format!("{}: Rex returned an invalid switch reply.", session.host))),
+            Err(error) => Err(ActivationFailure::unknown(format!("{}: {error}", session.host))),
+        }
+    }
+
+    fn apply_flags(&mut self, key: &ClientKey, session: &str, commit: &Commit) {
+        if commit.reply["attached_checked"] == true || commit.success() || commit.outcome() == "switched" {
+            self.clients.mark_attached(key, session);
+        }
+        if commit.session_missing() {
+            // The next Enter to it runs the per-session lookup first.
+            self.clients.mark_needs_lookup(key, session);
+        }
+        if commit.stale_client() {
+            self.clients.forget(key);
+        }
+    }
 }
 
 pub(super) fn reveal_from_cli(
@@ -1283,17 +1600,22 @@ pub(super) fn reveal_from_cli(
     automate_session(&app, host, session, AppAction::Show).map(|_| ())
 }
 
+/// Kept for helpers built before M-804: their commit script starts this binary
+/// for inline lookups, and `build.sh` replaces the bundle under a running helper.
 pub(super) fn identify_client_from_cli(
     pid: &str, birth: &str, host: &str, session: &str, local_client: &str,
     host_id: &str, local_server: &str,
 ) -> Result<(), String> {
     let pid = pid.parse().map_err(|_| "Invalid Rex app process ID")?;
     let lookup = ClientLookup {
-        app: LocalApp { pid, birth: birth.to_owned() },
-        host: host.to_owned(), session: session.to_owned(), local_client: local_client.to_owned(),
-        host_id: host_id.to_owned(), local_server: local_server.to_owned(),
+        key: ClientKey {
+            app: LocalApp { pid, birth: birth.to_owned() },
+            local_client: local_client.to_owned(), local_server: local_server.to_owned(),
+            host: host.to_owned(), host_id: host_id.to_owned(), tunnel: None,
+        },
+        session_id: session.to_owned(),
     };
-    let client = lookup.identify(false, || false)?;
+    let client = lookup.identify(false, Instant::now() + focus::IDENTIFY_BOUND, &|| false)?;
     println!("{}", json!({"client_id": client}));
     Ok(())
 }
@@ -1318,11 +1640,12 @@ fn bundled_picker() -> Option<PathBuf> {
 }
 
 fn automate_session(app: &LocalApp, host: &str, session_id: &str, action: AppAction<'_>) -> Result<AppReply, String> {
-    automate_session_until(app, host, session_id, action, || false)
+    automate_session_until(app, host, session_id, action, None, &|| false)
 }
 
+/// `limit` shortens the action's own timeout, never lengthens it.
 fn automate_session_until(app: &LocalApp, host: &str, session_id: &str, action: AppAction<'_>,
-                          cancelled: impl Fn() -> bool) -> Result<AppReply, String> {
+                          limit: Option<Duration>, cancelled: &dyn Fn() -> bool) -> Result<AppReply, String> {
     let picker = bundled_picker();
     let mut command = if let Some(picker) = &picker {
         let mut command = Command::new(picker);
@@ -1351,6 +1674,7 @@ fn automate_session_until(app: &LocalApp, host: &str, session_id: &str, action: 
         _ => {}
     }
     let timeout = if matches!(action, AppAction::PrepareClient) { Duration::from_secs(3) } else { ACTIVATE_TIMEOUT };
+    let timeout = limit.map_or(timeout, |limit| limit.min(timeout));
     let output = bounded_command_output(command, timeout, OUTPUT_LIMIT, cancelled)
         .map_err(|error| format!("Cannot reach the originating Rex app: {error}"))?;
     if !output.status.success() {
@@ -1380,7 +1704,18 @@ fn request(
     timeout: Duration,
     cancelled: impl Fn() -> bool,
 ) -> Result<Value, String> {
-    let mut command = command(binary, host);
+    request_with(binary, host, args, timeout, cancelled, CLI_TIMEOUT)
+}
+
+fn request_with(
+    binary: &Path,
+    host: Option<&str>,
+    args: &[&str],
+    timeout: Duration,
+    cancelled: impl Fn() -> bool,
+    cli_timeout: &str,
+) -> Result<Value, String> {
+    let mut command = command_with(binary, host, cli_timeout);
     command.args(args);
     let output = bounded_command_output(command, timeout, OUTPUT_LIMIT, cancelled)
         .map_err(|error| format!("Rex CLI: {error}"))?;
@@ -1388,6 +1723,11 @@ fn request(
 }
 
 fn command(binary: &Path, host: Option<&str>) -> Command {
+    command_with(binary, host, CLI_TIMEOUT)
+}
+
+/// Keep the CLI timeout third: test doubles read `--server=` as the fourth argument.
+fn command_with(binary: &Path, host: Option<&str>, cli_timeout: &str) -> Command {
     let mut command = Command::new(binary);
     for key in [
         "REX_SESSION",
@@ -1399,7 +1739,7 @@ fn command(binary: &Path, host: Option<&str>) -> Command {
         command.env_remove(key);
     }
     command.env("SSH_ASKPASS_REQUIRE", "never");
-    command.args(["--autostart=false", "--color=never", "--timeout=5s"]);
+    command.args(["--autostart=false", "--color=never", cli_timeout]);
     if let Some(host) = host {
         command.arg(format!("--server={host}"));
     }
@@ -2056,5 +2396,530 @@ function resolve(pid) { return makeApp(pid); }
             .unwrap();
         assert_eq!(details.command, "nvim");
         assert!(details.title.is_empty());
+    }
+
+    /// An Enter against a fake destination `rex` and a counting lookup runner.
+    /// Commits are logged in order, with the route that served each (`parked` or
+    /// `oneshot`); each answer comes from `reply.N` or `reply`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    struct Enter {
+        dir: PathBuf,
+        rex: PathBuf,
+        catalog: RemoteCatalog,
+        app: LocalApp,
+        context: rex::RexContext,
+        session: RemoteSessionInfo,
+        lookups: Arc<Mutex<Vec<(String, bool)>>>,
+        /// The deadline each lookup was given.
+        deadlines: Arc<Mutex<Vec<Instant>>>,
+        ids: Arc<Mutex<VecDeque<String>>>,
+        lookup_delay: Arc<Mutex<Duration>>,
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    impl Enter {
+        fn new(name: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("imux-enter-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            let rex = dir.join("rex");
+            std::fs::write(&rex, r#"#!/bin/sh
+[ "$1" = --version ] && exit 0
+root=${0%/*}
+reply() {
+    n=$(wc -l < "$root/commits" | tr -d ' ')
+    if [ -f "$root/reply.$n" ]; then cat "$root/reply.$n"; else cat "$root/reply"; fi
+    echo
+}
+printf '%s %s %s\n' "$3" "$5" "$6" >> "$root/argv"
+case "$7" in
+    "local function layout()"*)
+        # A kept connection: its layout line, then one commit per input line.
+        printf '%s\n' '{"host_id":"host:build","layouts":{},"imux_focus_connection":true}'
+        while IFS= read -r line; do
+            printf '%s\n' "$line" >> "$root/commits"
+            echo parked >> "$root/routes"
+            reply
+        done
+        exit 0 ;;
+    "local function focus(target, conn)"*) ;;
+    *) exit 3 ;;
+esac
+for payload do :; done
+printf '%s\n' "$payload" >> "$root/commits"
+echo oneshot >> "$root/routes"
+reply
+"#).unwrap();
+            std::fs::set_permissions(&rex, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // The first start of a new executable can be slow; keep it out of short budgets.
+            assert!(Command::new(&rex).arg("--version").status().unwrap().success());
+            std::fs::write(dir.join("reply"), r#"{"focused":true}"#).unwrap();
+            let pid = std::process::id();
+            let app = LocalApp { pid, birth: crate::worker_identity::get(pid).unwrap() };
+            let lookups = Arc::new(Mutex::new(Vec::new()));
+            let deadlines = Arc::new(Mutex::new(Vec::new()));
+            let ids = Arc::new(Mutex::new(VecDeque::new()));
+            let lookup_delay = Arc::new(Mutex::new(Duration::ZERO));
+            let runner: focus::Runner = {
+                let (lookups, deadlines, ids, delay) =
+                    (lookups.clone(), deadlines.clone(), ids.clone(), lookup_delay.clone());
+                // It ignores its deadline, so only the Enter's own bounds can end a wait.
+                Arc::new(move |lookup: &ClientLookup, background: bool, deadline: Instant, _: &dyn Fn() -> bool| {
+                    lookups.lock().unwrap().push((lookup.session_id.clone(), background));
+                    deadlines.lock().unwrap().push(deadline);
+                    thread::sleep(*delay.lock().unwrap());
+                    ids.lock().unwrap().pop_front().ok_or_else(|| "No proof".to_owned())
+                })
+            };
+            let mut catalog = RemoteCatalog::default();
+            catalog.clients = ClientIds::new(runner, true, Duration::from_secs(3));
+            let context = rex::RexContext {
+                server: Some("home".into()), client_id: "client:mac".into(), session_id: String::new(),
+                window_id: String::new(), block_id: String::new(), picker_block_id: None,
+                origin_zoomed_block_id: None, snapshot_file: None, result_file: None,
+            };
+            let session = RemoteSessionInfo {
+                host: "build".into(), host_id: "host:build".into(), session_id: "session:a".into(),
+                label: "A".into(), tunnel: None,
+            };
+            Self { dir, rex, catalog, app, context, session, lookups, deadlines, ids, lookup_delay }
+        }
+
+        fn key(&self) -> ClientKey {
+            ClientKey::new(&self.app, &self.session, &self.context)
+        }
+
+        /// Keep a verified connection to the host, as a layout read would.
+        fn park(&mut self) {
+            let host = Host { label: "build".into(), id: "build".into(), host_id: "host:build".into(),
+                              endpoints: vec!["build".into()] };
+            self.catalog.sessions.insert(host.clone(), Vec::new());
+            let job = LayoutJob { host, aliases: Vec::new(), host_id: "host:build".into(), tunnel: None };
+            let layout = self.catalog.connections.layout(&self.rex, &job, "{}", Instant::now() + REFRESH_TIMEOUT,
+                                                         &AtomicBool::new(false));
+            assert!(layout.is_some_and(|layout| layout.is_ok()), "the connection was not kept");
+        }
+
+        fn routes(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("routes")).unwrap_or_default().lines().map(str::to_owned).collect()
+        }
+
+        /// Start a background lookup for the Enter's session; return once it runs.
+        fn background(&mut self) {
+            let key = self.key();
+            let session_id = self.session.session_id.clone();
+            assert!(self.catalog.clients.ensure(ClientLookup { key, session_id }, None));
+            let limit = Instant::now() + Duration::from_secs(3);
+            while self.lookups().is_empty() {
+                assert!(Instant::now() < limit, "the background lookup never started");
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        /// Store a proven id, as a finished background lookup would.
+        fn cached(&mut self, id: &str) {
+            let key = self.key();
+            self.catalog.clients.seed(&key, None, id, &self.session.session_id);
+        }
+
+        fn reply(&self, n: usize, reply: Value) {
+            std::fs::write(self.dir.join(format!("reply.{n}")), reply.to_string()).unwrap();
+        }
+
+        fn enter(&mut self) -> Result<Value, ActivationFailure> {
+            activate_tab(&self.rex, &self.session, "window:tab", None, "Build tab", &self.app, &self.context,
+                         &mut self.catalog)
+        }
+
+        fn commits(&self) -> Vec<Value> {
+            std::fs::read_to_string(self.dir.join("commits")).unwrap_or_default().lines()
+                .map(|line| serde_json::from_str(line).unwrap()).collect()
+        }
+
+        fn lookups(&self) -> Vec<(String, bool)> {
+            self.lookups.lock().unwrap().clone()
+        }
+
+        fn found(&mut self) -> Found {
+            let key = self.key();
+            self.catalog.clients.get(&key, None, &self.session.session_id, Instant::now())
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    impl Drop for Enter {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_cached_id_commits_once_and_reports_its_source() {
+        let mut enter = Enter::new("cached");
+        enter.ids.lock().unwrap().push_back("client:proven".into());
+        let first = enter.enter().unwrap();
+        assert_eq!((first["client_source"].as_str(), first["prepared_client_used"].as_bool()), (Some("inline"), Some(false)));
+        assert_eq!(first["served_by_parked_connection"], false);
+        assert!(first["timing_ms"]["check_and_perform"].as_f64().unwrap() > 0.0, "{first}");
+        let second = enter.enter().unwrap();
+        assert_eq!((second["client_source"].as_str(), second["prepared_client_used"].as_bool()), (Some("cache"), Some(true)));
+        let commits = enter.commits();
+        assert_eq!(commits.len(), 2);
+        for commit in &commits {
+            assert_eq!((commit["client_id"].as_str(), commit["check_attached"].as_bool()), (Some("client:proven"), Some(false)));
+            assert_eq!((commit["session_id"].as_str(), commit["window_id"].as_str()), (Some("session:a"), Some("window:tab")));
+            assert!(commit.get("identify").is_none() && commit.get("prepared_client_id").is_none());
+        }
+        assert_eq!(enter.lookups(), [("session:a".to_owned(), false)]);
+        // Focus commits get the longer CLI request timeout.
+        let argv = std::fs::read_to_string(enter.dir.join("argv")).unwrap();
+        assert!(argv.lines().all(|line| line == "--timeout=10s do -e"), "{argv}");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn not_found_relooks_up_once_and_recommits_only_with_a_different_id() {
+        let not_found = json!({"error":"Rex RPC code=not_found: no client", "code":"not_found",
+                               "stale_client":true, "outcome":"none"});
+        let mut enter = Enter::new("not-found-new");
+        enter.cached("client:old");
+        enter.reply(1, not_found.clone());
+        enter.ids.lock().unwrap().push_back("client:new".into());
+        let switched = enter.enter().unwrap();
+        assert_eq!(switched["client_source"], "retry");
+        assert_eq!(switched["prepared_client_used"], false);
+        let commits = enter.commits();
+        assert_eq!(commits.iter().map(|c| c["client_id"].as_str().unwrap()).collect::<Vec<_>>(), ["client:old", "client:new"]);
+        assert_eq!(commits[1]["check_attached"], false);
+        assert_eq!(enter.lookups(), [("session:a".to_owned(), false)]);
+        assert_eq!(enter.found(), Found::Cache("client:new".into()));
+
+        // The same id means its connection is live, so the app answered itself.
+        let mut enter = Enter::new("not-found-same");
+        enter.cached("client:old");
+        enter.reply(1, not_found.clone());
+        enter.ids.lock().unwrap().push_back("client:old".into());
+        let failure = enter.enter().unwrap_err();
+        assert_eq!(failure.outcome, Some("unknown"));
+        assert!(failure.message.contains("may still happen"), "{}", failure.message);
+        assert_eq!(enter.commits().len(), 1);
+        assert_eq!(enter.lookups().len(), 1);
+        // The re-proven id is kept.
+        assert_eq!(enter.found(), Found::Cache("client:old".into()));
+
+        // An id this Enter just looked up gets no retry lookup.
+        let mut enter = Enter::new("not-found-inline");
+        enter.reply(1, not_found.clone());
+        enter.ids.lock().unwrap().extend(["client:inline".to_owned(), "client:other".to_owned()]);
+        assert_eq!(enter.enter().unwrap_err().outcome, Some("unknown"));
+        assert_eq!((enter.commits().len(), enter.lookups().len()), (1, 1));
+        assert_eq!(enter.found(), Found::Miss(Miss::NoEntry));
+
+        // Nor does an id from the attachment-miss lookup: its second commit is the last.
+        let mut enter = Enter::new("not-found-attach-miss");
+        let key = enter.key();
+        enter.catalog.clients.seed(&key, None, "client:old", "session:other");
+        enter.reply(1, json!({"error":"not attached", "not_attached":true, "outcome":"none"}));
+        enter.reply(2, not_found);
+        enter.ids.lock().unwrap().extend(["client:old".to_owned(), "client:new".to_owned()]);
+        let failure = enter.enter().unwrap_err();
+        assert_eq!(failure.outcome, Some("unknown"));
+        assert!(failure.message.contains("may still happen"), "{}", failure.message);
+        let commits = enter.commits();
+        assert_eq!(commits.iter().map(|c| c["client_id"].as_str().unwrap()).collect::<Vec<_>>(), ["client:old", "client:old"]);
+        assert_eq!(enter.lookups(), [("session:a".to_owned(), false)]);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn timeout_unavailable_and_lookalike_answers_are_never_retried() {
+        for (reply, kept) in [
+            (json!({"error":"Rex RPC code=timeout", "code":"timeout", "outcome":"unknown"}), true),
+            (json!({"error":"Rex RPC code=client_unavailable", "code":"client_unavailable",
+                    "stale_client":true, "outcome":"unknown"}), false),
+            (json!({"error":"The originating Rex app did not confirm the selected tab.",
+                    "stale_client":true, "outcome":"unknown"}), false),
+        ] {
+            let mut enter = Enter::new("no-retry");
+            enter.cached("client:old");
+            enter.reply(1, reply.clone());
+            enter.ids.lock().unwrap().push_back("client:new".into());
+            let failure = enter.enter().unwrap_err();
+            assert_eq!(failure.outcome, Some("unknown"), "{reply}");
+            assert!(failure.message.starts_with("build: ") && failure.message.contains("may still happen"));
+            assert_eq!((enter.commits().len(), enter.lookups().len()), (1, 0), "{reply}");
+            let expected = if kept { Found::Cache("client:old".into()) } else { Found::Miss(Miss::NoEntry) };
+            assert_eq!(enter.found(), expected, "{reply}");
+        }
+        // A refusal changed nothing in the app.
+        let mut enter = Enter::new("refused");
+        enter.cached("client:old");
+        enter.reply(1, json!({"error":"Rex RPC code=refused", "code":"refused", "outcome":"none"}));
+        assert_eq!(enter.enter().unwrap_err().outcome, Some("none"));
+        assert_eq!((enter.commits().len(), enter.lookups().len()), (1, 0));
+        // A transport failure or an uncaught script error may have switched.
+        std::fs::write(enter.dir.join("reply.2"), "not json").unwrap();
+        assert_eq!(enter.enter().unwrap_err().outcome, Some("unknown"));
+        enter.reply(3, json!({"error":"attempt to index a nil value", "outcome":"unknown", "uncaught":true}));
+        assert_eq!(enter.enter().unwrap_err().outcome, Some("unknown"));
+        assert_eq!(enter.lookups().len(), 0);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_focus_failure_after_the_select_activates_and_leaves_one_notice() {
+        let mut enter = Enter::new("switched");
+        enter.cached("client:old");
+        enter.reply(1, json!({"error":"The session opened, but Rex could not focus the selection: Rex RPC code=not_found",
+                              "outcome":"switched"}));
+        let activated = enter.enter().unwrap();
+        assert_eq!(activated["client_source"], "cache");
+        assert_eq!((enter.commits().len(), enter.lookups().len()), (1, 0));
+        // Not a stale id: the key and its session stay.
+        assert_eq!(enter.found(), Found::Cache("client:old".into()));
+        let notice = enter.catalog.take_notice().unwrap();
+        assert!(notice.starts_with("Build tab on build: The session opened"), "{notice}");
+        assert_eq!(enter.catalog.take_notice(), None);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn unattached_sessions_are_checked_once_then_looked_up_when_the_check_fails() {
+        let mut enter = Enter::new("attach");
+        let key = enter.key();
+        enter.catalog.clients.seed(&key, None, "client:old", "session:other");
+        // A passed check: one commit carrying the check, and the session joins the set.
+        enter.reply(1, json!({"focused":true, "attached_checked":true}));
+        assert_eq!(enter.enter().unwrap()["client_source"], "cache");
+        assert_eq!(enter.found(), Found::Cache("client:old".into()));
+        // A failed check sent nothing: one lookup, then one commit without the check.
+        enter.session.session_id = "session:new".into();
+        enter.reply(2, json!({"error":"not attached", "not_attached":true, "outcome":"none"}));
+        enter.ids.lock().unwrap().push_back("client:old".into());
+        let activated = enter.enter().unwrap();
+        assert_eq!((activated["client_source"].as_str(), activated["prepared_client_used"].as_bool()),
+                   (Some("attach_miss"), Some(false)));
+        let commits = enter.commits();
+        assert_eq!(commits.iter().map(|c| c["check_attached"].as_bool().unwrap()).collect::<Vec<_>>(), [true, true, false]);
+        assert_eq!(enter.lookups(), [("session:new".to_owned(), false)]);
+        // The lookup kept the earlier sessions of the same id.
+        enter.session.session_id = "session:a".into();
+        assert_eq!(enter.found(), Found::Cache("client:old".into()));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_passed_check_or_a_select_attaches_the_session_even_when_the_enter_fails() {
+        // A perform failure after a passed check: nothing switched, but the check holds.
+        let mut enter = Enter::new("checked-failure");
+        let key = enter.key();
+        enter.catalog.clients.seed(&key, None, "client:old", "session:other");
+        enter.reply(1, json!({"error":"Rex RPC code=refused", "code":"refused", "outcome":"none",
+                              "attached_checked":true}));
+        assert_eq!(enter.enter().unwrap_err().outcome, Some("none"));
+        assert_eq!(enter.commits()[0]["check_attached"], true);
+        assert_eq!(enter.found(), Found::Cache("client:old".into()));
+        // A select that landed attached the session, whatever the reply says about a check.
+        enter.session.session_id = "session:new".into();
+        assert_eq!(enter.found(), Found::Miss(Miss::NotAttached("client:old".into(), Source::Cache)));
+        enter.reply(2, json!({"error":"The session opened, but Rex could not focus the selection: code=not_found",
+                              "outcome":"switched", "attached_checked":false}));
+        assert_eq!(enter.enter().unwrap()["client_source"], "cache");
+        assert_eq!(enter.found(), Found::Cache("client:old".into()));
+        assert_eq!((enter.commits().len(), enter.lookups().len()), (2, 0));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn an_enter_joins_a_started_background_lookup_and_reports_it_as_prepared() {
+        let mut enter = Enter::new("joined");
+        *enter.lookup_delay.lock().unwrap() = Duration::from_millis(300);
+        enter.ids.lock().unwrap().push_back("client:joined".into());
+        enter.background();
+        let activated = enter.enter().unwrap();
+        assert_eq!((activated["client_source"].as_str(), activated["prepared_client_used"].as_bool()),
+                   (Some("joined"), Some(true)), "{activated}");
+        assert!(activated["timing_ms"]["wait"].as_f64().unwrap() > 0.0, "{activated}");
+        assert_eq!(activated["timing_ms"]["lookup"], 0.0);
+        // Only the background lookup ran, and one commit used its id without a check.
+        assert_eq!(enter.lookups(), [("session:a".to_owned(), true)]);
+        let commits = enter.commits();
+        assert_eq!(commits.len(), 1);
+        assert_eq!((commits[0]["client_id"].as_str(), commits[0]["check_attached"].as_bool()),
+                   (Some("client:joined"), Some(false)));
+        assert_eq!(enter.found(), Found::Cache("client:joined".into()));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn lookups_and_joins_end_where_the_commit_minimum_begins() {
+        // An inline lookup is given the Enter's end less the commit minimum.
+        let mut enter = Enter::new("lookup-deadline");
+        enter.ids.lock().unwrap().push_back("client:proven".into());
+        let budget = enter.catalog.enter_budget;
+        let before = Instant::now();
+        enter.enter().unwrap();
+        let after = Instant::now();
+        let deadline = enter.deadlines.lock().unwrap()[0];
+        let share = budget.total - budget.commit_min;
+        assert!(deadline >= before + share && deadline <= after + share,
+                "the inline lookup was not bounded by the commit minimum: {:?} after the Enter",
+                deadline.saturating_duration_since(before));
+        // A join of a started job that would outlast that share ends there, and the
+        // Enter fails without a commit; the job's own 3 s bound is later.
+        let mut enter = Enter::new("join-deadline");
+        enter.catalog.enter_budget = EnterBudget {
+            total: Duration::from_millis(2000), commit_min: Duration::from_millis(1000),
+            commit_cap: Duration::from_millis(1500), retry_extra: Duration::from_millis(3000),
+        };
+        *enter.lookup_delay.lock().unwrap() = Duration::from_millis(2500);
+        enter.ids.lock().unwrap().push_back("client:late".into());
+        enter.background();
+        let started = Instant::now();
+        let failure = enter.enter().unwrap_err();
+        let waited = started.elapsed();
+        assert_eq!(failure.outcome, Some("none"));
+        assert!(failure.message.ends_with(focus::TOO_SLOW), "{}", failure.message);
+        assert!(waited >= Duration::from_millis(900) && waited < Duration::from_millis(1600),
+                "the join did not end at the commit minimum: {waited:?}");
+        assert_eq!((enter.commits().len(), enter.lookups().len()), (0, 1));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_kept_connection_serves_enter_and_an_attach_miss_recovers_on_the_one_shot_path() {
+        let mut enter = Enter::new("parked");
+        enter.park();
+        enter.cached("client:old");
+        let activated = enter.enter().unwrap();
+        assert_eq!(activated["served_by_parked_connection"], true, "{activated}");
+        assert_eq!(activated["client_source"], "cache");
+        // A failed attachment check on that connection ends it; after the lookup,
+        // the second commit goes through the one-shot CLI.
+        enter.session.session_id = "session:new".into();
+        enter.reply(2, json!({"error":"not attached", "not_attached":true, "outcome":"none"}));
+        *enter.lookup_delay.lock().unwrap() = Duration::from_millis(100);
+        enter.ids.lock().unwrap().push_back("client:old".into());
+        let recovered = enter.enter().unwrap();
+        assert_eq!((recovered["client_source"].as_str(), recovered["served_by_parked_connection"].as_bool()),
+                   (Some("attach_miss"), Some(false)), "{recovered}");
+        assert_eq!(enter.routes(), ["parked", "parked", "oneshot"]);
+        let commits = enter.commits();
+        assert_eq!(commits.iter().map(|c| c["check_attached"].as_bool().unwrap()).collect::<Vec<_>>(),
+                   [false, true, false]);
+        assert_eq!(enter.lookups(), [("session:new".to_owned(), false)]);
+        let argv = std::fs::read_to_string(enter.dir.join("argv")).unwrap();
+        assert!(argv.lines().all(|line| line == "--timeout=10s do -e"), "{argv}");
+    }
+
+    #[test]
+    fn at_most_three_recent_notices_reach_the_next_open() {
+        let mut catalog = RemoteCatalog::default();
+        for n in 1..=5 {
+            catalog.push_notice(format!("notice {n}"));
+        }
+        assert_eq!(catalog.take_notice().as_deref(), Some("notice 3 · notice 4 · notice 5"));
+        assert_eq!(catalog.take_notice(), None);
+        // A notice older than its lifetime is dropped unseen.
+        if let Some(at) = Instant::now().checked_sub(NOTICE_LIFETIME + Duration::from_secs(1)) {
+            catalog.notices.push_back(Notice { text: "stale".into(), at });
+            catalog.push_notice("fresh".into());
+            assert_eq!(catalog.take_notice().as_deref(), Some("fresh"));
+            catalog.notices.push_back(Notice { text: "stale".into(), at });
+            assert_eq!(catalog.take_notice(), None);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_session_the_app_cannot_find_is_looked_up_before_the_next_commit() {
+        let mut enter = Enter::new("missing");
+        enter.cached("client:old");
+        enter.reply(1, json!({"error":"Rex RPC code=internal: SessionNotFoundOnServerError", "code":"internal",
+                              "outcome":"none"}));
+        assert_eq!(enter.enter().unwrap_err().outcome, Some("none"));
+        assert_eq!(enter.lookups().len(), 0);
+        assert_eq!(enter.found(), Found::Miss(Miss::NeedsLookup));
+        enter.ids.lock().unwrap().push_back("client:old".into());
+        assert_eq!(enter.enter().unwrap()["client_source"], "inline");
+        assert_eq!((enter.commits().len(), enter.lookups().len()), (2, 1));
+        assert_eq!(enter.found(), Found::Cache("client:old".into()));
+        // Any other internal failure happened inside the app and may have acted.
+        enter.reply(3, json!({"error":"Rex RPC code=internal: crashed", "code":"internal", "outcome":"unknown"}));
+        assert_eq!(enter.enter().unwrap_err().outcome, Some("unknown"));
+        assert_eq!(enter.found(), Found::Cache("client:old".into()));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn one_budget_bounds_the_lookups_and_commits_of_an_enter() {
+        // Short, but long enough to start a shell on a loaded machine.
+        let budget = EnterBudget {
+            total: Duration::from_millis(2000), commit_min: Duration::from_millis(1000),
+            commit_cap: Duration::from_millis(1500), retry_extra: Duration::from_millis(3000),
+        };
+        // A lookup that outlasts its share leaves too little time to commit.
+        let mut enter = Enter::new("budget-lookup");
+        enter.catalog.enter_budget = budget;
+        *enter.lookup_delay.lock().unwrap() = Duration::from_millis(1200);
+        enter.ids.lock().unwrap().push_back("client:slow".into());
+        let started = Instant::now();
+        let failure = enter.enter().unwrap_err();
+        assert_eq!((failure.outcome, failure.message.as_str()), (Some("none"), focus::TOO_SLOW));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(enter.commits().len(), 0);
+        // The id is cached, so the next Enter is quick.
+        assert_eq!(enter.found(), Found::Cache("client:slow".into()));
+        // not_found with too little time left for a lookup and a recommit.
+        let mut enter = Enter::new("budget-retry");
+        enter.catalog.enter_budget = budget;
+        enter.cached("client:old");
+        enter.reply(1, json!({"error":"Rex RPC code=not_found", "code":"not_found", "stale_client":true, "outcome":"none"}));
+        enter.ids.lock().unwrap().push_back("client:new".into());
+        let failure = enter.enter().unwrap_err();
+        assert_eq!(failure.outcome, Some("unknown"));
+        assert_eq!((enter.commits().len(), enter.lookups().len()), (1, 0), "{}", failure.message);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn prefill_follows_fresh_inventories_and_prefers_the_origin_then_recent_sessions() {
+        let mut enter = Enter::new("prefill");
+        let list = host_list(&json!({"hosts":[{"label":"build","host_id":"host:build"},
+                                               {"label":"quiet","host_id":"host:quiet"}]}), None).unwrap();
+        let hosts = list.hosts.clone();
+        enter.catalog.apply(Update::Hosts(list));
+        let rows = |host: &Host| read_sessions(host, &json!({"host_id":host.host_id, "sessions":[
+            {"session_id":"session:a"}, {"session_id":"session:b"}, {"session_id":"session:c"}]}), None).unwrap();
+        // Rows of an earlier refresh, or of the app's own catalog, prefill nothing.
+        enter.catalog.refresh_generation = 1;
+        enter.catalog.apply(Update::Sessions(hosts[0].clone(), Some(rows(&hosts[0]))));
+        enter.catalog.apply(Update::Sessions(hosts[1].clone(), Some(rows(&hosts[1]))));
+        enter.catalog.refresh_generation = 2;
+        let (app, context) = (enter.app.clone(), enter.context.clone());
+        enter.catalog.prefill_clients(&app, &context, None, &[]);
+        assert_eq!(enter.lookups().len(), 0);
+        // Only the host that answered in this refresh; the origin row wins.
+        enter.catalog.apply(Update::Sessions(hosts[0].clone(), Some(rows(&hosts[0]))));
+        enter.ids.lock().unwrap().push_back("client:mac-on-build".into());
+        let origin = session_row_id("host:build", "session:c");
+        let recent = session_row_id("host:build", "session:b");
+        enter.catalog.prefill_clients(&app, &context, Some(&origin), &[&recent]);
+        let key = enter.key();
+        assert_eq!(enter.catalog.clients.wait(&key, Instant::now() + Duration::from_secs(3)).0, "ready");
+        assert_eq!(enter.lookups(), [("session:c".to_owned(), true)]);
+        // Once per key: no second lookup at the next poll or open.
+        enter.catalog.prefill_clients(&app, &context, None, &[&recent]);
+        assert_eq!(enter.lookups().len(), 1);
+        // A recent visit beats the first row; the first row is the fallback.
+        for (recent, expected) in [(vec![recent.as_str()], "session:b"), (vec![], "session:a")] {
+            enter.catalog.clients.forget(&key);
+            enter.ids.lock().unwrap().push_back("client:mac-on-build".into());
+            enter.catalog.prefill_clients(&app, &context, None, &recent);
+            assert_eq!(enter.catalog.clients.wait(&key, Instant::now() + Duration::from_secs(3)).0, "ready");
+            assert_eq!(enter.lookups().last().unwrap().0, expected);
+        }
     }
 }

@@ -1,32 +1,14 @@
-local target = rex.args
-
+-- The body of `local function focus(target, conn)`. The one-shot command calls
+-- it with rex.args and no connection; a kept connection calls it per line.
+-- `target` names the exact tab or pane and the client id Rust proved:
+-- {host_id, session_id, window_id, block_id, client_id, check_attached}.
+-- Failures are returned, never raised, with what they mean for the Mac:
+-- outcome "none" (nothing changed), "unknown" (it may have switched) or
+-- "switched" (the select succeeded and a later step failed).
 local function call(method, args)
   local value, err = rex.call(method, args)
   if value == nil then error(err, 0) end
   return value
-end
-
--- Bootstrap gets the server identity and this session's exact view in one RPC.
--- Older servers can still provide the two pieces separately.
-local opened, err = rex.call("session.bootstrap", {
-  event_scope = "session", attach_session_ids = { target.session_id },
-})
-local status, view
-if opened then
-  status = opened.server_status
-  for _, entry in ipairs(opened.attached_sessions or {}) do
-    if entry.view and entry.view.session_id == target.session_id then view = entry.view; break end
-  end
-else
-  local reason = tostring(err)
-  if not reason:find("code=method_not_found", 1, true)
-      and not reason:find('unknown field "attach_session_ids"', 1, true) then
-    error(err, 0)
-  end
-  status = call("server.status", {})
-end
-if not status or status.host_id ~= target.host_id then
-  error("The Rex host changed. Refresh the picker before switching.", 0)
 end
 
 local pane_missing = "The selected Rex pane moved or closed. Refresh the picker."
@@ -47,60 +29,108 @@ local function check_view(view)
   end
   error("The selected Rex tab no longer exists. Refresh the picker.", 0)
 end
-if not opened then view = call("session.attach", { session_id = target.session_id }).view end
-check_view(view)
 
-local function prepared_client()
-  local id = target.prepared_client_id
-  if type(id) ~= "string" or not id:match("^client:.+") then return end
-  -- The picker already obtained this ID from the originating Mac. Check that
-  -- exact connection on the destination without fetching its action catalog.
+-- Bootstrap gets the server identity and this session's exact view in one RPC.
+-- Older servers can still provide the two pieces separately.
+local function check_destination()
+  local opened, err = rex.call("session.bootstrap", {
+    event_scope = "session", attach_session_ids = { target.session_id },
+  })
+  local status, view
+  if opened then
+    status = opened.server_status
+    for _, entry in ipairs(opened.attached_sessions or {}) do
+      if entry.view and entry.view.session_id == target.session_id then view = entry.view; break end
+    end
+  else
+    local reason = tostring(err)
+    if not reason:find("code=method_not_found", 1, true)
+        and not reason:find('unknown field "attach_session_ids"', 1, true) then
+      error(err, 0)
+    end
+    status = call("server.status", {})
+  end
+  if not status or status.host_id ~= target.host_id then
+    error("The Rex host changed. Refresh the picker before switching.", 0)
+  end
+  if not opened then view = call("session.attach", { session_id = target.session_id }).view end
+  check_view(view)
+end
+
+local checked, check_error = pcall(check_destination)
+if not checked then return { error = tostring(check_error), outcome = "none" } end
+
+local client_id = target.client_id
+if type(client_id) ~= "string" or not client_id:match("^client:.+") then
+  return { error = "The picker did not name this Mac's Rex connection.", outcome = "none" }
+end
+
+-- Only a session not yet known to be attached for this exact id is checked.
+-- Nothing is sent when the check fails; Rust then looks the id up again.
+local attached_checked = false
+if target.check_attached then
   local listed = rex.call("client.list", {kinds = {"app"}, session_id = target.session_id})
-  if type(listed) ~= "table" or type(listed.clients) ~= "table" then return end
-  local match
-  for _, client in ipairs(listed.clients) do
-    if type(client) ~= "table" then return end
-    if client.client_id == id then
-      if match then return end
+  local match, valid = nil, type(listed) == "table" and type(listed.clients) == "table"
+  for _, client in ipairs(valid and listed.clients or {}) do
+    if type(client) ~= "table" then valid = false; break end
+    if client.client_id == client_id then
+      if match then valid = false; break end
       match = client
     end
   end
-  if not match or match.connection_state == "lost" or type(match.info) ~= "table"
-      or match.info.kind ~= "app" or match.info.platform ~= "macos" or type(match.session_ids) ~= "table" then return end
-  for _, session_id in ipairs(match.session_ids) do
-    if session_id == target.session_id then return id end
+  local attached = false
+  if valid and match and match.connection_state ~= "lost" and type(match.info) == "table"
+      and match.info.kind == "app" and match.info.platform == "macos" and type(match.session_ids) == "table" then
+    for _, session_id in ipairs(match.session_ids) do
+      if session_id == target.session_id then attached = true; break end
+    end
   end
+  if not attached then
+    return { error = "This Mac's Rex connection has not opened the selected session.",
+             outcome = "none", not_attached = true }
+  end
+  attached_checked = true
 end
 
-local function identify_client()
-  -- The app identifies its destination connection without changing what it shows.
-  -- Allow 12 seconds for Apple Events and 5 for each local configuration call.
-  local identified, identify_error = rex.exec(target.identify, { timeout = 23 })
-  if not identified then error(identify_error, 0) end
-  if not identified.ok then
-    error(identified.stderr ~= "" and identified.stderr or "Could not identify the Rex app's connection.", 0)
-  end
-  local proof = rex.json.decode(identified.stdout)
-  if type(proof) ~= "table" or type(proof.client_id) ~= "string"
-      or not proof.client_id:match("^client:.+") then
-    error("The originating Rex app did not identify its connection to the selected session.", 0)
-  end
-  return proof.client_id
+local function reply(value)
+  if attached_checked then value.attached_checked = true end
+  return value
 end
 
 -- Select the session and tab in one client action. Rex can restore the tab's
 -- previous pane during selection, so apply exact pane focus after its reply.
-local prepared = prepared_client()
-local client_id = prepared or identify_client()
-local performed = call("client.perform", {
+-- The app takes about 5 s to answer for a session it cannot find (M-800).
+local performed, perform_error = rex.call("client.perform", {
   client_id = client_id, action = "session.select",
   args = { session_id = target.session_id, window_id = target.window_id },
-  origin = "cli", timeout_ms = 5000,
+  origin = "cli", timeout_ms = 7000,
 })
-if performed.performed_by ~= client_id then
-  error("The originating Rex app did not confirm the selected tab.", 0)
+if performed == nil then
+  local reason = tostring(perform_error)
+  -- Exact codes only: a substring test would read session_not_found as not_found.
+  local code = reason:match("code=([%w_]+)")
+  local failure = { error = reason, code = code, outcome = "unknown" }
+  if code == "not_found" then
+    -- No connected client has this id, unless the app answered itself.
+    failure.stale_client, failure.outcome = true, "none"
+  elseif code == "client_unavailable" then
+    -- Reconnecting, a full line, or gone while the request waited.
+    failure.stale_client = true
+  elseif code == "timeout" then
+    failure.error = "Rex did not confirm the switch in time: " .. reason
+  elseif code == "refused" or code == "not_supported" or code == "bad_request" then
+    failure.outcome = "none"
+  elseif code == "internal" and reason:find("SessionNotFoundOnServerError", 1, true) then
+    failure.outcome = "none"
+  end
+  return reply(failure)
 end
-local function focus()
+if type(performed) ~= "table" or performed.performed_by ~= client_id then
+  return reply({ error = "The originating Rex app did not confirm the selected tab.",
+                 outcome = "unknown", stale_client = true })
+end
+
+local function focus_selection()
   if target.block_id then
     local found, err = rex.call("target.resolve", {
       kinds = {"block"}, queries = {target.block_id},
@@ -124,6 +154,10 @@ local function focus()
   end
 end
 
-local ok, focus_error = pcall(focus)
-if not ok then error("The session opened, but Rex could not focus the selection: " .. tostring(focus_error), 0) end
-return { focused = true, prepared_client_used = prepared ~= nil }
+-- A later step can fail with not_found too; that never reads as a stale id.
+local focused, focus_error = pcall(focus_selection)
+if not focused then
+  return reply({ error = "The session opened, but Rex could not focus the selection: " .. tostring(focus_error),
+                 outcome = "switched" })
+end
+return reply({ focused = true })

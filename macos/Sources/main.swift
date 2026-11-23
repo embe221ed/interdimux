@@ -76,9 +76,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     private var remotePollRequest: Int?
     private var remoteResultsNeeded = false
     private var remoteResultsRequest: Int?
-    private var remoteFocusWork: DispatchWorkItem?
-    private var remoteFocusTargetID: String?
-    private var sentRemoteFocus: PickerItem?
+    // What happened after an earlier Enter's reply, shown by the opening that carries it.
+    private var openingNotice: String?
     private let remoteEmptyHint = "Checking remote hosts…"
     private let noMatchingHint = "Try another query or choose All fields."
     private let createHint = "↵ create session · keep typing to search"
@@ -277,6 +276,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         openingRequest = nil
         cancelOpeningSelection()
         openingFrameMS = nil
+        openingNotice = nil
         hasOpened = true
         queryDeferred = false
         dashboardVisible = showDashboard
@@ -511,7 +511,6 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         let receivedAt = ProcessInfo.processInfo.systemUptime
         let id = (message["id"] as? NSNumber)?.intValue ?? -1
         let type = message["type"] as? String ?? ""
-        if type == "remote_focus_prepared" || type == "remote_focus_cancelled" { return }
         defer { updateRemoteSessions() }
         if let prepared = previewPreparation, prepared.id == id {
             previewPreparation = nil
@@ -628,7 +627,10 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         let wasLoading = loading
         let wasOpening = openingRefresh
         let openingReply = openingRequest == id
-        if openingReply { openingRequest = nil }
+        if openingReply {
+            openingRequest = nil
+            if let notice = message["notice"] as? String, !notice.isEmpty { openingNotice = notice }
+        }
         let openingSelection = openingSelectionID
         let acceptOpening = acceptOpeningWhenReady
         let deferredPrevious = pendingRemotePrevious
@@ -731,10 +733,12 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         } else if let operation = targetRoute?.operation {
             status = "\(operation.capitalized) · choose a target · esc returns to dashboard"
         }
+        let notice = swapSource == nil && targetRoute == nil ? openingNotice : nil
+        if let notice { status = notice }
         if content.count.stringValue != count { content.count.stringValue = count }
         if content.status.stringValue != status { content.status.stringValue = status }
-        if content.status.toolTip != nil { content.status.toolTip = nil }
-        let statusColor = swapSource == nil ? Palette.secondary : Palette.accent
+        if content.status.toolTip != notice { content.status.toolTip = notice }
+        let statusColor = swapSource == nil && notice == nil ? Palette.secondary : Palette.accent
         if content.status.textColor !== statusColor { content.status.textColor = statusColor }
         if dashboardVisible {
             dashboard?.setLoading(false)
@@ -771,7 +775,6 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
                 accept()
             }
         }
-        updateRemoteFocusPreparation()
         scheduleProjectSearch(message, search: search, requestID: displayedRequest)
         if wasLoading {
             let elapsed = (ProcessInfo.processInfo.systemUptime - startedAt) * 1000
@@ -900,7 +903,6 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     private func stopRemoteUpdates() {
-        clearRemoteFocusPreparation()
         abandonNativeCatalog()
         remotePollWork?.cancel()
         remotePollWork = nil
@@ -910,52 +912,6 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         remotePollDelay = Self.firstRemotePollDelay
         extraOpeningRemotePolls = 0
         remoteResultsNeeded = false
-    }
-
-    private var remoteFocusCandidate: PickerItem? {
-        guard canUpdateRemoteSessions, targetRoute == nil, pendingRemotePrevious == nil,
-              panel.isVisible, content.table.isEnabled, !content.table.isHiddenOrHasHiddenAncestor,
-              let item = selectedItem, item.host != nil, !item.stale,
-              item.kind == "window" || item.kind == "pane" else { return nil }
-        return item
-    }
-
-    private func clearRemoteFocusPreparation(keepingFor candidate: PickerItem? = nil) {
-        remoteFocusWork?.cancel()
-        remoteFocusWork = nil
-        remoteFocusTargetID = nil
-        guard let sent = sentRemoteFocus else { return }
-        if let candidate, candidate.id == sent.id
-            || (candidate.host == sent.host && sent.sessionID != nil && candidate.sessionID == sent.sessionID) {
-            return
-        }
-        sentRemoteFocus = nil
-        if backend.isRunning {
-            backend.send("cancel_remote_focus", fields: ["target_id": sent.id])
-        }
-    }
-
-    private func updateRemoteFocusPreparation() {
-        let candidate = remoteFocusCandidate
-        guard candidate?.id != remoteFocusTargetID else { return }
-        clearRemoteFocusPreparation(keepingFor: candidate)
-        guard let candidate else { return }
-        remoteFocusTargetID = candidate.id
-        guard sentRemoteFocus?.id != candidate.id else { return }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.remoteFocusTargetID == candidate.id else { return }
-            self.remoteFocusWork = nil
-            let table = self.content.table
-            guard self.remoteFocusCandidate?.id == candidate.id,
-                  table.visibleRect.intersects(table.rect(ofRow: table.selectedRow)) else {
-                self.clearRemoteFocusPreparation()
-                return
-            }
-            self.backend.send("prepare_remote_focus", fields: ["target_id": candidate.id])
-            self.sentRemoteFocus = candidate
-        }
-        remoteFocusWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80), execute: work)
     }
 
     private func cancelProjectSearch() {
@@ -1027,7 +983,6 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         // Reset at dispatch, not only at receipt: A → B → A while requests
         // are pending must still choose the best result for the edited query.
         if displayedSearch != activeSearch {
-            clearRemoteFocusPreparation()
             displayedSearch = nil
         }
         guard !loading, activation == nil, actionRequest == nil, dashboardRequest == nil else { return }
@@ -1054,6 +1009,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     func controlTextDidChange(_ notification: Notification) {
+        // The opening's notice gives way to the hints for what is typed.
+        openingNotice = nil
         cancelProjectSearch()
         cancelOpeningSelection()
         displayedSearch = nil
@@ -1397,7 +1354,6 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     func setActionBusy(_ busy: Bool) {
-        if busy { clearRemoteFocusPreparation() }
         loading = busy
         content.search.isEnabled = !busy
         content.clear.isEnabled = !busy
@@ -1430,7 +1386,6 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
 
     func refresh() {
         guard activation == nil, actionRequest == nil, dashboardRequest == nil, !presentingDialog, !loading else { return }
-        clearRemoteFocusPreparation()
         pendingRemotePrevious = nil
         cancelProjectSearch()
         stopPreview()
@@ -1498,9 +1453,6 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         // Let Rex cover the picker when it opens the selected session or tab.
         if items[row].host != nil { panel.level = .normal }
         let resident = items[row].host != nil && items[row].kind == "session"
-        // Enter takes over a proof for this session, even if its new row has not settled yet.
-        clearRemoteFocusPreparation(keepingFor: remoteFocusCandidate)
-        sentRemoteFocus = nil
         var fields: [String: Any] = ["target_id": items[row].id]
         if resident { fields["native_reveal"] = true }
         activation = backend.send("activate", fields: fields)
@@ -1626,7 +1578,6 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     func tableViewSelectionDidChange(_ notification: Notification) {
         recordSelection(content.table.selectedRow)
         updatePreviewSelection()
-        updateRemoteFocusPreparation()
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { items.count }

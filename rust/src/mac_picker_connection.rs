@@ -2,7 +2,7 @@
 //! The script waits on stdin after publishing its layout. Only an explicit
 //! activation writes that pipe. A bounded lifetime also releases session subscriptions.
 
-use super::{command, Host, LayoutJob, FOCUS_REMOTE, FOCUS_TIMEOUT, LAYOUTS, OUTPUT_LIMIT};
+use super::{command_with, Host, LayoutJob, FOCUS_CLI_TIMEOUT, FOCUS_REMOTE, LAYOUTS, OUTPUT_LIMIT};
 use crate::dirs::BoundedCommand;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -51,22 +51,21 @@ fn script() -> &'static str {
     static SCRIPT: OnceLock<String> = OnceLock::new();
     SCRIPT.get_or_init(|| {
         format!(
-        "local function layout()\n{LAYOUTS}\nend\nlocal function focus()\n{FOCUS_REMOTE}\nend\n{}",
+        "local function layout()\n{LAYOUTS}\nend\nlocal function focus(target, conn)\n{FOCUS_REMOTE}\nend\n{}",
         include_str!("rex_remote_connection.lua")
     )
     })
 }
 
+/// A success and a classified failure are both data. Only a transport failure
+/// or a malformed line is an error.
 fn confirm_focus(line: std::io::Result<Vec<u8>>) -> Result<Value, String> {
     let line = line.map_err(|error| error.to_string())?;
     let reply: Value = serde_json::from_slice(&line).map_err(|error| error.to_string())?;
-    if reply["focused"] == true {
+    if reply.is_object() {
         Ok(reply)
     } else {
-        Err(reply["error"]
-            .as_str()
-            .unwrap_or("Rex did not confirm the requested focus.")
-            .to_owned())
+        Err("Rex did not confirm the requested focus.".into())
     }
 }
 
@@ -98,7 +97,8 @@ impl Connections {
         });
         drop(slots);
 
-        let mut cli = command(binary, Some(job.endpoint()));
+        // This connection also carries focus commits, which wait for the Mac app.
+        let mut cli = command_with(binary, Some(job.endpoint()), FOCUS_CLI_TIMEOUT);
         cli.args(["do", "-e", script(), "--args", args]);
         let mut process = match BoundedCommand::interactive(cli, deadline, OUTPUT_LIMIT) {
             Ok(child) => child,
@@ -127,7 +127,8 @@ impl Connections {
                         let result = process
                             .exchange_line(commit.args.as_bytes(), commit.deadline, || false)
                             .map(confirm_focus);
-                        let confirmed = matches!(&result, Some(Ok(_)));
+                        // Any failure still ends the slot.
+                        let confirmed = matches!(&result, Some(Ok(reply)) if reply["focused"] == true);
                         if commit.reply.send(result).is_err() || !confirmed || remaining.is_zero() {
                             break;
                         }
@@ -144,6 +145,7 @@ impl Connections {
         host_id: &str,
         endpoint: &str,
         args: &str,
+        deadline: Instant,
     ) -> Option<Result<Value, String>> {
         if args.len() >= MAX_COMMAND {
             return None;
@@ -161,18 +163,17 @@ impl Connections {
         })?;
         let sender = slot.sender.clone();
         drop(slots);
-        let timeout = FOCUS_TIMEOUT;
         let (reply, receive) = mpsc::channel();
         sender
             .send(Commit {
                 args: format!("{args}\n"),
-                deadline: Instant::now() + timeout,
+                deadline,
                 reply,
             })
             .ok()?;
         // An input write that failed before sending any bytes permits a cold
         // retry. Loss of a reply after submission never replays a GUI action.
-        receive.recv_timeout(timeout).unwrap_or_else(|_| {
+        receive.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap_or_else(|_| {
             Some(Err(
                 "The Rex connection ended before confirming the switch. Refresh the picker.".into(),
             ))
@@ -211,6 +212,7 @@ mod tests {
             r#"#!/bin/sh
 root=${0%/*}
 printf '%s\n' "$$" >> "$root/children"
+printf '%s\n' "$3" >> "$root/timeouts"
 if [ "$4" = "--server=legacy" ]; then
     printf '%s\n' '{"host_id":"physical","layouts":{"session:one":[]}}'
     exit 0
@@ -219,7 +221,11 @@ printf '%s\n' '{"host_id":"physical","layouts":{"session:one":[]},"imux_focus_co
 while IFS= read -r action; do
     printf '%s %s\n' "$$" "$action" >> "$root/actions"
     [ "$action" != "lose-reply" ] || exit 1
-    printf '%s\n' '{"focused":true}'
+    if [ "$action" = "not-attached" ]; then
+        printf '%s\n' '{"error":"x","outcome":"none","not_attached":true}'
+    else
+        printf '%s\n' '{"focused":true}'
+    fi
 done
 "#,
         )
@@ -241,7 +247,7 @@ done
         };
         assert!(load(&legacy).unwrap().is_ok());
         assert!(pool
-            .activate(&cli, &legacy.host, "physical", "legacy", "incorrect")
+            .activate(&cli, &legacy.host, "physical", "legacy", "incorrect", Instant::now() + REFRESH_TIMEOUT)
             .is_none());
         assert!(load(&first).unwrap().is_ok());
         assert!(load(&first).is_none());
@@ -250,7 +256,7 @@ done
         assert!(!dir.join("actions").exists());
 
         let activate = |host: &Host, physical: &str, args: &str| {
-            pool.activate(&cli, host, physical, "one", args)
+            pool.activate(&cli, host, physical, "one", args, Instant::now() + REFRESH_TIMEOUT)
         };
         let mut replaced = first.host.clone();
         replaced.endpoints.push("replacement".into());
@@ -268,13 +274,28 @@ done
         assert!(activate(&first.host, "physical", "lose-reply")
             .unwrap()
             .is_err());
+        // A classified failure is the script's answer, returned as data, and it
+        // ends the slot: the next commit goes to the one-shot CLI (None).
+        let on_second = |args: &str| {
+            pool.activate(&cli, &second.host, "physical", "two", args, Instant::now() + REFRESH_TIMEOUT)
+        };
+        let failure = on_second("not-attached").unwrap().unwrap();
+        assert_eq!((failure["not_attached"].as_bool(), failure["outcome"].as_str()), (Some(true), Some("none")));
+        let ended = Instant::now() + Duration::from_secs(3);
+        while pool.0.lock().unwrap().iter().any(|s| s.job.endpoint() == "two" && s.ready.strong_count() > 0) {
+            assert!(Instant::now() < ended, "a failed commit kept its connection");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(on_second("tab").is_none());
         let children = fs::read_to_string(dir.join("children")).unwrap();
         let pids: Vec<_> = children.lines().collect();
         assert_eq!(pids.len(), 3);
         assert_eq!(
             fs::read_to_string(dir.join("actions")).unwrap(),
-            format!("{0} tab\n{0} pane\n{0} lose-reply\n", pids[1])
+            format!("{0} tab\n{0} pane\n{0} lose-reply\n{1} not-attached\n", pids[1], pids[2])
         );
+        // Kept connections carry focus commits, so they get the longer CLI timeout.
+        assert_eq!(fs::read_to_string(dir.join("timeouts")).unwrap(), "--timeout=10s\n".repeat(3));
         drop(pool);
         // Closing a picker must reap even the untouched second connection.
         extern "C" {

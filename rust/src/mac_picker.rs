@@ -506,7 +506,6 @@ impl Picker {
         // A failed reopen must not leave activation pointed at the previous
         // app client, even if its old rows remain visible in the frontend.
         self.opened = false;
-        self.remote_catalog.invalidate_focus();
         self.preview_connection = rex::PreviewConnection::Closed;
         self.context = None;
         self.local_app = None;
@@ -576,6 +575,8 @@ impl Picker {
             self.local_app = clients["clients"].as_array().and_then(|clients| {
                 clients.iter().find(|client| client["client_id"] == context.client_id)
             }).and_then(remote::LocalApp::from_client);
+            // Client ids survive reopening, but only for this app and home client.
+            self.remote_catalog.retain_clients(self.local_app.as_ref(), &context);
             self.local_host_id = host_id;
             self.refresh_remote_catalog(false);
             let mut rows = snapshot_rows_timed(&snapshot, &mut self.open_timing_ms);
@@ -600,6 +601,7 @@ impl Picker {
             }
             self.context = Some(context);
             self.update_terminal_tools();
+            self.prefill_clients();
         }
         self.opened = true;
         self.open_timing_ms["total"] = json!(millis(started));
@@ -657,13 +659,33 @@ impl Picker {
     }
 
     fn refresh_remote_catalog(&mut self, explicit: bool) {
-        if explicit { self.remote_catalog.invalidate_focus(); }
+        // Proven client ids survive Cmd+R; a changed forward or app replaces them.
         if self.include_remote {
             self.remote_catalog.poll();
             self.resolve_visits();
             self.remote_catalog.refresh(self.local_host_id.clone(), self.local_app.as_ref(), explicit,
                                         self.native_catalog);
         }
+    }
+
+    /// Have this Mac's client id ready for each host whose inventory just answered.
+    fn prefill_clients(&mut self) {
+        let (true, Some(app), Some(context)) = (self.include_remote, &self.local_app, &self.context) else {
+            return;
+        };
+        let catalog = &mut self.remote_catalog;
+        let origin = self.remote_origin.as_ref().and_then(|origin| {
+            let host_id = origin.host_id.clone()
+                .or_else(|| catalog.origin_session(&origin.host, &origin.session_id).map(|s| s.host_id.clone()))?;
+            Some(remote::session_row_id(&host_id, &origin.session_id))
+        });
+        let recent: Vec<&str> = self.visits.get(&context.client_id).into_iter().flatten()
+            .filter_map(|visit| match visit {
+                SessionVisit::Row(id) if id.starts_with("remote:") => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        catalog.prefill_clients(app, context, origin.as_deref(), &recent);
     }
 
     fn observe_visit(&mut self, client_id: &str, visit: SessionVisit) {
@@ -745,6 +767,8 @@ impl Picker {
         let awaiting_previous = self.query.is_empty() && self.previous_visit().1;
         // Drain authoritative server replies before accepting a speculative app list.
         let mut catalog_changed = self.remote_catalog.poll();
+        // Before the early returns: a quick reopen with no catalog change still prefills.
+        self.prefill_clients();
         if let Some((token, records)) = native_reply.filter(|_| self.native_catalog) {
             catalog_changed |= self.remote_catalog.accept_catalog(token, records, self.local_app.as_ref(),
                                                                    self.local_host_id.as_deref());
@@ -1067,6 +1091,12 @@ impl Picker {
                 response["native_catalog"] = offer;
             }
         }
+        // What happened after an earlier Enter's reply, shown once by this opening.
+        if self.opened && request["type"] == "open" && response["type"] == "results" {
+            if let Some(notice) = self.remote_catalog.take_notice() {
+                response["notice"] = json!(notice);
+            }
+        }
         response
     }
 
@@ -1157,23 +1187,28 @@ impl Picker {
             self.pending_create = None;
         }
         match operation {
-            "cancel_remote_focus" => {
-                if let Some(target_id) = request["target_id"].as_str() {
-                    self.remote_catalog.cancel_focus(target_id);
-                }
-                Ok(json!({"id":id,"type":"remote_focus_cancelled"}))
-            }
+            // Benchmark-only hooks. The picker fills client ids at open and poll and
+            // never cancels them; the benchmark's older UI emulation still sends both.
+            "cancel_remote_focus" => Ok(json!({"id":id,"type":"remote_focus_cancelled"})),
             "prepare_remote_focus" => {
                 let row = request["target_id"].as_str().and_then(|key| self.by_id.get(key))
                     .map(|&index| &self.rows[index]);
+                let mut response = json!({"id":id,"type":"remote_focus_prepared"});
+                let mut state = ("none", None);
                 if let (Some(row), Some(app), Some(context)) = (row, &self.local_app, &self.context) {
-                    if self.include_remote && !row.remote_stale && matches!(row.kind.as_str(), "window" | "pane") {
-                        if let Some(session) = &row.remote_session {
-                            self.remote_catalog.prepare_focus(&row.id, session, app, context);
+                    if let Some(session) = row.remote_session.as_ref().filter(|_| self.include_remote && !row.remote_stale) {
+                        // Host-level: ensure this row's host. `fresh` forgets its id first.
+                        self.remote_catalog.ensure_for_row(session, app, context, request["fresh"] == true);
+                        if request["wait"] == true {
+                            state = self.remote_catalog.wait_client(session, app, context);
                         }
                     }
                 }
-                Ok(json!({"id":id,"type":"remote_focus_prepared"}))
+                if request["wait"] == true {
+                    response["client_state"] = json!(state.0);
+                    response["lookup_ms"] = json!(state.1);
+                }
+                Ok(response)
             }
             "remote_update" | "native_catalog" => {
                 let reply = if operation == "native_catalog" {
@@ -1440,9 +1475,12 @@ impl Picker {
                         self.pending_remote_reveal = Some((id, session.clone()));
                         return Ok(response);
                     }
-                    if let Some(used) = remote::activate(session, window_id.as_deref(), block_id.as_deref(),
-                            self.local_app.as_ref(), context, &mut self.remote_catalog)? {
-                        response["prepared_client_used"] = json!(used);
+                    match remote::activate(session, window_id.as_deref(), block_id.as_deref(), &row.title,
+                            self.local_app.as_ref(), context, &mut self.remote_catalog) {
+                        Ok(Value::Object(fields)) => response.as_object_mut().unwrap().extend(fields),
+                        Ok(_) => {}
+                        // No visit is recorded: the Mac stayed, or may have switched.
+                        Err(failure) => return Ok(failure.reply(id)),
                     }
                     session.row_id()
                 } else {
