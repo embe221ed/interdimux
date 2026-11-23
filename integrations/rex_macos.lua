@@ -21,6 +21,9 @@ local rex_context_env = {
   REX_CLIENT = false, REX_SESSION = false, REX_WINDOW = false, REX_BLOCK = false, REX_SERVER = false,
 }
 
+-- The bundle files every trigger needs; feature markers are checked after these.
+local bundle_files = { "MacOS/InterdimuxPicker", "Helpers/imux", "Resources/build-stamp" }
+
 local function rex_binary(options)
   local explicit = options.rex_binary or os.getenv("INTERDIMUX_REX_BIN")
   if explicit and explicit ~= "" then return explicit end
@@ -127,7 +130,7 @@ function M.setup(options)
     -- Services can deliver its URL directly, without two Python startups,
     -- another client-list CLI, or a source-tree walk on every keypress.
     -- open.sh --check-build remains the explicit development staleness audit.
-    for _, file in ipairs({ "MacOS/InterdimuxPicker", "Helpers/imux", "Resources/build-stamp" }) do
+    for _, file in ipairs(bundle_files) do
       if not readable(app .. "/Contents/" .. file) then
         error("Build the native picker first: " .. root .. "/macos/build.sh", 0)
       end
@@ -216,6 +219,24 @@ function M.setup(options)
   register_lookup("interdimux_macos_prepare_remote_client", "Prepare Remote Picker Connection")
   rex.bind(options.key or "ctrl+b>f", "interdimux_macos")
   rex.bind(options.dashboard_key or "ctrl+b>g", "interdimux_macos_dashboard")
+
+  -- Prewarm (M-809): start the picker hidden at configuration load, so the
+  -- first press finds it running with cached rows. A running picker treats
+  -- this as a no-op. `-g` keeps focus where it is and `--prewarm` keeps the
+  -- panel hidden; `-j` is left out, since a hidden app may keep its panel
+  -- hidden later. `rex config check` and reload run it too. Only a bundle with
+  -- the `prewarm` marker understands it; `prewarm = false` opts out. Nothing
+  -- here may keep the actions and bindings above from loading.
+  if options.prewarm ~= false then
+    pcall(function()
+      for _, file in ipairs(bundle_files) do
+        if not readable(app .. "/Contents/" .. file) then return end
+      end
+      if not readable(app .. "/Contents/Resources/prewarm") then return end
+      rex.exec.start({ "/usr/bin/open", "-g", "-a", app, "interdimux-picker://prewarm", "--args", "--prewarm" },
+        { detach = true, stdout = false, stderr = false, env = rex_context_env })
+    end)
+  end
 end
 
 return M

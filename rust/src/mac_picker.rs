@@ -1152,6 +1152,12 @@ impl Picker {
             self.first_open = false;
             self.open_timing_ms["helper_first_open"] = json!(first_open);
             let mut response = self.results(id, started)?;
+            // The local app this open chose. The config-load prewarm (M-809)
+            // sends no client, so the app learns which client its cached rows
+            // belong to. Fixture opens have no context, so their replies are unchanged.
+            if let Some(context) = &self.context {
+                response["client_id"] = json!(context.client_id);
+            }
             // Covers results building too, unlike `open` (M-802, M-728).
             let total = json!(millis(started));
             self.open_timing_ms["total"] = total.clone();

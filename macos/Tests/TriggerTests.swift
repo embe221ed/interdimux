@@ -245,10 +245,18 @@ struct TriggerTests {
                   "Unknown keys, empty values and hostile telemetry must be dropped, not refuse the trigger")
 
         for rejected in ["https://open?client_id=app", "interdimux://open?client_id=app", "interdimux-picker://quit",
-                         "interdimux-picker://prewarm", "interdimux-picker://OPEN?client_id=app", "interdimux-picker:open",
+                         "interdimux-picker://PREWARM", "interdimux-picker://OPEN?client_id=app", "interdimux-picker:open",
                          "", "not a url"] {
             try check(previousParse(rejected) == nil && PickerTrigger.parse(rejected, transport: .socket) == nil,
                       "Must be rejected by both parsers: \(rejected.debugDescription)")
+        }
+        // M-809: the config-load prewarm is a host of its own on both transports.
+        // The old parser rejected it, so an older picker ignores it.
+        for transport in [PickerTrigger.Transport.appleEvent, .socket] {
+            let prewarm = PickerTrigger.parse("interdimux-picker://prewarm", transport: transport)
+            try check(previousParse("interdimux-picker://prewarm") == nil && prewarm?.host == .prewarm
+                      && prewarm?.context == [:] && prewarm?.telemetry == PickerTriggerTelemetry() && prewarm?.transport == transport,
+                      "The prewarm trigger must parse on every transport: \(String(describing: prewarm))")
         }
         let prefix = "interdimux-picker://open?client_id=app&pad="
         let atLimit = prefix + String(repeating: "x", count: PickerTrigger.limit - prefix.utf8.count)
@@ -452,8 +460,14 @@ struct TriggerTests {
         try check((0.2...0.6).contains(result.closedAfter ?? -1),
                   "A dripping writer must be closed at about 250 ms, not \(String(describing: result.closedAfter))")
 
+        // A prewarm line is delivered like any trigger; the controller decides.
+        result = Client.line(own, "interdimux-picker://prewarm")
+        try check(reply(result) == "ok\n" && deliveries.triggers.count == 1 && deliveries.triggers[0].trigger.host == .prewarm,
+                  "A prewarm line must be acked and delivered")
+        deliveries.triggers.removeAll()
+
         // An invalid line is answered no and never delivered.
-        for invalid in ["https://example.com/", "interdimux-picker://quit", "interdimux-picker://prewarm?client_id=a"] {
+        for invalid in ["https://example.com/", "interdimux-picker://quit", "interdimux-picker://PREWARM?client_id=a"] {
             result = Client.line(own, invalid)
             try check(reply(result) == "no\n" && deliveries.triggers.isEmpty, "An invalid line must be answered no: \(invalid)")
         }

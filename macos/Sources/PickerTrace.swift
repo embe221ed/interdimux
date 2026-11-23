@@ -100,7 +100,7 @@ final class KeyAgeReader {
 }
 
 /// The picker's one trace file, shared by every picker process and event kind
-/// (`open` here; `prewarm`, `row_fade` and `switch` later). Each record is a
+/// (`open`, `prewarm` and `switch`; `row_fade` later). Each record is a
 /// single `write(2)` of a whole line on a freshly opened O_APPEND descriptor,
 /// so a record always lands in the current file even after another process
 /// rotated it. Past 4 MiB the file becomes `picker-trace.1.jsonl` under a lock.
@@ -345,6 +345,9 @@ final class PickerOpenTracer {
     /// Tests only: every signpost this tracer emits ("event Trigger",
     /// "begin Handler", "end Handler", ...) with its signpost id.
     var signpostObserver: ((_ signpost: String, _ id: UInt64) -> Void)?
+    /// Set by a prewarm (M-809) before any trigger: the first open is then
+    /// `prewarmed`, not `cold`. Its own `cached_rows` says whether rows were ready.
+    var prewarmed = false
     private let enabled: () -> Bool
     private let signposter = OSSignposter(subsystem: "dev.interdimux.picker", category: "open")
     private var current: PickerOpenTrace?
@@ -403,7 +406,7 @@ final class PickerOpenTracer {
         let wall = Date(timeIntervalSinceNow: handlerAt - start)
         record.values = [
             "v": 1, "event": "open", "t": Self.timestamp(wall), "surface": surface, "transport": transport,
-            "process_state": triggers == 0 ? "cold" : "warm", "long_idle": (idle ?? 0) >= 3600,
+            "process_state": triggers > 0 ? "warm" : prewarmed ? "prewarmed" : "cold", "long_idle": (idle ?? 0) >= 3600,
         ]
         record.values["build"] = build
         record.values["origin"] = telemetry.origin
@@ -426,6 +429,25 @@ final class PickerOpenTracer {
             record.awaitingKeyRead = false
             self.flushIfReady(record)
         }
+    }
+
+    static let prewarmKeys = ["v", "event", "t", "build", "process_age_ms", "outcome", "ok", "row_count", "collect_ms"]
+    /// `rows`: cached rows are ready for the first press; `error`: the helper
+    /// could not collect (no local Rex app yet, several apps, Rex down), so the
+    /// first press collects; `abandoned`: a press came before the reply.
+    static let prewarmOutcomes: Set<String> = ["rows", "error", "abandoned"]
+
+    /// The prewarm's one record (M-809), written when it ends. `startedAt` is
+    /// when it began; `collect_ms` runs from the request to the reply.
+    func prewarmFinished(startedAt: Date, processAgeMS: Double?, outcome: String, rowCount: Int?, collectMS: Double?) {
+        guard enabled() else { return }
+        let outcome = Self.prewarmOutcomes.contains(outcome) ? outcome : "error"
+        let values: [String: Any?] = [
+            "v": 1, "event": "prewarm", "t": Self.timestamp(startedAt), "build": build,
+            "process_age_ms": processAgeMS.map { Self.round($0, 1) }, "outcome": outcome, "ok": outcome == "rows",
+            "row_count": rowCount, "collect_ms": collectMS.map { Self.round($0) },
+        ]
+        log.append(Self.prewarmKeys.map { ($0, values[$0] ?? nil) })
     }
 
     /// The opening request was handed to the helper.

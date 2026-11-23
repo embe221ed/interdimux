@@ -3,6 +3,19 @@ set -euo pipefail
 
 macos_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 root=$(cd -- "$macos_dir/.." && pwd)
+# A picker running from this bundle is restarted after the swap (M-809) unless
+# --no-restart or INTERDIMUX_NO_RESTART=1. restart.sh selects only this exact
+# bundle's resident picker, never one from another path or an automation run.
+restart=1
+for argument in "$@"; do
+  case $argument in
+    --no-restart) restart=0 ;;
+    *) echo 'usage: build.sh [--no-restart]' >&2; exit 2 ;;
+  esac
+done
+if [[ ${INTERDIMUX_NO_RESTART:-} == 1 ]]; then restart=0; fi
+# build.sh copied on its own (tests/test_cargo_artifacts.py) has no restart.sh.
+if [[ ! -f $macos_dir/restart.sh ]]; then restart=0; fi
 if [[ $(uname -s) != Darwin ]]; then
   echo 'The native picker requires macOS 13 or later.' >&2
   exit 1
@@ -67,8 +80,21 @@ date -u +%Y%m%dT%H%M%SZ > "$bundle/Contents/Resources/build-stamp"
 # trigger socket and its helper has `imux macos-poke`. Older bundles lack it,
 # so the action keeps starting `open` for them.
 touch "$bundle/Contents/Resources/socket-trigger"
+# Feature marker for the Rex integration's config-load prewarm (M-809): this
+# picker accepts interdimux-picker://prewarm and --prewarm and stays hidden.
+# Older bundles lack it, so loading the configuration never shows them.
+touch "$bundle/Contents/Resources/prewarm"
 
+# Find this bundle's resident picker before the swap. A picker launched from
+# the new bundle in between is then not a candidate, so it is not stopped.
+residents=
+if ((restart)); then residents=$(bash "$macos_dir/restart.sh" find "$app") || residents=; fi
 # Only replace the generated bundle after both compilers have succeeded.
 if [[ -e "$app" ]]; then mv "$app" "$stage/previous.app"; fi
 mv "$bundle" "$app"
 printf 'Built %s\n' "$app"
+# The running picker keeps the old build until it restarts: stop it and
+# prewarm the new one, so the next press runs the new build, warm.
+if [[ -n $residents ]] && ! bash "$macos_dir/restart.sh" stop "$app" <<<"$residents"; then
+  echo 'Could not restart the running picker; choose Quit in its Actions menu (Cmd+K).' >&2
+fi

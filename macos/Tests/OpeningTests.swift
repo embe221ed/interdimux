@@ -9,6 +9,11 @@ private func check(_ condition: @autoclosure () -> Bool, _ message: String) thro
     if !condition() { throw TestFailure(description: message) }
 }
 
+/// test_opening.py rewrites every `panel.makeKeyAndOrderFront(nil)` in the
+/// controller to an orderOut that counts here, so "nothing asked to show the
+/// panel" is checkable: orderOut alone makes `!panel.isVisible` trivially true.
+var testPanelPresentations = 0
+
 /// The only way a test orders a panel in: at alpha 0, far off every screen,
 /// made opaque (when asked) only once AppKit has kept the frame there. open()
 /// and dismiss() move the panel and restore its alpha, so tests order it out
@@ -260,6 +265,7 @@ struct OpeningTests {
         NSApp.finishLaunching()
         try openTrace()
         try socketTriggers()
+        try prewarmChecks()
         try previewHandoff()
         try lazyProjectSearch()
         try remoteSessions()
@@ -627,6 +633,354 @@ struct OpeningTests {
                       "\(theme.name): confirmation theme refresh disturbed picker state")
         }
         print("Opening checks passed: lazy project search, unchanged cached frame across shuffled catalogs, previous-session selection, deferred Enter, navigation/typing and controller/sheet themes")
+    }
+
+    /// M-809: the config-load prewarm warms the process hidden, fills the opening
+    /// cache from one local collection and builds row views offscreen. Cmd+Q
+    /// hides; only Quit in the Actions menu and SIGTERM end the process.
+    private static func prewarmChecks() throws {
+        var template = Array("/tmp/imux-prewarm-XXXXXX".utf8CString)
+        guard let made = mkdtemp(&template) else { throw TestFailure(description: "Cannot create a trace directory") }
+        let root = URL(fileURLWithPath: String(cString: made), isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var pickers: [PickerApplication] = []
+        defer { for picker in pickers { picker.panel.orderOut(nil); picker.panel.close() } }
+        let screens = ScreenGuard()
+        var activations = 0
+        func makePicker(_ name: String) -> PickerApplication {
+            let picker = PickerApplication()
+            picker.settings.traceEnabled = { true }
+            picker.trace.log = PickerTraceLog(directory: root.appendingPathComponent(name))
+            picker.trace.keyAge = KeyAgeReader(warm: true) { 0.5 }
+            picker.trace.processAgeMS = { 1234.5 }
+            picker.frontmostApplication = { nil }
+            picker.activateOrigin = { _ in activations += 1 }
+            picker.setupPanel()
+            picker.panel.isReleasedWhenClosed = false
+            screens.watch(picker.panel, name)
+            pickers.append(picker)
+            return picker
+        }
+        func records(_ picker: PickerApplication, _ count: Int) -> [[String: Any]] {
+            var parsed: [[String: Any]] = []
+            let end = Date().addingTimeInterval(3)
+            repeat {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+                picker.trace.log.drain()
+                let text = (try? String(contentsOf: picker.trace.log.currentFile, encoding: .utf8)) ?? ""
+                parsed = text.split(separator: "\n").map { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] ?? [:] }
+            } while parsed.count < count && Date() < end
+            return parsed
+        }
+        func raw(_ picker: PickerApplication) -> String {
+            picker.trace.log.drain()
+            return (try? String(contentsOf: picker.trace.log.currentFile, encoding: .utf8)) ?? ""
+        }
+        let rows: [[String: Any]] = [
+            ["id": "session:a", "kind": "session", "title": "Alpha secret"],
+            ["id": "session:a/tab", "kind": "window", "title": "Alpha tab", "parent_id": "session:a", "path": "/Users/secret/alpha"],
+            ["id": "session:b", "kind": "session", "title": "Beta"],
+            ["id": "session:b/tab", "kind": "window", "title": "Beta tab", "parent_id": "session:b"],
+        ]
+        let ids = rows.map { $0["id"] as? String ?? "" }
+        func results(_ id: Int, clientID: String? = nil) -> [String: Any] {
+            var message: [String: Any] = ["id": id, "type": "results", "query": "", "scope": "all", "search_field": "all",
+                                          "action_filter": "", "preferred_id": "session:b", "matched": rows.count,
+                                          "total": rows.count, "shown_matches": rows.count, "rows": rows,
+                                          "dashboard": ["sessions": 2, "tabs": 2]]
+            if let clientID { message["client_id"] = clientID }
+            return message
+        }
+        func opens(_ picker: PickerApplication) -> [[String: Any]] {
+            picker.backend.requests.filter { $0.type == "open" }.map(\.fields)
+        }
+        func prewarmEvent() -> NSAppleEventDescriptor {
+            let event = NSAppleEventDescriptor(eventClass: AEEventClass(kInternetEventClass), eventID: AEEventID(kAEGetURL),
+                                               targetDescriptor: nil, returnID: AEReturnID(kAutoGenerateReturnID),
+                                               transactionID: AETransactionID(kAnyTransactionID))
+            event.setParam(NSAppleEventDescriptor(string: "interdimux-picker://prewarm"), forKeyword: keyDirectObject)
+            return event
+        }
+        let press = "interdimux-picker://open?client_id=client%3Achosen&session_id=session%3Aa&origin=key&press=ab-1"
+        guard let pressed = PickerTrigger.parse(press, transport: .socket),
+              let prewarmLine = PickerTrigger.parse("interdimux-picker://prewarm", transport: .socket) else {
+            throw TestFailure(description: "Unparsed trigger")
+        }
+
+        // Only a --prewarm launch skips the launch timer; Finder and `open -a` keep it.
+        let executable = "/Applications/Interdimux Picker.app/Contents/MacOS/InterdimuxPicker"
+        try check(PickerLaunch.prewarms([executable, "--prewarm"]) && !PickerLaunch.prewarms([executable])
+                  && !PickerLaunch.prewarms([executable, "--dashboard"])
+                  && !PickerLaunch.prewarms([executable, "--prewarm", "--benchmark-open-output", "/tmp/x.json"]),
+                  "Only a non-automated --prewarm launch may skip the launch timer")
+        var presented = testPanelPresentations
+        let finder = makePicker("finder")
+        finder.launchTimerFired(dashboard: false)
+        try check(opens(finder).count == 1 && testPanelPresentations == presented + 1,
+                  "A launch without --prewarm must still open the picker from its timer")
+        // The launch decision itself: any other launch (Finder, `open -a`,
+        // --dashboard) schedules the 0.15 s timer, which opens its surface...
+        for (arguments, dashboard) in [([executable], false), ([executable, "--dashboard"], true)] {
+            let launched = makePicker("launch-\(dashboard)")
+            var scheduled: [(delay: TimeInterval, work: () -> Void)] = []
+            launched.beginLaunch(arguments: arguments) { scheduled.append(($0, $1)) }
+            try check(scheduled.count == 1 && scheduled[0].delay == 0.15 && launched.backend.requests.isEmpty,
+                      "A launch without --prewarm must schedule the launch timer and send nothing yet: \(arguments)")
+            presented = testPanelPresentations
+            scheduled[0].work()
+            try check(opens(launched).count == 1 && opens(launched)[0]["preview_only"] == nil
+                      && testPanelPresentations == presented + 1 && launched.dashboardVisible == dashboard,
+                      "The launch timer must open the requested surface: \(arguments)")
+        }
+        // ...while a --prewarm launch prewarms at once and schedules nothing,
+        // so a URL arriving after 0.15 s can never find the panel shown.
+        let launchedHidden = makePicker("launch-prewarm")
+        var hiddenScheduled = 0
+        presented = testPanelPresentations
+        launchedHidden.beginLaunch(arguments: [executable, "--prewarm"]) { _, _ in hiddenScheduled += 1 }
+        try check(hiddenScheduled == 0 && opens(launchedHidden).count == 1
+                  && opens(launchedHidden)[0]["preview_only"] as? Bool == true && launchedHidden.prewarmRequest != nil
+                  && testPanelPresentations == presented, "A --prewarm launch must prewarm at once and schedule no timer")
+        // A benchmark, capture or fixture run opens only from its launch timer:
+        // a prewarm reaching it by call, socket line or URL changes nothing.
+        let automated = makePicker("automated")
+        automated.launchArguments = [executable, "--benchmark-open-output", "/tmp/x.json"]
+        var automatedTimer: [() -> Void] = []
+        automated.beginLaunch(arguments: automated.launchArguments + ["--prewarm"]) { automatedTimer.append($1) }
+        automated.prewarm()
+        automated.handle(prewarmLine)
+        automated.openURL(prewarmEvent(), withReplyEvent: NSAppleEventDescriptor.null())
+        try check(automated.backend.requests.isEmpty && automated.prewarmRequest == nil && !automated.prewarmed
+                  && !automated.hasOpened && !automated.trace.prewarmed && automatedTimer.count == 1,
+                  "An automation run took a prewarm: \(automated.backend.requests)")
+        presented = testPanelPresentations
+        automatedTimer[0]()
+        try check(opens(automated).count == 1 && opens(automated)[0]["preview_only"] == nil
+                  && testPanelPresentations == presented + 1,
+                  "An automation run that received a prewarm must still open from its launch timer")
+
+        // prewarm(): one `open` with an empty context and preview_only, nothing shown, nothing armed.
+        let warm = makePicker("warm")
+        presented = testPanelPresentations
+        warm.prewarm()
+        let first = opens(warm)
+        try check(warm.backend.requests.count == 1 && first.count == 1 && first[0].count == 2
+                  && (first[0]["context"] as? [String: String]) == [:] && first[0]["preview_only"] as? Bool == true,
+                  "prewarm() must send exactly one open with an empty context and preview_only: \(warm.backend.requests)")
+        try check(testPanelPresentations == presented && !warm.panel.isVisible && warm.dashboard != nil
+                  && warm.themeTimer == nil && warm.remotePollWork == nil && warm.projectSearchWork == nil
+                  && warm.previewWork == nil && !warm.projectSearchVisible && warm.prewarmRequest == warm.backend.serial,
+                  "prewarm() presented the panel, armed a timer or started project search")
+        // A repeated prewarm, by call, socket line or URL, and the launch timer are no-ops.
+        warm.prewarm()
+        warm.handle(prewarmLine)
+        warm.openURL(prewarmEvent(), withReplyEvent: NSAppleEventDescriptor.null())
+        warm.launchTimerFired(dashboard: false)
+        try check(warm.backend.requests.count == 1 && testPanelPresentations == presented,
+                  "A second prewarm or the launch timer sent or showed something")
+
+        // The reply fills the cache and builds row views offscreen, before any open().
+        let statusBefore = warm.content.status.stringValue
+        warm.receive(results(warm.prewarmRequest ?? -1, clientID: "client:chosen"))
+        try check(warm.prewarmRequest == nil && warm.openingClientID == "client:chosen" && warm.openingSessionID == nil
+                  && warm.openingServer == nil && warm.openingItems.map(\.id) == ids && warm.openingTree.count == ids.count
+                  && warm.openingTotal == ids.count && warm.dashboardSummary.sessions == 2,
+                  "The prewarm reply did not fill the opening cache")
+        var rowViews = 0
+        warm.content.table.enumerateAvailableRowViews { _, _ in rowViews += 1 }
+        try check(warm.content.table.numberOfRows == warm.openingItems.count && rowViews > 0,
+                  "The prewarm built no table rows or row views: \(warm.content.table.numberOfRows) rows, \(rowViews) views")
+        try check(testPanelPresentations == presented && !warm.panel.isVisible && !warm.loading
+                  && warm.content.status.stringValue == statusBefore, "The prewarm reply touched the panel")
+        var trace = records(warm, 1)
+        let prewarmText = raw(warm)
+        try check(trace.count == 1 && Set(trace[0].keys) == Set(PickerOpenTracer.prewarmKeys)
+                  && trace[0]["event"] as? String == "prewarm" && trace[0]["outcome"] as? String == "rows"
+                  && trace[0]["ok"] as? Bool == true && (trace[0]["row_count"] as? NSNumber)?.intValue == ids.count
+                  && (trace[0]["collect_ms"] as? NSNumber) != nil
+                  && (trace[0]["process_age_ms"] as? NSNumber)?.doubleValue == 1234.5,
+                  "Expected one prewarm record with every key: \(prewarmText)")
+        let positions = PickerOpenTracer.prewarmKeys.compactMap { prewarmText.range(of: "\"\($0)\":")?.lowerBound }
+        try check(positions.count == PickerOpenTracer.prewarmKeys.count && positions == positions.sorted(),
+                  "Prewarm record keys are not in the documented order: \(prewarmText)")
+        for secret in ["secret", "Alpha", "session:", "client:"] {
+            try check(!prewarmText.contains(secret), "The prewarm record leaked \(secret): \(prewarmText)")
+        }
+
+        // The first press naming the returned client shows the cached rows in
+        // its first frame, and the open trace calls the process prewarmed.
+        presented = testPanelPresentations
+        warm.handle(pressed)
+        try check(warm.backend.stops == 0 && opens(warm).count == 2
+                  && (opens(warm)[1]["context"] as? [String: String]) == ["client_id": "client:chosen", "session_id": "session:a"],
+                  "The first press must reuse the prewarmed helper with its own context")
+        let selected = warm.content.table.selectedRow
+        try check(warm.items.map(\.id) == ids && warm.content.table.numberOfRows == ids.count
+                  && warm.items.indices.contains(selected) && warm.items[selected].id == "session:b"
+                  && warm.items.filter { $0.kind == "session" && $0.current }.map(\.id) == ["session:a"]
+                  && warm.loading && warm.content.empty.isHidden && testPanelPresentations == presented + 1,
+                  "The first press after a prewarm did not show the cached rows at once")
+        warm.receive(results(warm.pending))
+        trace = records(warm, 2)
+        try check(trace.count == 2 && trace[1]["event"] as? String == "open" && trace[1]["process_state"] as? String == "prewarmed"
+                  && trace[1]["cached_rows"] as? Bool == true && trace[1]["outcome"] as? String == "rows",
+                  "The first open after a prewarm must be traced as prewarmed with cached rows: \(raw(warm))")
+        // Once anything opened, a prewarm changes nothing.
+        let sent = warm.backend.requests.count
+        warm.handle(prewarmLine)
+        try check(warm.backend.requests.count == sent, "A prewarm after an open sent a request")
+
+        // A press naming another client shrinks the table, as for any first open.
+        let other = makePicker("other")
+        other.prewarm()
+        other.receive(results(other.prewarmRequest ?? -1, clientID: "client:chosen"))
+        other.open(context: ["client_id": "client:another", "session_id": "session:a"])
+        try check(other.items.isEmpty && other.content.table.numberOfRows == 0 && other.loading && !other.content.empty.isHidden,
+                  "Another client reused the prewarmed rows")
+        // An older helper echoes no client: nothing is reused.
+        let older = makePicker("older")
+        older.prewarm()
+        older.receive(results(older.prewarmRequest ?? -1))
+        try check(older.openingClientID == nil && older.content.table.numberOfRows == ids.count,
+                  "A reply without client_id must still build rows but name no client")
+        older.open(context: ["client_id": "client:chosen", "session_id": "session:a"])
+        try check(older.items.isEmpty && older.content.table.numberOfRows == 0, "An older helper's prewarm reused rows")
+
+        // No local app (or several, or Rex down): silent, and the next open is a first open.
+        let failed = makePicker("failed")
+        failed.prewarm()
+        let reason = "No local macOS Rex app client is connected"
+        failed.receive(["id": failed.prewarmRequest ?? -1, "type": "error", "message": reason])
+        try check(failed.prewarmRequest == nil && failed.openingClientID == nil && failed.items.isEmpty
+                  && failed.content.status.stringValue != reason && failed.content.emptyDetail.stringValue != reason
+                  && failed.content.emptyTitle.stringValue != "Couldn’t connect" && !failed.panel.isVisible,
+                  "A failed prewarm showed an error")
+        failed.handle(pressed)
+        try check(failed.items.isEmpty && failed.content.table.numberOfRows == 0 && failed.loading && !failed.content.empty.isHidden
+                  && failed.content.emptyTitle.stringValue == "Loading your workspace" && failed.backend.stops == 0
+                  && opens(failed).count == 2, "After a failed prewarm the next open must behave as a first open")
+        failed.receive(results(failed.pending))
+        trace = records(failed, 2)
+        try check(trace.count == 2 && trace[0]["outcome"] as? String == "error" && trace[0]["ok"] as? Bool == false
+                  && trace[0]["row_count"] is NSNull && (trace[0]["collect_ms"] as? NSNumber) != nil
+                  && trace[1]["process_state"] as? String == "prewarmed" && trace[1]["cached_rows"] as? Bool == false,
+                  "A failed prewarm must be traced as error, then an uncached prewarmed open: \(raw(failed))")
+        // The helper stopping during the prewarm is silent too.
+        let lost = makePicker("lost")
+        lost.prewarm()
+        lost.helperFailed("The search helper stopped. Press ⌘R to reconnect.")
+        try check(lost.prewarmRequest == nil && !lost.content.status.stringValue.contains("search helper")
+                  && lost.content.emptyTitle.stringValue != "Couldn’t connect", "A helper lost during the prewarm showed an error")
+
+        // A press during the prewarm collection never queues behind it: the
+        // prewarm's helper is stopped once, and the press opens at once.
+        let busy = makePicker("busy")
+        busy.prewarm()
+        let prewarmID = busy.prewarmRequest
+        presented = testPanelPresentations
+        busy.handle(pressed)
+        try check(busy.backend.stops == 1 && busy.prewarmRequest == nil && opens(busy).count == 2
+                  && busy.pending != prewarmID && busy.openingRequest == busy.pending
+                  && (opens(busy)[1]["context"] as? [String: String]) == ["client_id": "client:chosen", "session_id": "session:a"]
+                  && opens(busy)[1]["native_catalog"] as? Bool == true && testPanelPresentations == presented + 1,
+                  "A press during the prewarm must stop its helper once and open at once")
+        busy.receive(results(busy.pending))
+        trace = records(busy, 2)
+        try check(trace.count == 2 && trace[0]["event"] as? String == "prewarm" && trace[0]["outcome"] as? String == "abandoned"
+                  && trace[0]["collect_ms"] is NSNull && trace[1]["process_state"] as? String == "prewarmed",
+                  "An abandoned prewarm must be traced as abandoned: \(raw(busy))")
+
+        // Cmd+Q hides the picker and the dashboard; only Quit ends the process.
+        let quit = makePicker("quit")
+        var terminations = 0
+        quit.terminateApp = { terminations += 1 }
+        quit.open(context: ["client_id": "client:one"])
+        quit.receive(results(quit.pending))
+        try orderInOffscreen(quit.panel, opaque: false)
+        activations = 0
+        try check(quit.command("q") && !quit.panel.isVisible && terminations == 0 && activations == 1,
+                  "Cmd+Q in the picker must hide it and return focus, not quit")
+        quit.open(context: ["client_id": "client:one"], dashboard: true)
+        quit.receive(results(quit.pending))
+        try orderInOffscreen(quit.panel, opaque: false)
+        try check(quit.dashboardVisible && quit.command("q") && !quit.panel.isVisible && terminations == 0 && activations == 2,
+                  "Cmd+Q in the dashboard must hide it, not quit")
+        quit.setupMenu()
+        let appMenu = NSApp.mainMenu?.items.first?.submenu?.items ?? []
+        try check(appMenu.contains { $0.title == "Quit Interdimux Picker" } && !appMenu.contains { $0.keyEquivalent == "q" },
+                  "The app menu's Quit must keep its title and lose Cmd+Q")
+        quit.open(context: ["client_id": "client:one"])
+        quit.receive(results(quit.pending))
+        var menu: [NSMenuItem] = []
+        var poppedIn: NSView?
+        quit.popUpActions = { tracked, button in
+            menu = tracked.items
+            poppedIn = button
+            quit.menuChoice = "quit"
+        }
+        try check(quit.command("k") && poppedIn === quit.content.actions, "Cmd+K must pop the Actions menu up under its button")
+        let quitIndex = menu.lastIndex { $0.representedObject as? String == "quit" }
+        try check(quitIndex.map { $0 > 0 && $0 == menu.count - 1 && menu[$0 - 1].isSeparatorItem
+                                  && menu[$0].title == "Quit Interdimux Picker" && menu[$0].isEnabled } == true,
+                  "The Actions menu must end with a separator and Quit Interdimux Picker")
+        try check(terminations == 1, "Quit in the Actions menu must end the process")
+        // Quit names no target: rows arriving while the menu is open (the
+        // opening collection still loading) change the selection but must not
+        // discard it.
+        quit.open(context: ["client_id": "client:one"])
+        let loadingRequest = quit.pending
+        let loadingAtMenu = quit.loading && quit.selectedItem == nil
+        var selectedDuringMenu: String?
+        quit.popUpActions = { _, _ in
+            quit.receive(results(loadingRequest))
+            selectedDuringMenu = quit.selectedItem?.id
+            quit.menuChoice = "quit"
+        }
+        quit.showActions()
+        try check(loadingAtMenu && selectedDuringMenu != nil && terminations == 2,
+                  "Quit chosen while the opening rows arrived must still end the process")
+        // A row's context menu acts on that row only: it offers no Quit.
+        var rowMenu: [NSMenuItem] = []
+        let row = quit.items.firstIndex { !$0.contextOnly } ?? -1
+        quit.showRowActions(row) { rowMenu = $0.items }
+        try check(!rowMenu.isEmpty && !rowMenu.contains { $0.representedObject as? String == "quit" || $0.title.hasPrefix("Quit") }
+                  && rowMenu.last?.isSeparatorItem == false && terminations == 2, "A row's context menu must not offer Quit")
+        quit.panel.orderOut(nil)
+
+        // A hidden application is unhidden, without activating anything,
+        // before the panel is ordered in; a visible one is left alone.
+        let hidden = makePicker("hidden")
+        var appHidden = true
+        var unhiddenAt: [Int] = []
+        hidden.isAppHidden = { appHidden }
+        hidden.unhideApp = { unhiddenAt.append(testPanelPresentations); appHidden = false }
+        activations = 0
+        presented = testPanelPresentations
+        hidden.open(context: ["client_id": "client:one"])
+        try check(unhiddenAt == [presented] && testPanelPresentations == presented + 1 && activations == 0,
+                  "open() must unhide a hidden application once, before ordering the panel in, and activate nothing")
+        hidden.receive(results(hidden.pending))
+        hidden.open(context: ["client_id": "client:one"])
+        try check(unhiddenAt.count == 1 && testPanelPresentations == presented + 2, "open() unhid an application that was not hidden")
+
+        // SIGTERM (restart.sh) quits like the Quit item, through terminateApp;
+        // the signal itself is ignored, so this process keeps running.
+        let signalled = makePicker("signalled")
+        var signalTerminations = 0
+        signalled.terminateApp = { signalTerminations += 1 }
+        signalled.installTerminationHandler()
+        let source = signalled.terminationSignal
+        signalled.installTerminationHandler()
+        try check(source != nil && signalled.terminationSignal === source, "A second install replaced the SIGTERM source")
+        kill(getpid(), SIGTERM)
+        let signalDeadline = Date().addingTimeInterval(3)
+        while signalTerminations == 0 && Date() < signalDeadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+        signalled.terminationSignal?.cancel()
+        signalled.terminationSignal = nil
+        signal(SIGTERM, SIG_DFL)
+        try check(signalTerminations == 1, "SIGTERM must quit through terminateApp, once: \(signalTerminations)")
+        try screens.verify()
+        print("Prewarm checks passed: --prewarm prewarms at once and schedules no timer, other launches schedule it, automation runs ignore a prewarm, one preview_only open with an empty context, nothing shown or armed, repeated prewarm by call/socket/URL and launch timer are no-ops, cache and row views built offscreen, prewarm record and privacy, first press shows cached rows traced as prewarmed, another client or an older helper reuses nothing, silent error and helper loss, a press during the collection stops the helper once, Cmd+Q hides picker and dashboard, Cmd+K's Quit ends the process even while rows arrive, row menus offer no Quit, a hidden app is unhidden before the panel shows, SIGTERM quits through terminateApp")
     }
 
     /// M-805: the socket transport reaches the same open() as the Apple
@@ -1301,8 +1655,10 @@ struct OpeningTests {
         try check(table.selectedRow == 2 && menus.last?.contains("rename") == true && picker.backend.requests.count == dispatched,
                   "Cancelling a row menu must select the clicked target without dispatch")
         var keyboardActions: [String] = []
-        picker.trackActionsMenu { keyboardActions = operations($0) }
-        try check(menus.last == keyboardActions, "Row menu diverged from the keyboard Actions menu")
+        picker.popUpActions = { menu, _ in keyboardActions = operations(menu) }
+        _ = picker.command("k")
+        try check(keyboardActions.last == "quit" && menus.last == Array(keyboardActions.dropLast()),
+                  "Row menu diverged from the keyboard Actions menu, which alone ends with Quit")
         click(1, control: true)
         try check(menus.count == 2 && table.selectedRow == 1 && menus.last?.contains("rename") == false,
                   "Control-click must present only the clicked row's capabilities")
@@ -1678,7 +2034,7 @@ struct OpeningTests {
         type(local, "\r", keyCode: 36)
         type(local, "\u{1b}", keyCode: 53)
         // Key equivalents are swallowed without a beep and reach no command:
-        // Cmd+Q would quit the hidden picker, Cmd+1 change its scope, Cmd+R
+        // Cmd+Q would hide the held picker, Cmd+1 change its scope, Cmd+R
         // refresh. Counters stand in for the commands, so a regression records
         // the call instead of running it.
         let realCommand = local.panel.onCommand, realShortcut = local.panel.onShortcut

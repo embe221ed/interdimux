@@ -320,14 +320,61 @@ local function probed(path)
   for _, checked in ipairs(checked_files) do if checked == path then return true end end
   return false
 end
--- Loading the configuration starts nothing, with or without the option.
-for _, extra in ipairs({ {}, { direct_trigger = false }, { direct_trigger = true } }) do
-  events, starts = {}, {}
-  local loaded = { root = root, rex_binary = "/path/to/rex" }
-  for key, value in pairs(extra) do loaded[key] = value end
-  integration.setup(loaded)
-  assert(#starts == 0 and #events == 0, "loading the configuration must not start a sender or anything else")
+-- Prewarm (M-809): loading the configuration starts exactly one hidden
+-- launch of a bundle with the `prewarm` marker, and never a sender, whatever
+-- the sender option. Nothing else runs at load.
+local prewarm_marker = app .. "/Contents/Resources/prewarm"
+local prewarm_argv = { "/usr/bin/open", "-g", "-a", app, "interdimux-picker://prewarm", "--args", "--prewarm" }
+local function is_prewarm(start)
+  return start and table.concat(start.command, "|") == table.concat(prewarm_argv, "|") and same_options(start.options)
 end
+local function load(extra)
+  events, starts, checked_files = {}, {}, {}
+  local loaded = { root = root, rex_binary = "/path/to/rex" }
+  for key, value in pairs(extra or {}) do loaded[key] = value end
+  actions.interdimux_macos, actions.interdimux_macos_dashboard, bindings["ctrl+b>f"] = nil, nil, nil
+  local ok, err = pcall(integration.setup, loaded)
+  assert(ok, "setup must succeed: " .. tostring(err))
+  assert(actions.interdimux_macos and actions.interdimux_macos_dashboard and bindings["ctrl+b>f"] == "interdimux_macos",
+    "the actions and bindings must be registered whatever the prewarm does")
+end
+for _, extra in ipairs({ {}, { direct_trigger = false }, { direct_trigger = true }, { prewarm = true } }) do
+  load(extra)
+  assert(#starts == 1 and is_prewarm(starts[1]) and #events == 1 and events[1] == "start",
+    "loading the configuration must start the prewarm once, with today's options, and nothing else")
+  assert(probed(prewarm_marker) and not probed(marker), "loading must probe the prewarm marker, never the sender's")
+end
+-- A bundle built before the marker, or an incomplete bundle, is never launched.
+for _, missing in ipairs({ prewarm_marker, app .. "/Contents/Resources/build-stamp", app .. "/Contents/Helpers/imux" }) do
+  missing_file = missing
+  load()
+  assert(#starts == 0 and #events == 0, "a bundle without " .. missing .. " must not be prewarmed")
+end
+missing_file = nil
+-- The opt-out skips the probe too.
+load { prewarm = false }
+assert(#starts == 0 and #events == 0 and #checked_files == 0, "prewarm = false must start and probe nothing at load")
+-- A start that fails or raises never fails the configuration load.
+start_error = "cannot start open"
+load()
+assert(#starts == 1 and is_prewarm(starts[1]), "a failed prewarm start must be attempted once")
+start_error = nil
+local real_start = rex.exec.start
+rex.exec.start = function(command, options)
+  real_start(command, options)
+  error("rex.exec.start is unavailable here")
+end
+load()
+assert(#starts == 1, "a raising prewarm start must be attempted once")
+rex.exec.start = real_start
+local real_exec = rex.exec
+rex.exec = nil
+load()
+rex.exec = real_exec
+-- Presses after the load start only their own sender; the prewarm is not repeated.
+load()
+assert(press() and #starts == 1 and starts[1].command[2] == "macos-poke",
+  "a press must start only its sender, separately from the load-time prewarm")
 integration.setup(config)
 assert(press() and #starts == 1 and #checked_files == 4 and checked_files[4] == marker,
   "the default press must probe the marker once and start one process")
@@ -451,4 +498,4 @@ physical_host, attach_error = "physical-build", "disconnected"
 assert(not pcall(identify, { client_id = "mac-a" }))
 assert(not pcall(take, "mac-a", "changed"), "a failed attachment produced a usable connection")
 io.open = real_open
-print("passed: native picker/dashboard bindings, origin validation, direct launch, sender choice and fallback, and verified remote tab routing")
+print("passed: native picker/dashboard bindings, origin validation, direct launch, sender choice and fallback, config-load prewarm, and verified remote tab routing")

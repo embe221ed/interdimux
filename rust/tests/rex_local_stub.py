@@ -19,6 +19,7 @@ Never contacts a server. Control files live in $IMUX_TEST_ROOT:
   oneshot      exists: print the capability marker, like a legacy CLI
   exit_empty   exists: the server reports exit_empty
   no_app       exists: client.list has no app client
+  two_apps     exists: client.list has two local macOS app clients
   call_stall   seconds a `call` sleeps before replying
   call_error   exists: a `call` returns this in-band error text
   call_not_run exists: a state `call` reports a failed precheck
@@ -81,8 +82,11 @@ def emit(value):
 def clients():
     if os.path.exists(path("no_app")):
         return {"clients": []}
-    return {"clients": [{"client_id": "client:mac", "info": {"kind": "app", "platform": "macos"},
-                         "principal": {"kind": "peer", "transport": "unix"}}]}
+    app = {"client_id": "client:mac", "info": {"kind": "app", "platform": "macos"},
+           "principal": {"kind": "peer", "transport": "unix"}}
+    if os.path.exists(path("two_apps")):
+        return {"clients": [app, dict(app, client_id="client:second-mac")]}
+    return {"clients": [app]}
 
 
 def snapshot():

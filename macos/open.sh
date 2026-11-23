@@ -22,7 +22,7 @@ def bundle(macos, parser, build_missing):
     executable = app / "Contents/MacOS/InterdimuxPicker"
     helper = app / "Contents/Helpers/imux"
     stamp = app / "Contents/Resources/build-stamp"
-    instruction = "quit the app with Cmd+Q, then run " + shlex.quote(str(macos / "build.sh"))
+    instruction = "run " + shlex.quote(str(macos / "build.sh")) + " (it restarts a picker running from this bundle)"
     if not executable.is_file() or not helper.is_file():
         if not build_missing:
             parser.error("build the native picker first: " + instruction)

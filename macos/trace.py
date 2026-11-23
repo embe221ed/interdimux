@@ -21,6 +21,11 @@ CLI), or `resident` (a child's later exchange; only a debug build set to
 reuse children reports it). The dump also gives `helper.client_snapshot`
 per connection kind.
 
+`--event prewarm` summarises the config-load prewarms (M-809) per build:
+process age, `collect_ms`, `row_count`, outcomes (`rows`, `error`,
+`abandoned`) and how many were `ok`. The first open after one has
+`process_state` `prewarmed`.
+
 `--event switch` summarises the Enter records (M-795) per row kind x
 local/remote x hidden/visible at Enter x build: the times from Enter
 (`hidden_ms`, `marker_ms`, `resigned_key_ms`, `reply_ms`), the helper's
@@ -43,6 +48,9 @@ HELPER_ORDER = ("client_snapshot", "agents", "rows", "projects", "index", "open"
 DERIVED = ("transport_ms", "parse_hop_ms")
 SIZES = ("reply_bytes", "row_count")
 GROUP_KEYS = ("process_state", "transport", "build")
+# Prewarm records (M-809) have no trigger: they group by build alone.
+PREWARM_STAGES = ("process_age_ms", "collect_ms")
+PREWARM_GROUP_KEYS = ("build",)
 # Switch records (M-795): their times from Enter, the helper's stages, the
 # flags counted per group, and the keys that split local from remote routes.
 SWITCH_STAGES = ("hidden_ms", "marker_ms", "resigned_key_ms", "reply_ms")
@@ -117,7 +125,7 @@ def stage_order(keys):
                      key=lambda key: (HELPER_ORDER.index(key[7:]) if key[7:] in HELPER_ORDER else len(HELPER_ORDER), key))
     timing = sorted((key for key in keys if key.startswith("timing.")),
                     key=lambda key: (TIMING_ORDER.index(key[7:]) if key[7:] in TIMING_ORDER else len(TIMING_ORDER), key))
-    known = OPEN_STAGES + tuple(helpers) + DERIVED + SIZES + SWITCH_STAGES + tuple(timing)
+    known = OPEN_STAGES + tuple(helpers) + DERIVED + PREWARM_STAGES + SIZES + SWITCH_STAGES + tuple(timing)
     return [key for key in known if key in keys] + sorted(key for key in keys if key not in known)
 
 
@@ -139,6 +147,10 @@ def summarize(records, event="open", exclude=()):
             counts[flag] = sum(record.get(flag) is True for record in records)
         counts["client_source"] = dict(sorted(Counter(
             record["client_source"] for record in records if isinstance(record.get("client_source"), str)).items()))
+    elif event == "prewarm":
+        # A prewarm never shows the panel: it has no key or row-change flags.
+        counts["ok"] = sum(record.get("ok") is True for record in records)
+        return {"n": len(records), "stages": stages, "counts": counts}
     else:
         counts["cached_rows"] = sum(record.get("cached_rows") is True for record in records)
         counts["rows_changed"] = sum(record.get("rows_changed") is True for record in records)
@@ -151,7 +163,9 @@ def label(value):
 
 
 def group_keys(event):
-    return SWITCH_GROUP_KEYS if event == "switch" else GROUP_KEYS
+    if event == "switch":
+        return SWITCH_GROUP_KEYS
+    return PREWARM_GROUP_KEYS if event == "prewarm" else GROUP_KEYS
 
 
 def group_label(event, key, value):
@@ -207,6 +221,8 @@ def table(summary, indent="  "):
         lines.append(f"{indent}{flags} panel_key=false: {counts['panel_key_false']}")
         sources = " ".join(f"{name}={count}" for name, count in counts["client_source"].items())
         lines.append(f"{indent}client_source: {sources or 'none'}")
+    elif "ok" in counts:
+        lines.append(f"{indent}ok={counts['ok']}")
     else:
         lines.append(f"{indent}cached_rows={counts['cached_rows']} rows_changed={counts['rows_changed']} "
                      f"panel_key=false: {counts['panel_key_false']}")

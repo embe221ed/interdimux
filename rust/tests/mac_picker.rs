@@ -1630,6 +1630,8 @@ fn native_picker_reports_queue_time_and_open_stamps() {
 
     // (d) `total` is stamped after results are built: it covers `elapsed_ms`,
     // which results() takes. `open` keeps the old meaning (inside open() only).
+    // A fixture open has no Rex context, so its reply names no client (M-809).
+    assert!(opened.get("client_id").is_none(), "{opened}");
     let timing = &opened["open_timing_ms"];
     let (open, total) = (timing["open"].as_f64().unwrap(), timing["total"].as_f64().unwrap());
     assert!(total >= open, "{timing}");
@@ -1795,6 +1797,45 @@ fn served_by(shim: &LocalShim) -> Vec<u32> {
 #[cfg(unix)]
 fn served(kind: &str, fallback: Option<&str>) -> (String, Option<String>) {
     (kind.to_owned(), fallback.map(str::to_owned))
+}
+
+/// M-809: the config-load prewarm is an ordinary `open` with an empty context
+/// and `preview_only`. The helper picks the sole local macOS app and names it,
+/// so the app can reuse the rows for a press from that client. It discovers no
+/// remote host (no `rex hosts list`, no SSH) and offers nothing that would
+/// read the Rex app. Several local apps refuse it, and the helper stays usable.
+#[cfg(unix)]
+#[test]
+fn a_prewarm_open_names_the_chosen_client_and_discovers_no_host() {
+    let shim = LocalShim::new("prewarm");
+    let mut serve = Serve::spawn(shim.command());
+    let prewarm = json!({"type":"open","context":{},"preview_only":true});
+
+    let reply = serve.exchange(prewarm.clone());
+    assert_eq!(reply["type"], "results", "{reply}");
+    assert_eq!(reply["client_id"], "client:mac", "{reply}");
+    assert_eq!(reply["rows"][0]["id"], "session:local", "{reply}");
+    assert_eq!(reply["remote_pending"], false, "{reply}");
+    // Asserted now so that M-796 never grants a lookup to this open later.
+    assert!(reply.get("native_catalog").is_none() && reply.get("native_lookup").is_none(), "{reply}");
+    // The stub logs every invocation that is not a collection as `other`.
+    shim.settle();
+    assert!(shim.spawned("other").is_empty(), "the prewarm started another rex: {:?}", shim.lines("spawns"));
+
+    // Every open names its client, including one that supplied it.
+    assert_eq!(serve.exchange(local_open())["client_id"], "client:mac");
+
+    shim.set("two_apps", "");
+    let refused = serve.raw(prewarm.clone());
+    assert_eq!(refused["type"], "error", "{refused}");
+    assert!(refused["message"].as_str().unwrap_or_default().contains("Multiple Rex apps"), "{refused}");
+    assert!(refused.get("client_id").is_none(), "{refused}");
+    shim.clear("two_apps");
+    let recovered = serve.exchange(prewarm);
+    assert_eq!(recovered["client_id"], "client:mac", "{recovered}");
+    shim.settle();
+    assert!(shim.spawned("other").is_empty(), "{:?}", shim.lines("spawns"));
+    serve.close();
 }
 
 /// M-813: warm opens and Cmd+R start no `rex` process while the user waits:

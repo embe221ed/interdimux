@@ -15,6 +15,7 @@ final class PickerBackend {
     var requests: [(type: String, fields: [String: Any])] = []
     var isRunning = true
     var lastSentNS: UInt64 = 0
+    var stops = 0
     func start() throws {}
     @discardableResult func send(_ type: String, fields: [String: Any] = [:]) -> Int {
         requests.append((type: type, fields: fields))
@@ -22,7 +23,7 @@ final class PickerBackend {
         lastSentNS = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         return serial
     }
-    func stop() {}
+    func stop() { stops += 1 }
 }
 '''
 
@@ -36,8 +37,12 @@ def run(controller_source=None):
     assert marker in source
     # Compile the actual controller's open/receive/table paths. Expose its state
     # to this test and suppress window presentation; never send system events.
+    # Each suppressed presentation is counted (testPanelPresentations, declared
+    # in OpeningTests.swift), so a test can prove nothing asked to show the panel.
     source = source.split(marker, 1)[0].replace("private ", "")
-    source = source.replace("panel.makeKeyAndOrderFront(nil)", "panel.orderOut(nil)")
+    present = "panel.makeKeyAndOrderFront(nil)"
+    assert source.count(present) == 2, source.count(present)
+    source = source.replace(present, "panel.orderOut(nil); testPanelPresentations += 1")
     # Effects outside this process: no test may activate the running Rex app,
     # ask macOS for an Automation decision, or speak through VoiceOver. Tests
     # that check these calls inject their own closures.
@@ -60,7 +65,14 @@ def run(controller_source=None):
                         *map(str, sources), str(root / "Tests/OpeningTests.swift"),
                         "-framework", "AppKit", "-o", str(binary)], check=True)
         # About 15 s on a loaded Mac before M-795 added its checks; the bound only catches a hang.
-        subprocess.run([str(binary)], check=True, timeout=60)
+        result = subprocess.run([str(binary)], timeout=60, stdout=subprocess.PIPE, text=True)
+        sys.stdout.write(result.stdout)
+        if result.returncode != 0:
+            raise SystemExit(result.returncode)
+        # A stray NSApp.terminate (say, Cmd+Q quitting again) would exit 0
+        # early: every suite must have reported, the last one included.
+        for passed in ("Prewarm checks passed", "Opening checks passed"):
+            assert passed in result.stdout, "the opening checks ended before: " + passed
 
 
 if __name__ == "__main__":

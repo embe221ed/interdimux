@@ -16,6 +16,15 @@ enum PickerLaunch {
     static func isAutomated(_ arguments: [String]) -> Bool {
         arguments.contains { automationFlags.contains($0) }
     }
+
+    /// A launch by the Rex integration's config-load prewarm (M-809): it warms
+    /// up hidden and never schedules the launch timer that shows the panel.
+    /// Launch arguments reach a freshly started process only, so this is known
+    /// before the `prewarm` URL arrives. Automation runs never prewarm: they
+    /// keep the launch timer here, and prewarm() ignores a `prewarm` trigger.
+    static func prewarms(_ arguments: [String]) -> Bool {
+        arguments.contains("--prewarm") && !isAutomated(arguments)
+    }
 }
 
 /// Telemetry the Rex action appends after the trigger's context keys. A value
@@ -65,7 +74,8 @@ struct PickerTriggerTelemetry: Equatable {
 }
 
 struct PickerTrigger: Equatable {
-    enum Host: String { case open, dashboard }
+    /// `prewarm` (M-809) opens nothing: it warms a picker that has never opened.
+    enum Host: String { case open, dashboard, prewarm }
     /// The open trace's `transport` values for the two triggers with a caller.
     enum Transport: String {
         case appleEvent = "apple_event"

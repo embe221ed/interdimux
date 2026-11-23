@@ -112,6 +112,20 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     private var swapSource: PickerItem?
     private var loading = false
     private var hasOpened = false
+    // M-809: a picker started at Rex's config load warms up hidden. Its one
+    // `open` request (no remote discovery) fills the opening cache and builds
+    // row views, so the first press shows cached rows.
+    private var prewarmed = false
+    private var prewarmRequest: Int?
+    private var prewarmStart: (uptime: TimeInterval, wall: Date, processAgeMS: Double?)?
+    // Cmd+Q hides; Quit in the Actions menu and SIGTERM (restart.sh) end the process.
+    var terminateApp: () -> Void = { NSApp.terminate(nil) }
+    private var terminationSignal: DispatchSourceSignal?
+    // The launch's arguments; tests inject an automation run's.
+    var launchArguments = CommandLine.arguments
+    // open() unhides a hidden application before ordering the panel in; tests inject both.
+    var isAppHidden: () -> Bool = { NSApp.isHidden }
+    var unhideApp: () -> Void = { NSApp.unhideWithoutActivation() }
     private var originApplication: NSRunningApplication?
     private var startedAt = ProcessInfo.processInfo.systemUptime
     private var requestedAt = ProcessInfo.processInfo.systemUptime
@@ -149,6 +163,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installTerminationHandler()
         NSApp.setActivationPolicy(.accessory)
         setupPanel()
         setupMenu()
@@ -156,7 +171,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         backend.onFailure = { [weak self] message, unsent in self?.helperFailed(message, unsentRequest: unsent) }
         previewBackend.onMessage = { [weak self] message in self?.receivePreview(message) }
         previewBackend.onFailure = { [weak self] message, _ in self?.previewFailure(message) }
-        let arguments = CommandLine.arguments
+        let arguments = launchArguments
         if let index = arguments.firstIndex(of: "--benchmark-output"), index + 1 < arguments.count {
             benchmarkOutput = arguments[index + 1]
             benchmarkQueries = Array(repeating: ["", "a", "ag", "agent", "src", "project", "zz-no-matches", "", "window", "pane", "λ", "東京"], count: 10).flatMap { $0 }
@@ -168,11 +183,35 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         // Launch Services stays the cold-start path; once running, the Rex
         // action's sender reaches this bundle's socket directly.
         if !PickerLaunch.isAutomated(arguments) { startTriggerListener() }
-        // Launch Services delivers URL events just after launch. Avoid a second
-        // collection for that URL, while supporting opening the app from Finder.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            self?.launchTimerFired(dashboard: arguments.contains("--dashboard"))
+        beginLaunch(arguments: arguments)
+    }
+
+    /// restart.sh stops a resident picker with SIGTERM, which then quits like
+    /// the Quit item: applicationWillTerminate unlinks the socket and stops
+    /// the helpers. The signal is ignored so only the source handles it.
+    func installTerminationHandler() {
+        guard terminationSignal == nil else { return }
+        signal(SIGTERM, SIG_IGN)
+        let terminate = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        terminate.setEventHandler { [weak self] in self?.terminateApp() }
+        terminate.resume()
+        terminationSignal = terminate
+    }
+
+    /// What a launch does once the panel exists. The config-load prewarm
+    /// passes --prewarm, so it never shows the panel, even when its URL
+    /// arrives after the launch timer would fire. Any other launch keeps the
+    /// timer: Launch Services delivers URL events just after launch, so a
+    /// press's URL opens once, while a Finder launch still opens on its own.
+    func beginLaunch(arguments: [String],
+                     schedule: (TimeInterval, @escaping () -> Void) -> Void = { delay, work in
+                         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+                     }) {
+        if PickerLaunch.prewarms(arguments) {
+            prewarm()
+            return
         }
+        schedule(0.15) { [weak self] in self?.launchTimerFired(dashboard: arguments.contains("--dashboard")) }
     }
 
     /// Listens on this bundle's socket unless the directory fails its checks,
@@ -188,7 +227,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
 
     /// A launch with no URL event (Finder, `open -a`) opens on its own.
     func launchTimerFired(dashboard: Bool) {
-        guard !hasOpened else { return }
+        guard !hasOpened, !prewarmed else { return }
         trace.trigger(transport: "launch_timer", surface: dashboard ? "dashboard" : "picker") {
             open(context: [:], dashboard: dashboard)
         }
@@ -295,7 +334,9 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     func setupMenu() {
         let menu = NSMenu()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "Quit Interdimux Picker", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        // No key equivalent: Cmd+Q in the panel hides it (command("q")), so
+        // only the Actions menu's Quit ends the resident picker.
+        appMenu.addItem(withTitle: "Quit Interdimux Picker", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         let root = NSMenuItem(); root.submenu = appMenu; menu.addItem(root)
         let editMenu = NSMenu(title: "Edit")
         for (title, action, key) in [("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
@@ -309,6 +350,11 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         let handlerAt = ProcessInfo.processInfo.systemUptime
         guard let value = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue,
               let trigger = PickerTrigger.parse(value, transport: .appleEvent) else { return }
+        // A prewarm opens nothing, so it begins no open record.
+        if trigger.host == .prewarm {
+            if panel == nil { DispatchQueue.main.async { [weak self] in self?.prewarm() } } else { prewarm() }
+            return
+        }
         // Signposts start before a cold launch's hop, like the record's times.
         let arrival = trace.arrive(transport: trigger.transport.rawValue, origin: trigger.telemetry.origin, at: handlerAt)
         let start: () -> Void = { [weak self] in self?.handle(trigger, arrival: arrival) }
@@ -319,6 +365,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     /// seen before (a late socket ack, then the `open` fallback) is recorded
     /// as `duplicate` and does not open again.
     func handle(_ trigger: PickerTrigger, arrival: PickerOpenTracer.Arrival? = nil, arrivedAt: TimeInterval? = nil) {
+        if trigger.host == .prewarm { prewarm(); return }
         let transport = trigger.transport.rawValue
         let surface = trigger.host == .dashboard ? "dashboard" : "picker"
         let arrival = arrival ?? trace.arrive(transport: transport, origin: trigger.telemetry.origin, at: arrivedAt)
@@ -336,10 +383,85 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         return true
     }
 
+    /// M-809: the config-load prewarm. Builds the dashboard and starts the
+    /// helper with one local collection for the sole local Rex app, so the
+    /// first press finds the process, views and cached rows ready. It never
+    /// orders the panel in or activates. A no-op once anything has opened,
+    /// so a prewarm sent to a running picker costs nothing. Also a no-op in a
+    /// benchmark, capture or fixture run, which opens only from its launch
+    /// timer: a prewarm URL routed to it would otherwise take its first open.
+    func prewarm() {
+        guard !hasOpened, !prewarmed, !PickerLaunch.isAutomated(launchArguments) else { return }
+        prewarmed = true
+        hasOpened = true
+        trace.prewarmed = true
+        // projectSearchVisible stays false: no remote polling, no project search.
+        ensureDashboard().layoutSubtreeIfNeeded()
+        content.layoutSubtreeIfNeeded()
+        prewarmStart = (ProcessInfo.processInfo.systemUptime, Date(), trace.processAgeMS())
+        do {
+            try backend.start()
+            // preview_only: no visit recorded, no remote catalog (no `rex hosts
+            // list`, SSH or Automation at config load), no native catalog offer.
+            prewarmRequest = backend.send("open", fields: ["context": [String: String](), "preview_only": true])
+        } catch {
+            finishPrewarm(nil)
+        }
+    }
+
+    /// The prewarm's reply, or nil when there is none. An error is ignored:
+    /// the process and views stay warm and the first press collects.
+    private func finishPrewarm(_ message: [String: Any]?) {
+        prewarmRequest = nil
+        let collectMS = message == nil ? nil : prewarmStart.map { (ProcessInfo.processInfo.systemUptime - $0.uptime) * 1000 }
+        guard let message, message["type"] as? String == "results" else {
+            recordPrewarm(outcome: "error", rowCount: nil, collectMS: collectMS)
+            return
+        }
+        let rows = (message["rows"] as? [[String: Any]] ?? []).compactMap(PickerItem.init)
+        openingItems = rows
+        openingTree = PickerTreeLayout.positions(for: rows)
+        openingPreferredID = message["preferred_id"] as? String
+        openingTotal = (message["matched"] as? NSNumber)?.intValue ?? rows.count
+        // The client the helper chose. A press naming it (with a known origin)
+        // reuses these rows; an older helper sends none, so nothing is reused.
+        openingClientID = (message["client_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        openingSessionID = nil
+        openingServer = nil
+        if let summary = message["dashboard"] as? [String: Any] {
+            dashboardSummary = DashboardSummary(counts: summary.compactMapValues { ($0 as? NSNumber)?.intValue })
+            dashboard?.updateSummary(dashboardSummary)
+        }
+        // updateTable() and numberOfRows read items and tree: build the row
+        // views now, offscreen, so the first open does not grow them from 0.
+        items = openingItems
+        tree = openingTree
+        updateTable()
+        content.layoutSubtreeIfNeeded()
+        recordPrewarm(outcome: "rows", rowCount: rows.count, collectMS: collectMS)
+    }
+
+    /// A press during the prewarm collection never waits behind it on the
+    /// serial helper: stopping the helper drops the reply (the connection
+    /// counter), and open() starts a fresh one.
+    private func abandonPrewarm() {
+        backend.stop()
+        prewarmRequest = nil
+        recordPrewarm(outcome: "abandoned", rowCount: nil, collectMS: nil)
+    }
+
+    private func recordPrewarm(outcome: String, rowCount: Int?, collectMS: Double?) {
+        guard let start = prewarmStart else { return }
+        prewarmStart = nil
+        trace.prewarmFinished(startedAt: start.wall, processAgeMS: start.processAgeMS, outcome: outcome,
+                              rowCount: rowCount, collectMS: collectMS)
+    }
+
     /// False when an activation, action, dashboard request or dialog refuses it.
     @discardableResult
     func open(context supplied: [String: String], dashboard showDashboard: Bool = false) -> Bool {
         guard activation == nil, actionRequest == nil, dashboardRequest == nil, !presentingDialog else { return false }
+        if prewarmRequest != nil { abandonPrewarm() }
         abandonSwitch()
         restorePanelInput()
         replayBlockedID = nil
@@ -460,6 +582,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             view.setStatus("Refreshing your workspace…")
         }
         presentSurface()
+        // A hidden application can keep its windows hidden at the order-front.
+        if isAppHidden() { unhideApp() }
         panel.makeKeyAndOrderFront(nil)
         if showDashboard { panel.makeFirstResponder(ensureDashboard()) }
         else { focusSearch() }
@@ -601,6 +725,11 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         let type = message["type"] as? String ?? ""
         trace.reply(id: id, message: message)
         defer { updateRemoteSessions() }
+        // The prewarm's reply fills the cache only; it never touches the panel.
+        if let request = prewarmRequest, id == request {
+            finishPrewarm(message)
+            return
+        }
         if let prepared = previewPreparation, prepared.id == id {
             previewPreparation = nil
             if type == "preview_target", previewGate.isCurrent(prepared.request),
@@ -1233,8 +1362,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         guard !presentingDialog else { return false }
         if dashboardVisible {
             if key == "r" { userRefresh(); return true }
-            if key == "w" { dismiss(returnToDashboard: false); return true }
-            if key == "q" { NSApp.terminate(nil); return true }
+            if key == "w" || key == "q" { dismiss(returnToDashboard: false); return true }
             return false
         }
         if let number = Int(key), (1...6).contains(number) { changeScope(content.scopes[number - 1]); return true }
@@ -1246,8 +1374,9 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         if key == "f" { panel.makeFirstResponder(content.search); content.search.selectText(nil); return true }
         let actions = ["e": "rename", "s": "swap", "t": "send", "n": "new-window", "o": "project", "p": "preview"]
         if let operation = actions[key] { performAction(operation); return true }
-        if key == "w" { dismiss(returnToDashboard: false); return true }
-        if key == "q" { NSApp.terminate(nil); return true }
+        // Cmd+Q hides like Cmd+W, so the resident picker stays warm. Quit in
+        // the Actions menu ends it.
+        if key == "w" || key == "q" { dismiss(returnToDashboard: false); return true }
         return false
     }
 
@@ -1287,10 +1416,13 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         return false
     }
 
+    /// Shows the Actions menu under its button; tests inject a tracker instead.
+    var popUpActions: (NSMenu, NSView) -> Void = { menu, button in
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height), in: button)
+    }
+
     @objc func showActions() {
-        trackActionsMenu { menu in
-            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: content.actions.bounds.height), in: content.actions)
-        }
+        trackActionsMenu(includeQuit: true) { popUpActions($0, content.actions) }
     }
 
     private func showRowActions(_ row: Int, track: (NSMenu) -> Void) {
@@ -1302,7 +1434,9 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         trackActionsMenu(track)
     }
 
-    private func trackActionsMenu(_ track: (NSMenu) -> Void) {
+    /// The Actions menu (Cmd+K, Ctrl+G, the Actions button) ends with Quit;
+    /// a row's context menu acts on that row only, so it has none.
+    private func trackActionsMenu(includeQuit: Bool = false, _ track: (NSMenu) -> Void) {
         guard !presentingDialog, actionRequest == nil, activation == nil else { return }
         if projectSearchWork != nil { queryDeferred = true }
         cancelProjectSearch()
@@ -1346,6 +1480,10 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             add("Agents needing attention", "attention", "5")
             add("Refresh", "refresh", "r")
         }
+        if includeQuit {
+            menu.addItem(.separator())
+            add("Quit Interdimux Picker", "quit")
+        }
         presentingDialog = true
         menuChoice = nil
         track(menu)
@@ -1353,7 +1491,9 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         if let choice = menuChoice {
             // AppKit tracks menus in a nested run loop. A delayed result may
             // have removed or replaced this target while the menu was open.
-            if selected?.id == selectedItem?.id { performAction(choice) }
+            // Quit names no target, so a reply that changed the selection
+            // (say, the opening rows arriving) never discards it.
+            if choice == "quit" || selected?.id == selectedItem?.id { performAction(choice) }
         }
         else if !panel.isKeyWindow {
             projectSearchVisible = false
@@ -1372,6 +1512,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         guard !presentingDialog, actionRequest == nil, activation == nil else { return }
         if projectSearchWork != nil { queryDeferred = true }
         cancelProjectSearch()
+        if operation == "quit" { terminateApp(); return }
         if operation == "cancel-swap" { cancelSwap(); return }
         guard swapSource == nil else { showError("Choose a swap destination, or press Escape to cancel the swap."); return }
         if operation == "refresh" { userRefresh(); return }
@@ -1693,6 +1834,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     /// The helper failed. During a switch the Mac may or may not have switched,
     /// unless the failure is that the `activate` line itself was never written.
     private func helperFailed(_ message: String, unsentRequest: Int? = nil) {
+        // Nothing else is in flight before the first open: fail the prewarm silently.
+        if prewarmRequest != nil { finishPrewarm(nil); return }
         guard activation != nil, let target = switchTarget else { showError(message); return }
         let delivered = unsentRequest == nil || unsentRequest != switchRequest
         let hidden = switchHidden
@@ -2013,6 +2156,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         // Senders fall back to `open` from here on.
         triggerListener?.stop()
         triggerListener = nil
+        terminationSignal?.cancel()
+        terminationSignal = nil
         projectSearchVisible = false
         cancelProjectSearch()
         stopRemoteUpdates()

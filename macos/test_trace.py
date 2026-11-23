@@ -30,6 +30,15 @@ def record(second, build=NEW, **fields):
     return base
 
 
+def prewarm_record(second, build=NEW, **fields):
+    # The keys and order of PickerOpenTracer.prewarmKeys (M-809).
+    base = {"v": 1, "event": "prewarm", "t": f"2026-11-25T07:{second // 60:02d}:{second % 60:02d}.000Z",
+            "build": build, "process_age_ms": 310.5, "outcome": "rows", "ok": True, "row_count": 34,
+            "collect_ms": 82.0}
+    base.update(fields)
+    return base
+
+
 class TraceDumpTests(unittest.TestCase):
     def setUp(self):
         self.directory = Path(tempfile.mkdtemp(prefix="imux-trace-dump-"))
@@ -66,7 +75,7 @@ class TraceDumpTests(unittest.TestCase):
                    cached_rows=None, round_trip_ms=None, rx_ms=None, queued_ms=None, helper_elapsed_ms=None,
                    helper=None, reply_bytes=None, row_count=None, rows_changed=None, rows_ms=None),
             {"v": 2, "event": "open", "t": "2026-11-25T08:00:11.000Z"},
-            {"v": 1, "event": "prewarm", "t": "2026-11-25T08:00:12.000Z", "prewarm_ms": 5.0},
+            prewarm_record(12),
             # Missing fields entirely, and a non-numeric value where a number belongs.
             {"v": 1, "event": "open", "t": "2026-11-25T08:00:30.000Z", "build": NEW, "outcome": "error",
              "frame_ms": "fast", "lua_ms": True},
@@ -121,10 +130,41 @@ class TraceDumpTests(unittest.TestCase):
         self.assertEqual(result["all"]["stages"]["rows_ms"], {"n": 2, "p50": 84.0, "p95": 100.0})
 
     def test_fewer_than_requested_and_other_events(self):
-        self.write("picker-trace.jsonl", [record(5), {"v": 1, "event": "prewarm", "t": "x", "prewarm_ms": 5.0}])
+        self.write("picker-trace.jsonl", [record(5), prewarm_record(1)])
         self.assertEqual(json.loads(self.dump("--json"))["records"], 1)
         prewarm = json.loads(self.dump("--json", "--event", "prewarm"))
-        self.assertEqual(prewarm["all"]["stages"], {"prewarm_ms": {"n": 1, "p50": 5.0, "p95": 5.0}})
+        self.assertEqual(prewarm["records"], 1)
+
+    def test_prewarm_records(self):
+        # M-809: one record per config-load prewarm, grouped by build alone
+        # (a prewarm has no trigger), with outcome and ok counts only.
+        self.write("picker-trace.1.jsonl", [prewarm_record(1, OLD, process_age_ms=900.0, collect_ms=120.0)])
+        self.write("picker-trace.jsonl", [
+            record(5),
+            prewarm_record(2),
+            prewarm_record(3, process_age_ms=250.0, collect_ms=60.0, row_count=20),
+            prewarm_record(4, outcome="error", ok=False, row_count=None, collect_ms=4000.0),
+            prewarm_record(5, outcome="abandoned", ok=False, row_count=None, collect_ms=None),
+        ])
+        result = json.loads(self.dump("--json", "--event", "prewarm"))
+        self.assertEqual(result["records"], 5)
+        overall = result["all"]
+        self.assertEqual(list(overall["stages"]), ["process_age_ms", "collect_ms", "row_count"])
+        self.assertEqual(overall["stages"]["process_age_ms"], {"n": 5, "p50": 310.5, "p95": 900.0})
+        self.assertEqual(overall["stages"]["collect_ms"], {"n": 4, "p50": 82.0, "p95": 4000.0})
+        self.assertEqual(overall["stages"]["row_count"], {"n": 3, "p50": 34, "p95": 34})
+        self.assertEqual(overall["counts"], {"outcome": {"abandoned": 1, "error": 1, "rows": 3}, "ok": 3})
+        groups = {tuple(group[key] for key in trace.PREWARM_GROUP_KEYS): group for group in result["groups"]}
+        self.assertEqual(set(groups), {(OLD,), (NEW,)})
+        self.assertEqual(groups[(NEW,)]["n"], 4)
+        self.assertEqual(groups[(NEW,)]["counts"], {"outcome": {"abandoned": 1, "error": 1, "rows": 2}, "ok": 2})
+        self.assertEqual(groups[(OLD,)]["counts"], {"outcome": {"rows": 1}, "ok": 1})
+        text = self.dump("--event", "prewarm")
+        self.assertIn("\n" + NEW + " (n=4)\n", text)
+        self.assertIn("ok=2", text)
+        self.assertIn("outcomes: abandoned=1 error=1 rows=2", text)
+        for absent in ("unknown", "cached_rows", "rows_changed", "panel_key"):
+            self.assertNotIn(absent, text)
 
     def test_switch_records(self):
         # M-795: one record per Enter, in the same files as the opens.
