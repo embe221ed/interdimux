@@ -122,6 +122,7 @@ python3 macos/test_rex_theme.py
 python3 macos/test_theme.py --output /tmp/interdimux-theme-renders
 python3 macos/test_dashboard.py
 python3 macos/test_picker_cell.py
+python3 macos/test_benchmark_remote_switch.py
 python3 macos/render_fixture.py --output /tmp/interdimux-native-render
 lua tests/rex_macos.lua
 python3 macos/benchmark.py --ui --output /tmp/interdimux-macos-benchmark
@@ -192,7 +193,7 @@ python3 macos/test_live_actions.py --run-live \
   --client 'client:…' --restore-session 'session:…' --restore-window 'window:…'
 ```
 
-To time remote switches, supply a connected SSH host. This creates two disposable sessions on that host, switches between them in the selected Mac app and restores the original view. The report times when the app first reports the destination and when the helper confirms the switch. For tab and pane trials, it first displays a different tab, then invokes **Zoom Pane** in the Mac app to check which pane actually received focus. It restores the split after each check. Screen painting and the keyboard hotkey are outside the measurement.
+To time remote switches, supply a connected SSH host. This creates disposable sessions on that host (an origin and one destination per target layout), switches between them in the selected Mac app and restores the original view. The report times when the app first reports the destination and when the helper confirms the switch. For tab and pane trials, it first displays a different tab, then invokes **Zoom Pane** in the Mac app to check which pane actually received focus. It restores the split after each check. Screen painting and the keyboard hotkey are outside the measurement.
 
 ```sh
 python3 macos/benchmark_remote_switch.py --run-live --host 'my-host' \
@@ -212,7 +213,50 @@ python3 macos/benchmark_remote_switch.py --run-live --host 'my-host' --targets w
   --prepare-focus current --compare-remembered-tab --dwell-ms 250 --rounds 5
 ```
 
-Only helpers named with `--prepare-focus` receive the native picker's preparation request. The benchmark submits preparation as soon as it finds the selected row. Its dwell includes time spent preparing. The native UI also waits 80 ms for the highlight to settle before submitting that request. Repeat with `--dwell-ms 0` to measure immediate Enter. Each sample records elapsed time from activation to the first observation of the destination session and to the helper's reply. The summary separates the previously remembered and previously inactive tab cases and counts how many activations used the prepared connection.
+Only helpers named with `--prepare-focus` receive the native picker's preparation request. Like the native UI, the benchmark submits it once the row has been highlighted for 80 ms (`--prepare-delay-ms`). An Enter that comes sooner cancels it, so `--dwell-ms 0` sends no preparation, and the run warns when every dwell is at or below the delay. The M-759 numbers (303 ms arrival, 449 ms reply) were taken with preparation sent as soon as the row was found. A like-for-like re-take of them needs `--prepare-delay-ms 0`; the run header repeats this note. The dwell is counted from finding the row and includes the time spent preparing. Give several dwell values, such as `--dwell-ms 0 80 250 500`, to sweep them in one run. Each sample records elapsed time from activation to the first observation of the destination session and to the helper's reply. The summary separates the previously remembered and previously inactive tab cases and counts how many activations used the prepared client.
+
+Trials interleave the arms within each cell, and the order of cells and arms reverses each round. Each cell's summary reports the median and the 95th percentile of every timing, the number of failed activations, and how many trials reported each flag. `routes` and `by_route` split the cell by the route that served Enter (see below), so a median never mixes the parked and the one-shot route without showing it.
+
+More cells:
+
+- `--targets single` selects a tab with only one pane. Its row activates with the pane's ID, which is how the owner's remote tabs are switched. It uses a separate session with single-pane tabs A and B, and needs `--events`. Setup displays A and B once, and checks whether **Zoom Pane** works on a single pane on this build (`single_zoom` in the `setup` line). If it does, every trial checks the displayed tab with it (`displayed_check: "zoom"`). Otherwise only the Mac's resize of the target pane confirms it (`displayed_check: "size_changed"`, or false without that event). The server's tab state is never taken as proof, because the helper's own focus call sets it.
+- Single-pane targets have two cells. `target_drawn_before: true` alternates between A and B, so the target is never the tab shown last. `target_drawn_before: false` creates a new tab for that trial, which the Mac has never drawn, and closes it after the trial.
+- `--targets same` changes tab inside the destination session while the Mac displays it. The Apple Event observer cannot see a tab change, so the arrival time is empty. Use `--events` and read T2.
+- `--origins remote local` adds a disposable origin session on the home server, for the local-to-remote case. The default origin is a disposable session on the host.
+- `--alternate-sessions` creates a second destination session, and each helper process alternates between the two on consecutive Enters.
+- `--pane-lines 0 10000` creates one destination per value and interleaves them as the `load` cell, for comparing an empty pane with a large one in one run. `--streaming-pane` adds a destination where a pane outside the target tab prints a line every 100 ms.
+
+Priming (showing the destination and choosing its remembered tab) happens before the idle wait, so the Mac's state is settled when the open is sent. With `--events`, the benchmark also waits until the destination session has had no `size_changed` or `process_changed` for 300 ms, so priming cannot produce a false T2 or T3 (`last_target_event_before_start_ms`).
+
+Open-then-Enter cells reuse cached rows instead of waiting for a fresh row. Before the first trial, each helper learns the exact row IDs. Each trial sends `open` and activates the row the given number of milliseconds later. Meanwhile the benchmark polls for remote rows the way the native UI does: only when the open reply reports `remote_pending`, at 50, 100 and 200 ms, with six polls 50 ms apart only when the opening frame had no remote rows. The UI prepares only the selected row. The benchmark therefore sends preparation only while the target ranks first in the latest results, and records `target_rank` and `ui_enter` (the target was first at Enter, so a real Enter would choose it). Without a typed query the target is usually not first. `--type-query TEXT` types one character per keystroke (`--keystroke-ms`, default 70), and every keystroke must come before the earliest Enter. A keystroke resets the preparation timer and cancels a preparation already sent, as the native UI does.
+
+`--idle-s` waits before each trial until the helper has been idle that long. Open-then-Enter cells need at least 46 s, because the kept connection expires after 45 s idle (120 s lifetime); the run warns otherwise. `--idle-scope all` counts the wait from the last trial of any arm instead. `--instances N` runs N helper processes per arm in turn, so these waits overlap. Idle helpers keep their own connections, so `parked_all_helpers_at_enter` counts them across all helpers.
+
+```sh
+python3 macos/benchmark_remote_switch.py --run-live --host 'my-host' --targets window single \
+  --helper before='/path/to/Previous.app/Contents/Helpers/imux' --prepare-focus before \
+  --helper current='macos/build/Interdimux Picker.app/Contents/Helpers/imux' --prepare-focus current \
+  --enter-after-open-ms 200 500 1000 --idle-s 50 --instances 2 --rounds 10 --events --tunnel-bytes
+```
+
+`--reopen-after-s 40 --enter-after-open-ms 10000` opens the picker and waits for the fresh row. It reopens the picker 40 s later and sends Enter at 50 s. It records the kept connection created by the first open, the one alive at the reopen and the one alive at Enter, and `parked_same_process` when one process lasted throughout.
+
+Each trial records which route served Enter (`enter_route`). The helper's own `served_by_parked_connection` decides when it reports one. Otherwise a sampler reads the helper's descendant processes every 20 ms from Enter until the reply, through libproc. A kept connection is a `rex do` running the layout-and-focus script, and a one-shot focus is a `rex do` running `rex_focus_remote.lua`. So the route is `parked` when a kept connection was alive at Enter and no one-shot focus started, `oneshot` when one started, and `unknown` otherwise. `lookup_started` records an Enter-time client lookup (`--identify-remote-client`), which a prepared client id avoids. `parked_new_since_open` counts kept connections that the trial's own open created before Enter, as opposed to one left by an earlier trial.
+
+`--events` records `rex events --all --json` through the SSH forward from the destination server, for the whole run. `--events home destination` adds the home server, for `home_client_changed_ms`. A reader thread stamps each line when it arrives. Session events of sessions outside the test are counted without being parsed. At startup each stream must show the `client_joined` of a read-only call (`events_verified` in the `run` line), or the run stops before its first GUI action. Each trial makes one more read-only call per stream and checks that its `client_joined` arrived and that the reader is still running (`events_health`, `marks_valid`). Otherwise the marks are `"invalid"` rather than empty. The server closes a reader that falls 8 MiB behind, after which an empty mark would mean nothing. Each valid trial reports these marks, in ms after Enter. A missing mark is empty.
+
+- T1 (`t1_ms`): the destination's `client_performed` for the Mac's client.
+- T2 (`t2_ms`): the first `size_changed` of a target-tab pane owned by the Mac's client on that server. That client is the one sharing the forward's peer process with the benchmark's own connection (`destination_client_rule: "pid"`). With no such client, nothing is filtered by owner and `marks.size_changed_owners` lists the owners seen.
+- T3 (`t3_ms`): the first `process_changed` of a target-tab pane with a new generation.
+- T4 (`t4_ms`, with `--tunnel-bytes`): the sample after the last rise of the tunnel's received bytes. The rise happened after `t4_after_ms`.
+
+`marks` also counts the panes of the destination session that were resized or reported a new process generation. It also gives the first time of each event type. Marks are collected for up to `--marks-wait-ms` (default 2000) before the **Zoom Pane** check, which resizes panes itself. Destination events arrive about one round trip after the Mac acted. `--check-first-tab` cannot be combined with `--events`, because its probe would end the marks before T2 and T3 arrive. `--log-dir DIR` keeps the stamped streams and the helper logs.
+
+`--tunnel-bytes` samples the received and sent bytes of the SSH tunnel process with `nettop` from before the open until the burst is over. One sample takes about 120 ms, so the samples are about 150 ms apart, and T4 has that resolution. The burst is over when fewer than `--burst-quiet-bytes` (default 4096) arrive in 500 ms, in a window that starts after the helper's reply, or `--burst-max-s` after Enter (`burst_complete`). Before the first trial the run measures the idle byte rate for `--baseline-s` (default 5) with the recorders and helpers running (`tunnel_baseline`). `burst_bytes_in` and `burst_bytes_out` count from the last sample before Enter, minus that rate. `tunnel_bytes_in` and `tunnel_bytes_out` count from before the open. The counter covers the whole SSH connection, including the Mac's other remote sessions and the helper's own refresh. The `run` line also records the round trip through the route (`rtt`): 20 `server.status` calls on one `rex do` connection, minus the same script with none.
+
+Each trial records `helper_idle_s` (since that helper last worked) and `route_idle_s` (since the benchmark's own last CLI call through the route, at Enter). `route_idle_s` does not cover the helper's or the Mac's own traffic on the tunnel; the tunnel bytes do. Reply fields such as `prepared_client_used`, `served_by_parked_connection` and `timing_ms` are copied when a helper reports them, and are empty otherwise.
+
+When an activation fails, the benchmark kills every process the helper started and keeps observing the Mac until the server's `client.perform` timeout has passed, so a late select cannot land in the next trial. An activation with no reply at all (a helper timeout) ends the run after that, with the view restored and the sessions removed. At the end, every helper's processes are killed before the view is restored.
 
 To measure cold discovery without switching the Mac app, use a host with an existing session. Each sample starts a fresh helper. The report times the first local result and the first actionable row for the exact remote session.
 

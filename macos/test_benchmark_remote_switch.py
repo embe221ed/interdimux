@@ -1,0 +1,882 @@
+#!/usr/bin/env python3
+"""Offline checks of the remote-switch benchmark's pure functions. Contacts no Rex server.
+
+The process checks start and kill only their own `sleep` processes.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import benchmark_remote_switch as bench  # noqa: E402
+
+
+MAC = "client:mac"
+OTHER = "client:ipad"
+ROUTE = "/Users/u/Library/Application Support/rex/ssh/f.sock"
+SCRIPT = Path(__file__).resolve().parent / "benchmark_remote_switch.py"
+
+
+def block_event(session, block, name, **payload):
+    return {"type": "session_event", "payload": {"session_id": session, "event": {
+        "type": "block_event", "payload": {"block_id": block, "creator_name": "com.superlogical.terminal",
+                                           "name": name, "payload": payload}}}}
+
+
+def lines(*pairs):
+    # Canned `rex events --json` lines with receipt times, parsed like the recorder does.
+    return [(stamp, json.loads(json.dumps(event))) for stamp, event in pairs]
+
+
+class EventMarks(unittest.TestCase):
+    def test_unwrap_shapes(self):
+        self.assertEqual(bench.unwrap_event({"type": "client_left", "payload": {"client_id": "c"}}),
+                         ("client_left", None, None, {"client_id": "c"}))
+        self.assertEqual(bench.unwrap_event(block_event("s", "b", "size_changed", columns=80))[:3],
+                         ("block_event:size_changed", "s", "b"))
+        self.assertEqual(bench.unwrap_event(block_event("s", "b", "com.superlogical.terminal.process_changed"))[0],
+                         "block_event:process_changed")
+        window = {"type": "session_event", "payload": {"session_id": "s", "event": {
+            "type": "active_window_changed", "payload": {"window_id": "w"}}}}
+        self.assertEqual(bench.unwrap_event(window), ("active_window_changed", "s", None, {"window_id": "w"}))
+        self.assertEqual(bench.unwrap_event({"type": None, "payload": []})[0], None)
+
+    def test_marks_from_canned_lines(self):
+        events = lines(
+            (9.0, block_event("s", "b2", "process_changed", generation=4)),
+            (9.5, block_event("s", "b1", "process_changed", generation=7)),
+            (10.02, {"type": "client_joined", "payload": {"client": {"client_id": "client:cli"}}}),
+            (10.05, block_event("s", "b1", "size_changed", columns=90, rows=21, owner=OTHER)),
+            (10.10, block_event("s", "b1", "process_changed", generation=7)),
+            (10.12, {"type": "client_performed", "payload": {"client_id": MAC, "action": "pane.zoom"}}),
+            (10.15, {"type": "client_performed", "payload": {"client_id": MAC, "action": "session.select",
+                                                             "performed_by": MAC}}),
+            (10.20, block_event("s", "b2", "process_changed", generation=5)),
+            (10.25, block_event("s", "b1", "process_changed", generation=8)),
+            (10.30, block_event("s", "b1", "size_changed", columns=184, rows=43, owner=MAC,
+                                principal={"pid": 7415})),
+            (10.40, block_event("s", "b9", "size_changed", owner=MAC)),
+            (11.50, block_event("s", "b1", "size_changed", owner=MAC)),
+        )
+        marks = bench.trial_marks(events, 10.0, 11.0, MAC, ["b1"], ["b1", "b2"])
+        self.assertEqual(marks["t1_ms"], 150.0)
+        self.assertEqual(marks["t1_action"], "session.select")
+        self.assertIsNone(marks["t1_error"])
+        # The other client's resize and the unchanged generation are not marks.
+        self.assertEqual((marks["t2_ms"], marks["t2_block"], marks["t2_owner_matched"]), (300.0, "b1", True))
+        self.assertEqual((marks["t3_ms"], marks["t3_block"]), (250.0, "b1"))
+        self.assertEqual((marks["t3_generation"], marks["t3_previous_generation"]), (8, 7))
+        self.assertEqual(marks["process_changed_blocks"], 2)
+        self.assertEqual(marks["size_changed_blocks"], 1)
+        self.assertEqual(marks["first_ms"]["client_joined"], 20.0)
+        self.assertEqual(marks["first_ms"]["block_event:size_changed"], 50.0)
+        self.assertNotIn("size_changed_owners", marks)
+
+    def test_missing_marks_are_none(self):
+        marks = bench.trial_marks([], 1.0, 2.0, MAC, ["b"], ["b"])
+        self.assertTrue(all(marks[key] is None for key in ("t1_ms", "t2_ms", "t3_ms", "client_changed_ms")))
+        self.assertEqual(marks["first_ms"], {})
+        # A first process_changed with no earlier generation counts; an owner-less resize is unverified.
+        events = lines((1.1, block_event("s", "b", "process_changed", generation=1)),
+                       (1.2, block_event("s", "b", "size_changed")))
+        marks = bench.trial_marks(events, 1.0, 2.0, MAC, ["b"], [])
+        self.assertEqual((marks["t3_ms"], marks["t3_previous_generation"]), (100.0, None))
+        self.assertEqual((marks["t2_ms"], marks["t2_owner_matched"]), (200.0, None))
+        # Without a known client id any client_performed is T1, and errors are reported.
+        failed = lines((1.3, {"type": "client_performed", "payload": {"error": {"code": "internal", "message": "x"}}}))
+        marks = bench.trial_marks(failed, 1.0, 2.0)
+        self.assertEqual((marks["t1_ms"], marks["t1_error"]), (300.0, "internal"))
+
+    def test_unknown_client_lists_owners_instead_of_filtering(self):
+        events = lines((1.1, block_event("s", "b", "size_changed", owner=OTHER)),
+                       (1.2, block_event("s", "b", "size_changed", owner=MAC)))
+        marks = bench.trial_marks(events, 1.0, 2.0, None, ["b"], ["b"])
+        self.assertEqual((marks["t2_ms"], marks["t2_owner_matched"]), (100.0, None))
+        self.assertEqual(marks["size_changed_owners"], sorted([OTHER, MAC]))
+
+    def test_home_client_changed(self):
+        events = lines((5.2, {"type": "client_changed", "payload": {"client": {"client_id": "client:other"}}}),
+                       (5.3, {"type": "client_changed", "payload": {"client": {"client_id": MAC}}}))
+        self.assertEqual(bench.trial_marks(events, 5.0, 6.0, MAC)["client_changed_ms"], 300.0)
+
+    def test_prefilter_parses_only_owned_session_lines(self):
+        owned = {"session:mine": "label"}
+        self.assertTrue(bench.keeps_line(b'{"type":"client_joined","payload":{}}', owned))
+        self.assertTrue(bench.keeps_line(json.dumps(block_event("session:mine", "b", "size_changed")).encode(), owned))
+        self.assertFalse(bench.keeps_line(json.dumps(block_event("session:other", "b", "title_changed")).encode(), owned))
+        self.assertFalse(bench.keeps_line(b'{"type": "session_event", "payload": {}}', ()))
+
+
+class Clients(unittest.TestCase):
+    def client(self, client_id, pid, **overrides):
+        client = {"client_id": client_id, "connection_state": "connected",
+                  "info": {"kind": "app", "platform": "macos"},
+                  "principal": {"kind": "peer", "transport": "unix", "pid": pid}}
+        client.update(overrides)
+        return client
+
+    def test_pid_match_only(self):
+        self.assertEqual(bench.forwarded_mac_client([self.client(MAC, 42), self.client(OTHER, 7)], 42), MAC)
+        # The single macOS app is not chosen when its pid differs: no "only app" fallback.
+        self.assertIsNone(bench.forwarded_mac_client([self.client(MAC, 7)], 42))
+        self.assertIsNone(bench.forwarded_mac_client([self.client(MAC, 42)], None))
+        self.assertIsNone(bench.forwarded_mac_client([self.client(MAC, 42, connection_state="lost")], 42))
+        tcp = self.client(MAC, 42, principal={"kind": "peer", "transport": "tcp", "pid": 42})
+        self.assertIsNone(bench.forwarded_mac_client([tcp], 42))
+        self.assertIsNone(bench.forwarded_mac_client([self.client(MAC, 42), self.client(OTHER, 42)], 42))
+
+
+class FakeServer(bench.Server):
+    def __init__(self, failing):
+        super().__init__(rex=None)
+        self.failing, self.destroyed = failing, []
+        self.owned = {"s1": "a", "s2": "b", "s3": "c"}
+
+    def destroy(self, sid, label):
+        if sid in self.failing:
+            raise RuntimeError("transient")
+        self.destroyed.append(sid)
+
+    def api(self, method, **arguments):
+        return {"sessions": [{"session_id": sid} for sid in self.failing]}
+
+
+class Cleanup(unittest.TestCase):
+    def test_every_session_is_tried_before_failing(self):
+        server = FakeServer({"s1"})
+        with self.assertRaises(RuntimeError) as raised:
+            server.cleanup()
+        self.assertEqual(server.destroyed, ["s2", "s3"])
+        self.assertIn("a: transient", str(raised.exception))
+        self.assertIn("still present: a", str(raised.exception))
+        FakeServer(set()).cleanup()
+
+
+class Processes(unittest.TestCase):
+    PS = "\n".join([
+        "  100     1 /usr/bin/ssh -N -T -o ControlPath=none -L " + ROUTE + ":/run/user/1/rex/server.sock -- ssh://h",
+        "  200     1 /path/imux macos-serve",
+        "  201   200 /path/rex --autostart=false --server=" + ROUTE + " do -e local function layout()\n-- x",
+        "  202   200 /path/rex --autostart=false --server=" + ROUTE + " do -e -- Only read the layout",
+        "  203   201 /path/rex --server=" + ROUTE + " do -e local function layout()",
+        "  204   200 /path/rex --autostart=false --server=krootabulon do -e local target = rex.args\nlocal x",
+        "  205   204 /path/imux macos-serve --identify-remote-client 7415 birth host session:x",
+        "  206   200 /path/InterdimuxPicker --prepare-remote-client 7415 birth",
+        "  300     1 /path/rex --server=" + ROUTE + " do -e local function layout()",
+        "  400     1 /path/imux macos-serve",
+        "  401   400 /path/rex --server=" + ROUTE + " do -e local function layout()",
+        "garbage",
+    ])
+
+    def table(self, roots, keep=None):
+        children, commands = bench.parse_ps(self.PS)
+        table = bench.descendants(roots, lambda pid: children.get(pid, ()), commands.get)
+        return {pid: entry for pid, entry in table.items() if keep is None or pid in keep}
+
+    def test_tunnel_and_kinds(self):
+        self.assertEqual(bench.parse_nettop(",bytes_in,bytes_out,\r\nssh.30461,9029103,464290,\r\n", 30461),
+                         (9029103, 464290))
+        self.assertIsNone(bench.parse_nettop(",bytes_in,bytes_out,\r\n", 30461))
+        self.assertEqual(bench.tunnel_pid(self.PS, ROUTE), 100)
+        self.assertIsNone(bench.tunnel_pid(self.PS, "/elsewhere.sock"))
+        table = self.table([200, 400])
+        self.assertEqual(sorted(table), [201, 202, 203, 204, 205, 206, 401])
+        self.assertEqual(table[205][0], 200)
+        endpoints = (ROUTE, "krootabulon")
+        kinds = {pid: bench.process_kind(command, endpoints) for pid, (_, command) in table.items()}
+        self.assertEqual(kinds, {201: "parked", 202: None, 203: "parked", 204: "oneshot", 205: "lookup",
+                                 206: "prepare", 401: "parked"})
+        self.assertEqual(bench.own_parked(table, 200, endpoints), [201, 203])
+        self.assertEqual(bench.own_parked(table, 200, ("/elsewhere.sock",)), [])
+
+    def test_route_evidence(self):
+        endpoints = (ROUTE, "krootabulon")
+        at_enter = self.table([200, 400], keep={201, 206, 401})
+        samples = [(10.02, self.table([200, 400], keep={201, 206, 401})),
+                   (10.04, self.table([200, 400], keep={201, 204, 401})),
+                   (10.30, self.table([200, 400], keep={201, 204, 205, 401}))]
+        evidence = bench.route_evidence(at_enter, samples, 200, endpoints, 10.0)
+        self.assertEqual((evidence["parked_at_enter"], evidence["parked_pids_at_enter"]), (1, [201]))
+        self.assertEqual(evidence["parked_all_helpers_at_enter"], 2)
+        self.assertTrue(evidence["prepare_lookup_at_enter"])
+        self.assertEqual((evidence["oneshot_focus"], evidence["oneshot_seen_ms"]), (True, 40.0))
+        self.assertEqual((evidence["lookup_started"], evidence["lookup_seen_ms"]), (True, 300.0))
+        self.assertEqual(bench.enter_route({"type": "activated"}, evidence), ("oneshot", "processes"))
+        quiet = bench.route_evidence(at_enter, [(10.1, at_enter)], 200, endpoints, 10.0)
+        self.assertFalse(quiet["oneshot_focus"] or quiet["lookup_started"])
+        self.assertEqual(bench.enter_route({"type": "activated"}, quiet), ("parked", "processes"))
+        self.assertEqual(bench.enter_route(None, quiet), ("unknown", None))
+        # The helper's own field wins when it reports one.
+        self.assertEqual(bench.enter_route({"served_by_parked_connection": False}, quiet), ("oneshot", "reply"))
+        self.assertEqual(bench.enter_route({"served_by_parked_connection": True}, evidence), ("parked", "reply"))
+        self.assertEqual(bench.enter_route(None, evidence, native=True), ("native", "driver"))
+
+    def test_procargs(self):
+        raw = (3).to_bytes(4, "little") + b"/bin/rex\0\0\0rex\0do\0-e\0local target = rex.args\nx\0ENV=1\0"
+        self.assertEqual(bench.procargs_command(raw), "rex do -e")
+        raw = (4).to_bytes(4, "little") + b"/bin/rex\0\0rex\0do\0-e\0local target = rex.args\nx\0ENV=1\0"
+        self.assertEqual(bench.procargs_command(raw), "rex do -e local target = rex.args\nx")
+        self.assertIsNone(bench.procargs_command(b"\0"))
+
+    @unittest.skipUnless(sys.platform == "darwin", "libproc is macOS only")
+    def test_live_tree_walk_and_kill(self):
+        # A shell with a child and a grandchild; kill_tree must reach the grandchild too.
+        root = subprocess.Popen(["/bin/sh", "-c", "/bin/sh -c '/bin/sleep 30; :' & /bin/sleep 31; wait"],
+                                start_new_session=True)
+        try:
+            deadline = time.monotonic() + 3
+            while True:
+                table = bench.process_table([root.pid])
+                if sum(command.startswith("/bin/sleep ") for _, command in table.values()) == 2:
+                    break
+                self.assertLess(time.monotonic(), deadline, table)
+                time.sleep(.02)
+            started = time.monotonic()
+            bench.process_table([root.pid])
+            self.assertLess(time.monotonic() - started, .05)
+            pids = list(table)
+            self.assertEqual(bench.kill_tree([root.pid]), len(pids))
+            self.assertFalse(any(bench.process_alive(pid) for pid in pids))
+            self.assertEqual(bench.process_table([root.pid]), {})
+        finally:
+            root.kill()
+            root.wait()
+
+
+class Burst(unittest.TestCase):
+    def test_quiet_window_starts_after_the_reply(self):
+        samples = [(0.0, 100, 10), (0.15, 100, 10), (0.30, 100, 10), (0.45, 100, 10), (0.60, 100, 10)]
+        # Quiet right after Enter does not end the watch before the reply.
+        self.assertFalse(bench.burst_quiet(samples, 0.3, 4096, .5))
+        self.assertTrue(bench.burst_quiet(samples, 0.0, 4096, .5))
+        busy = samples + [(0.75, 90000, 11)]
+        self.assertFalse(bench.burst_quiet(busy, 0.0, 4096, .5))
+        # The baseline rate is allowed on top of the quiet threshold.
+        self.assertTrue(bench.burst_quiet([(0, 0, 0), (1.0, 5000, 0)], 0, 4096, .5, baseline_in=1000))
+
+    def test_t4_and_bytes(self):
+        samples = [(9.9, 1000, 100), (10.1, 1200, 150), (10.25, 60000, 400), (10.4, 900000, 900),
+                   (10.55, 900500, 950), (10.7, 900600, 960), (10.85, 900700, 970)]
+        stats = bench.burst_stats(samples, 10.0, baseline=(0.0, 0.0))
+        self.assertEqual((stats["t4_ms"], stats["t4_after_ms"]), (400.0, 250.0))
+        self.assertEqual(stats["burst_bytes_in"], 900700 - 1000)
+        self.assertEqual(stats["burst_bytes_out"], 970 - 100)
+        self.assertEqual(stats["burst_from_ms"], -100.0)
+        with_baseline = bench.burst_stats(samples, 10.0, baseline=(100.0, 0.0))
+        self.assertEqual(with_baseline["burst_bytes_in"], round(900700 - 1000 - 100 * .95))
+        self.assertEqual(bench.burst_stats(samples[:1], 10.0), {})
+        flat = bench.burst_stats([(9.9, 5, 5), (10.2, 5, 5)], 10.0)
+        self.assertIsNone(flat["t4_ms"])
+
+
+class Helpers(unittest.TestCase):
+    def test_prepare_follows_the_ui_timer(self):
+        self.assertTrue(bench.sends_prepare(0, 0))
+        self.assertFalse(bench.sends_prepare(80, 0))
+        self.assertFalse(bench.sends_prepare(80, 80))
+        self.assertTrue(bench.sends_prepare(80, 250))
+
+    def test_reply_fields_tolerate_old_helpers(self):
+        self.assertEqual(bench.reply_fields({"id": 3, "type": "activated"}),
+                         {"prepared_client_used": None, "served_by_parked_connection": None, "timing_ms": None})
+        fields = bench.reply_fields({"id": 3, "type": "activated", "prepared_client_used": True,
+                                     "served_by_parked_connection": False, "timing_ms": {"perform": 51.2},
+                                     "route": "parked"})
+        self.assertEqual(fields["timing_ms"], {"perform": 51.2})
+        self.assertEqual(fields["reply_extra"], {"route": "parked"})
+
+    def test_cases(self):
+        cases = list(bench.trial_cases(("session", "window", "single"), True, [0, 500], None))
+        self.assertEqual([(c["target"], c.get("prior_tab"), c.get("target_drawn_before"), c["dwell_ms"]) for c in cases], [
+            ("session", None, None, 0), ("session", None, None, 500),
+            ("window", "inactive", None, 0), ("window", "inactive", None, 500),
+            ("window", "remembered", None, 0), ("window", "remembered", None, 500),
+            ("single", None, True, 0), ("single", None, True, 500),
+            ("single", None, False, 0), ("single", None, False, 500)])
+        self.assertTrue(all(c["load"] == "empty" and c["origin"] == "remote" for c in cases))
+        cases = list(bench.trial_cases(("pane", "same"), False, [0], [200, 1000], ("remote", "local"),
+                                       ("empty", "lines:10000")))
+        pane = [(c["origin"], c["load"], c["enter_after_open_ms"]) for c in cases if c["target"] == "pane"]
+        self.assertEqual(len(pane), 8)
+        self.assertEqual(pane[:3], [("remote", "empty", 200), ("remote", "empty", 1000), ("remote", "lines:10000", 200)])
+        same = [c for c in cases if c["target"] == "same"]
+        self.assertEqual(len(same), 4)
+        self.assertTrue(all("origin" not in c for c in same))
+
+    def test_summary(self):
+        rows = [{"helper": "new", "target": "window", "load": "empty", "prior_tab": "inactive", "dwell_ms": 0,
+                 "app_selected_ms": v, "ack_ms": v + 100, "t2_ms": "invalid" if v > 250 else None,
+                 "prepared_client_used": v > 150, "enter_route": "parked" if v < 250 else "oneshot",
+                 "displayed_check": False, "marks_valid": v < 250}
+                for v in (100.0, 200.0, 300.0)]
+        rows += [{"helper": "old", "target": "window", "load": "empty", "prior_tab": "inactive", "dwell_ms": 0,
+                  "app_selected_ms": 400.0, "ack_ms": 500.0, "prepared_client_used": False, "enter_route": "oneshot"},
+                 {"helper": "old", "target": "window", "load": "empty", "prior_tab": "inactive", "dwell_ms": 0,
+                  "error": "Helper activate failed: x", "ack_ms": 5000.0, "app_selected_ms": None,
+                  "enter_route": "unknown"}]
+        old, new = bench.summarize(rows, ["old", "new"])
+        self.assertEqual((old["helper"], old["trials"], old["errors"], old["ack_ms"]), ("old", 2, 1, 500.0))
+        self.assertEqual((new["app_selected_ms"], new["p95"]["app_selected_ms"]), (200.0, 290.0))
+        self.assertNotIn("t2_ms", new["median"])
+        self.assertEqual((new["prepared_client_used_trials"], new["prepared_client_used_reported"]), (2, 3))
+        self.assertEqual((new["displayed_check_trials"], new["displayed_check_reported"]), (0, 3))
+        self.assertEqual((new["marks_valid_trials"], new["marks_valid_reported"]), (2, 3))
+        self.assertEqual(new["routes"], {"parked": 2, "oneshot": 1})
+        self.assertEqual(new["by_route"]["parked"]["app_selected_ms"], 150.0)
+        self.assertEqual(new["by_route"]["oneshot"]["ack_ms"], 400.0)
+        self.assertEqual(old["by_route"]["unknown"], {"trials": 1, "errors": 1})
+        self.assertEqual(bench.percentile([5.0], .95), 5.0)
+
+    def test_pane_command_and_loads(self):
+        self.assertEqual(bench.pane_command(0), ("/bin/cat",))
+        command = bench.pane_command(10000)
+        self.assertEqual(command[:2], ("/bin/sh", "-c"))
+        self.assertIn("i<=10000", command[2])
+        self.assertTrue(command[2].endswith("; exec /bin/cat"))
+        self.assertEqual((bench.load_name(0), bench.load_name(10000)), ("empty", "lines:10000"))
+        self.assertEqual(bench.load_commands("empty"), (("/bin/cat",), None))
+        self.assertEqual(bench.load_commands("lines:5")[0], bench.pane_command(5))
+        self.assertEqual(bench.load_commands("stream"), (("/bin/cat",), bench.STREAM))
+
+    def test_warnings(self):
+        class Args:
+            enter_after_open_ms, idle_s, prepare_focus, prepare_delay_ms, dwell_ms = [500], 0, [], 80, [0]
+        warnings, notes = bench.run_warnings(Args)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("idles out after 45 s", warnings[0])
+        Args.idle_s = 46
+        self.assertEqual(bench.run_warnings(Args), ([], []))
+        Args.enter_after_open_ms, Args.prepare_focus, Args.dwell_ms = None, ["current"], [0, 80]
+        warnings, notes = bench.run_warnings(Args)
+        self.assertIn("sends no preparation", warnings[0])
+        self.assertIn("--prepare-delay-ms 0", notes[0])
+        Args.dwell_ms = [0, 500]
+        self.assertEqual(len(bench.run_warnings(Args)[0]), 0)
+
+    def test_rejected_option_combinations(self):
+        base = [sys.executable, str(SCRIPT), "--run-live", "--host", "h", "--helper", "a=/nonexistent"]
+        for extra, message in (
+                (["--targets", "window", "--events", "--check-first-tab"], "without --events"),
+                (["--targets", "single"], "--targets single needs --events"),
+                (["--targets", "single", "--events", "home"], "--targets single needs --events"),
+                (["--targets", "window", "--events", "elsewhere"], "destination and home"),
+                (["--targets", "window", "--enter-after-open-ms", "200", "--type-query", "abc"], "every keystroke"),
+                (["--targets", "window", "--ui-keeps-prepare", "a"], "unrecognized")):
+            process = subprocess.run(base + extra, capture_output=True, text=True, timeout=20,
+                                     env={**os.environ, "INTERDIMUX_REX_BIN": "/nonexistent"})
+            self.assertEqual(process.returncode, 2, (extra, process.stderr))
+            self.assertIn(message, process.stderr, extra)
+
+
+class FakeHelper:
+    """Replies like the helper; the target ranks first only once the query is complete."""
+
+    def __init__(self, pending_polls=2, ranked_at=""):
+        self.sent = []
+        self.pending_polls = pending_polls
+        self.ranked_at = ranked_at
+
+    def rows(self, query):
+        target = {"id": "t", "kind": "window", "host": "h", "session_id": "s"}
+        other = {"id": "o", "kind": "session", "session_id": "x"}
+        return [target, other] if query == self.ranked_at else [other, target]
+
+    def request(self, request_type, expected="results", **fields):
+        self.sent.append((request_type, fields.get("query")))
+        if request_type == "remote_update":
+            self.pending_polls -= 1
+            return {"type": "remote_update", "pending": self.pending_polls > 0, "changed": self.pending_polls == 1}
+        return {"type": expected, "rows": self.rows(fields.get("query"))}
+
+
+def opened(helper, pending=True, remote_rows=True, query=""):
+    rows = helper.rows(query) if remote_rows else [{"id": "o", "kind": "session"}]
+    return {"type": "results", "remote_pending": pending, "rows": rows}
+
+
+class UiTimeline(unittest.TestCase):
+    def run_ui(self, helper, reply, seconds, hooks=(), **options):
+        ui = bench.UiEmulation(helper, "t", **options)
+        now = time.monotonic()
+        ui.run(reply, now, now + seconds, [(now + offset, hook) for offset, hook in hooks])
+        return ui, [t for t, _ in helper.sent]
+
+    def test_typing_resets_preparation_like_bc7c61a(self):
+        helper = FakeHelper(ranked_at="ab")
+        hooked = []
+        ui, types = self.run_ui(helper, opened(helper), .3, [(.01, lambda: hooked.append(True))],
+                                prepare=True, delay_s=.05, text="ab", keystroke_s=.02)
+        self.assertEqual(hooked, [True])
+        self.assertEqual([q for t, q in helper.sent if t == "query"][:2], ["a", "ab"])
+        # One preparation, only after the last keystroke made the target rank first, and none cancelled.
+        self.assertEqual(types.count("prepare_remote_focus"), 1)
+        self.assertGreater(types.index("prepare_remote_focus"), max(i for i, (t, q) in enumerate(helper.sent) if q == "ab"))
+        self.assertEqual((ui.stats["cancels"], ui.rank), (0, 0))
+
+    def test_poll_cadence_follows_the_open_reply(self):
+        # Not pending at open: the UI never polls.
+        helper = FakeHelper(pending_polls=5)
+        ui, types = self.run_ui(helper, opened(helper, pending=False), .2, prepare=False, delay_s=.08)
+        self.assertNotIn("remote_update", types)
+        # Cached remote rows: 50, then 100, then 200 ms (polls at about 50, 150 and 350 ms).
+        helper = FakeHelper(pending_polls=99)
+        ui, types = self.run_ui(helper, opened(helper), .3, prepare=False, delay_s=.08)
+        self.assertEqual(ui.stats["polls"], 2)
+        # No remote rows in the opening frame: six polls 50 ms apart.
+        helper = FakeHelper(pending_polls=99)
+        ui, types = self.run_ui(helper, opened(helper, remote_rows=False), .38, prepare=False, delay_s=.08)
+        self.assertEqual(ui.stats["polls"], 6)
+
+    def test_no_preparation_unless_the_target_is_selected(self):
+        helper = FakeHelper(pending_polls=0, ranked_at="never")
+        ui, types = self.run_ui(helper, opened(helper), .2, prepare=True, delay_s=.02)
+        self.assertNotIn("prepare_remote_focus", types)
+        self.assertEqual(ui.rank, 1)
+        helper = FakeHelper(pending_polls=0)
+        ui, types = self.run_ui(helper, opened(helper), .1, prepare=True, delay_s=.02)
+        self.assertEqual((types.count("prepare_remote_focus"), ui.rank, ui.sent), (1, 0, True))
+
+    def test_enter_before_the_timer_sends_nothing(self):
+        helper = FakeHelper(pending_polls=0)
+        ui, types = self.run_ui(helper, opened(helper), .05, prepare=True, delay_s=.2)
+        self.assertNotIn("prepare_remote_focus", types)
+
+    def test_keystroke_cancels_a_sent_preparation(self):
+        helper = FakeHelper(pending_polls=0, ranked_at="x")
+        helper.ranked_at = None
+        # The target ranks first at open and after typing "x".
+        helper.rows = lambda query: [{"id": "t", "kind": "window", "host": "h", "session_id": "s"}]
+        ui, types = self.run_ui(helper, opened(helper), .15, prepare=True, delay_s=.01, text="x", keystroke_s=.06)
+        self.assertEqual(types.count("cancel_remote_focus"), 1)
+        self.assertEqual(types.count("prepare_remote_focus"), 2)
+        self.assertEqual(ui.stats["keystrokes"], 1)
+
+
+class Recorder(unittest.TestCase):
+    def test_reader_filters_stamps_and_reports_health(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            stream = Path(temp) / "events.jsonl"
+            events = [{"type": "client_joined", "payload": {"client": {"client_id": "client:cli"}}},
+                      block_event("session:mine", "b", "size_changed", owner=MAC),
+                      block_event("session:other", "x", "title_changed", title="secret"),
+                      block_event("session:mine", "b", "title_changed", title="t")]
+            stream.write_text("".join(json.dumps(e) + "\n" for e in events) + "not json\n")
+            fake = Path(temp) / "rex"
+            # Print the canned stream, then stay connected like `rex events` does.
+            fake.write_text("#!/bin/sh\ncat '%s'\nexec /bin/sleep 30\n" % stream)
+            fake.chmod(0o700)
+            rex = type("FakeRex", (), {"executable": str(fake), "environment": dict(os.environ)})()
+            started = time.monotonic()
+            recorder = bench.EventRecorder(rex, "destination", "/tmp/fake.sock", owned=lambda: {"session:mine": "l"})
+            try:
+                deadline = time.monotonic() + 5
+                while len(recorder.events()) < 3:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.02)
+                time.sleep(.1)
+                self.assertTrue(recorder.alive())
+                self.assertEqual(recorder.joined(started, time.monotonic()), 1)
+                self.assertIsNotNone(recorder.last_session_event("session:mine"))
+                self.assertIsNone(recorder.last_session_event("session:other"))
+                self.assertEqual(recorder.prefiltered, 1)
+                self.assertEqual(recorder.unparsed, 1)
+                self.assertNotIn("secret", json.dumps(recorder.events()))
+            finally:
+                report = recorder.stop()
+            self.assertFalse(recorder.alive())
+            self.assertEqual((report["events_kept"], report["prefiltered"], report["closed_early"]), (3, 1, False))
+
+
+class FakeTunnel:
+    def __init__(self, values, delay=.01):
+        self.values, self.delay = list(values), delay
+
+    def sample(self):
+        time.sleep(self.delay)
+        return self.values.pop(0) if len(self.values) > 1 else self.values[0]
+
+
+class TunnelWatching(unittest.TestCase):
+    def setUp(self):
+        self.interval = bench.TunnelWatch.INTERVAL, bench.TunnelWatch.WINDOW
+        bench.TunnelWatch.INTERVAL, bench.TunnelWatch.WINDOW = .02, .1
+
+    def tearDown(self):
+        bench.TunnelWatch.INTERVAL, bench.TunnelWatch.WINDOW = self.interval
+
+    def test_stops_when_quiet_after_the_reply(self):
+        values = [(100, 1)] * 5 + [(5000, 2), (90000, 3), (200000, 4)] + [(200100, 5)] * 30
+        watch = bench.TunnelWatch(FakeTunnel(values), quiet_bytes=1000, max_s=5).start()
+        time.sleep(.05)
+        watch.enter = time.monotonic()
+        time.sleep(.05)
+        watch.not_before = time.monotonic()
+        self.assertTrue(watch.wait(3))
+        watch.stop()
+        self.assertFalse(watch.capped)
+        stats = bench.burst_stats(watch.samples, watch.enter)
+        self.assertIsNotNone(stats["t4_ms"])
+        self.assertGreater(stats["burst_bytes_in"], 190000)
+
+    def test_caps_a_link_that_never_goes_quiet(self):
+        counter = iter(range(0, 10 ** 9, 50000))
+        tunnel = type("Busy", (), {"sample": lambda self: (time.sleep(.01), (next(counter), 0))[1]})()
+        watch = bench.TunnelWatch(tunnel, quiet_bytes=1000, max_s=.2).start()
+        watch.enter = watch.not_before = time.monotonic()
+        self.assertTrue(watch.wait(3))
+        watch.stop()
+        self.assertTrue(watch.capped)
+
+
+class FakeRemote:
+    """An in-memory Rex server with the calls LiveRun makes."""
+
+    def __init__(self, physical="phys", single_zoom=True):
+        self.route, self.physical, self.owned, self.last_used = "/tmp/imux-fake.sock", physical, {}, None
+        self.sessions, self.counter, self.single_zoom, self.cleaned = {}, 0, single_zoom, False
+
+    def next_id(self, prefix):
+        self.counter += 1
+        return "%s:%d" % (prefix, self.counter)
+
+    def touch(self):
+        self.last_used = time.monotonic()
+
+    def window(self, session, block):
+        return next(w for w in self.sessions[session]["windows"] if block in w["blocks"])
+
+    def new(self, label, window="First", command=()):
+        sid = self.next_id("session")
+        self.owned[sid] = label
+        block = self.next_id("block")
+        self.sessions[sid] = {"windows": [{"window_id": self.next_id("window"), "blocks": [block],
+                                           "focused": block, "zoomed": None}]}
+        self.sessions[sid]["active"] = self.sessions[sid]["windows"][0]["window_id"]
+        self.touch()
+        return sid
+
+    def tab(self, session, label, command=()):
+        block = self.next_id("block")
+        self.sessions[session]["windows"].append({"window_id": self.next_id("window"), "blocks": [block],
+                                                  "focused": block, "zoomed": None})
+        self.touch()
+
+    def split(self, session, block, label, command=()):
+        self.window(session, block)["blocks"].append(self.next_id("block"))
+        self.touch()
+
+    def close_window(self, session, window):
+        self.sessions[session]["windows"] = [w for w in self.sessions[session]["windows"] if w["window_id"] != window]
+        self.touch()
+
+    def view(self, session):
+        assert session in self.owned
+        self.touch()
+        data = self.sessions[session]
+        return {"active_window_id": data["active"],
+                "windows": [{"window_id": w["window_id"], "focused_block_id": w["focused"],
+                             "zoomed_block_id": w["zoomed"],
+                             "layers": [{"blocks": [{"block_id": b} for b in w["blocks"]]}]} for w in data["windows"]]}
+
+    def focus(self, session, block):
+        window = self.window(session, block)
+        window["focused"] = block
+        self.sessions[session]["active"] = window["window_id"]
+
+    def reset_focus(self, session, blocks):
+        for block in blocks:
+            self.focus(session, block)
+        self.touch()
+
+    def api(self, method, **arguments):
+        self.touch()
+        if method == "session.zoom_block":
+            for w in self.sessions[arguments["session_id"]]["windows"]:
+                if w["window_id"] == arguments["window_id"]:
+                    w["zoomed"] = None
+            return {}
+        return {"host_id": self.physical}
+
+    def command(self, *args):
+        self.touch()
+        return True
+
+    def cleanup(self):
+        self.cleaned = True
+
+    def mac_client(self):
+        return "client:mac-on-host", "pid"
+
+
+class FakeObserver:
+    def __init__(self, app, destination):
+        self.app, self.destination, self.returncode = app, destination, None
+
+    def communicate(self, timeout=None):
+        if self.app.current == self.destination:
+            self.returncode = 0
+            return str(self.app.arrived_at), ""
+        raise subprocess.TimeoutExpired("observer", timeout)
+
+    def poll(self):
+        return 0
+
+
+class FakeApp:
+    pid = "7415"
+
+    def __init__(self, remote):
+        self.remote, self.current, self.displayed, self.arrived_at = remote, "home/session:original", {}, None
+
+    def view(self):
+        return {"id": self.current, "front": 7415}
+
+    def info(self):
+        return {"version": "fake"}
+
+    def show(self, scripting_id, window=None):
+        self.current = scripting_id
+        sid = scripting_id.split("/", 1)[-1]
+        if sid in self.remote.sessions:
+            self.displayed[sid] = window or self.displayed.get(sid) or self.remote.sessions[sid]["active"]
+
+    def show_origin(self, previous, source):
+        assert previous["id"] == self.current
+        self.show(source)
+
+    def perform(self, scripting_id, action):
+        assert self.current == scripting_id, (self.current, scripting_id)
+        sid = scripting_id.split("/", 1)[-1]
+        windows = self.remote.sessions[sid]["windows"]
+        index = next(i for i, w in enumerate(windows) if w["window_id"] == self.displayed[sid])
+        if action == "pane.zoom":
+            if len(windows[index]["blocks"]) > 1 or self.remote.single_zoom:
+                windows[index]["zoomed"] = windows[index]["focused"]
+        else:
+            step = 1 if action == "client.tab.next" else -1
+            self.displayed[sid] = windows[(index + step) % len(windows)]["window_id"]
+
+    def restore(self, previous, owned):
+        self.current = previous["id"]
+        return True
+
+    def timed_show(self, source, destination):
+        start = time.monotonic()
+        self.arrive(destination)
+        return [start, time.monotonic()]
+
+    def arrive(self, scripting_id, window=None):
+        self.show(scripting_id, window)
+        self.arrived_at = time.monotonic()
+
+    def observer(self, source, destination, probe_first_tab=False):
+        assert self.current == source, (self.current, source)
+        app = self
+
+        class Context:
+            def __enter__(self):
+                return FakeObserver(app, destination)
+
+            def __exit__(self, *exc):
+                return False
+        return Context()
+
+    def local_scripting_id(self, sid):
+        return "home/" + sid
+
+
+class DryHelper:
+    """Rows for every fake session; activation moves the fake Mac like the helper's focus."""
+
+    def __init__(self, remote, app, failures=()):
+        self.remote, self.app, self.failures = remote, app, list(failures)
+        self.process = subprocess.Popen(["/bin/sleep", "60"])
+        self.serial = 0
+        self.activated = []
+
+    def rows(self):
+        rows = []
+        for sid, data in self.remote.sessions.items():
+            rows.append({"id": "S|" + sid, "kind": "session", "session_id": sid, "host": "h"})
+            for w in data["windows"]:
+                single = w["blocks"][0] if len(w["blocks"]) == 1 else None
+                rows.append({"id": "W|%s|%s" % (sid, w["window_id"]), "kind": "window", "host": "h",
+                             "session_id": sid, "window_id": w["window_id"], "block_id": single})
+                rows += [{"id": "P|%s|%s|%s" % (sid, w["window_id"], b), "kind": "pane", "host": "h",
+                          "session_id": sid, "window_id": w["window_id"], "block_id": b} for b in w["blocks"]]
+        return rows
+
+    def request(self, request_type, expected="results", **fields):
+        self.serial += 1
+        if request_type in ("open", "query"):
+            return {"type": "results", "rows": self.rows(), "remote_pending": False}
+        if request_type == "remote_update":
+            return {"type": "remote_update", "pending": False, "changed": False}
+        if request_type == "activate":
+            if self.failures:
+                raise RuntimeError(self.failures.pop(0))
+            kind, sid, *rest = fields["target_id"].split("|")
+            window = rest[0] if rest else None
+            block = rest[1] if len(rest) > 1 else None
+            if kind == "W":
+                w = next(w for w in self.remote.sessions[sid]["windows"] if w["window_id"] == window)
+                block = w["blocks"][0] if len(w["blocks"]) == 1 else None
+                if block is None:
+                    self.remote.sessions[sid]["active"] = window
+            if block:
+                self.remote.focus(sid, block)
+            self.app.arrive("hostkey/" + sid, window)
+            self.activated.append(fields["target_id"])
+            return {"type": "activated"}
+        return {"type": expected}
+
+
+class FakeRex:
+    def command(self, *args):
+        return {"version": "fake"}
+
+    def api(self, method, **arguments):
+        return {"host_id": "home"}
+
+
+class DryRun(bench.LiveRun):
+    def __init__(self, args, single_zoom=True, failures=()):
+        self.fake_remote = FakeRemote(single_zoom=single_zoom)
+        self.fake_app = FakeApp(self.fake_remote)
+        self.dry_helpers = [DryHelper(self.fake_remote, self.fake_app, failures) for _ in range(args.instances)]
+        super().__init__(args, {"current": self.dry_helpers}, FakeRex(), None)
+
+    def connect(self):
+        self.client_id, self.remote, self.app = "client:mac", self.fake_remote, self.fake_app
+        self.home = FakeRemote(physical="home") if "local" in self.args.origins else None
+        self.original, self.key = self.app.view(), "hostkey"
+
+    def close(self):
+        for helper in self.dry_helpers:
+            helper.process.kill()
+            helper.process.wait()
+
+
+def dry_args(**overrides):
+    values = dict(targets=("session", "window", "pane", "single", "same"), origins=["remote"], loads=["empty"],
+                  rounds=2, dwell_ms=[0], prepare_delay_ms=80, prepare_focus=["current"], resident=[],
+                  enter_after_open_ms=None, reopen_after_s=None, type_query=None, keystroke_ms=70, idle_s=0,
+                  idle_scope="helper", instances=1, alternate_sessions=False, compare_remembered_tab=True,
+                  check_first_tab=False, events=None, marks_wait_ms=0, tunnel_bytes=False, burst_quiet_bytes=4096,
+                  burst_max_s=1, baseline_s=1, helper_paths={"current": Path("/nonexistent")}, warnings=[],
+                  notes=[], log_dir=None, reference=True, host="h", client=None)
+    values.update(overrides)
+    return type("Args", (), values)
+
+
+def dry_output(run, expect_error=None):
+    import contextlib
+    import io
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output):
+            if expect_error:
+                with unittest.TestCase().assertRaises(RuntimeError) as raised:
+                    run.run()
+                assert expect_error in str(raised.exception), raised.exception
+            else:
+                run.run()
+    finally:
+        run.close()
+    return [json.loads(line) for line in output.getvalue().splitlines()]
+
+
+class DryRunTests(unittest.TestCase):
+    """LiveRun end to end against fakes: no Rex server, no Mac app, no GUI action."""
+
+    def test_every_target_with_zoom_on_single_panes(self):
+        run = DryRun(dry_args(origins=["remote", "local"], loads=["empty", "lines:10000"], alternate_sessions=True))
+        lines = dry_output(run)
+        rows = [line for line in lines if "round" in line]
+        summaries = [line for line in lines if "trials" in line and "round" not in line]
+        self.assertTrue(rows)
+        self.assertEqual([row for row in rows if row.get("error")], [])
+        self.assertEqual({row["load"] for row in rows}, {"empty", "lines:10000"})
+        self.assertEqual({row.get("origin") for row in rows if row["target"] != "same"}, {"remote", "local"})
+        single = [row for row in rows if row["target"] == "single"]
+        self.assertEqual({row["target_drawn_before"] for row in single}, {True, False})
+        self.assertTrue(all(row["displayed_check"] == "zoom" and row["displayed_block_matched"] for row in single))
+        self.assertTrue(all(row["enter_route"] == "unknown" for row in rows if row["helper"] == "current"))
+        self.assertTrue(all(isinstance(row["route_idle_s"], float) for row in rows))
+        setup = next(line["setup"] for line in lines if "setup" in line)
+        self.assertTrue(setup["single_zoom"])
+        self.assertTrue(all(item["verified"] for item in setup["single_predraw"]))
+        # Never-drawn tabs are closed again; only A and B remain in each solo session.
+        solos = [sid for sid, label in run.fake_remote.owned.items() if "-solo" in label]
+        self.assertTrue(solos)
+        self.assertTrue(all(len(run.fake_remote.sessions[sid]["windows"]) == 2 for sid in solos))
+        self.assertTrue(run.fake_remote.cleaned and run.home.cleaned)
+        self.assertEqual(run.fake_app.current, "home/session:original")
+        self.assertTrue(any(s["helper"] == "rex-show" for s in summaries))
+        # Two drawn-before single trials in a row never target the tab shown last.
+        drawn = [row for row in single if row["target_drawn_before"]]
+        self.assertTrue(drawn)
+
+    def test_single_panes_without_zoom_and_open_then_enter(self):
+        run = DryRun(dry_args(targets=("single", "window"), enter_after_open_ms=[30, 60],
+                              compare_remembered_tab=False, reference=False, instances=2), single_zoom=False)
+        lines = dry_output(run)
+        rows = [line for line in lines if "round" in line]
+        self.assertEqual([row for row in rows if row.get("error")], [])
+        single = [row for row in rows if row["target"] == "single"]
+        self.assertTrue(all(row["displayed_check"] is False for row in single))
+        self.assertTrue(all("ui" in row and "target_rank" in row and "enter_late_ms" in row for row in rows))
+        self.assertEqual({row.get("instance") for row in rows}, {1, 2})
+        setup = next(line["setup"] for line in lines if "setup" in line)
+        self.assertFalse(setup["single_zoom"])
+
+    def test_reopen_cell_records_the_kept_connection(self):
+        run = DryRun(dry_args(targets=("window",), enter_after_open_ms=[50], reopen_after_s=1.1, rounds=1,
+                              compare_remembered_tab=False, reference=False, type_query="x", keystroke_ms=20))
+        rows = [line for line in dry_output(run) if "round" in line]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertIsNone(row.get("error"))
+        self.assertEqual((row["parked_created_by_first_open"], row["parked_pids_at_reopen"]), ([], []))
+        self.assertIs(row["parked_same_process"], False)
+        self.assertEqual(row["ui"]["keystrokes"], 1)
+        self.assertNotIn("keystrokes_left", row)
+
+    def test_error_reply_is_recorded_and_watched(self):
+        bench_window = bench.PERFORM_WINDOW_S
+        bench.PERFORM_WINDOW_S = .2
+        try:
+            run = DryRun(dry_args(targets=("window",), compare_remembered_tab=False, reference=False, rounds=1),
+                         failures=["Helper activate failed: code=internal"])
+            started = time.monotonic()
+            rows = [line for line in dry_output(run) if "round" in line]
+            self.assertGreaterEqual(time.monotonic() - started, .2)
+        finally:
+            bench.PERFORM_WINDOW_S = bench_window
+        self.assertEqual(rows[0]["error"], "Helper activate failed: code=internal")
+        self.assertEqual(rows[0]["killed_after_error"], 0)
+
+    def test_activation_without_reply_stops_the_run(self):
+        bench_window = bench.PERFORM_WINDOW_S
+        bench.PERFORM_WINDOW_S = .1
+        try:
+            run = DryRun(dry_args(targets=("session", "window"), compare_remembered_tab=False, reference=False),
+                         failures=["Helper timed out: activate"])
+            lines = dry_output(run, expect_error="without a reply")
+        finally:
+            bench.PERFORM_WINDOW_S = bench_window
+        rows = [line for line in lines if "round" in line]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["error"], "Helper timed out: activate")
+        self.assertTrue(any("trials" in line and "round" not in line for line in lines))
+        self.assertTrue(run.fake_remote.cleaned)
+        self.assertEqual(run.fake_app.current, "home/session:original")
+
+
+if __name__ == "__main__":
+    unittest.main()
