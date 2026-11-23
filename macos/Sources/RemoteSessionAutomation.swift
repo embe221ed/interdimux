@@ -199,12 +199,27 @@ enum RemoteSessionAutomation {
     }
 
     private static let closed = "The original Rex app closed. Reopen the picker from Rex."
-    private static func matchesBirth(_ pid: pid_t, _ birth: String) -> Bool {
+    /// The process's start time, in the helper's `macos:<sec>:<usec>` form, so a
+    /// reused pid never passes for the process that was checked.
+    static func processBirth(_ pid: pid_t) -> String? {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout.size(ofValue: info))
-        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
-              info.pbi_pid == UInt32(pid) else { return false }
-        return birth == "macos:\(info.pbi_start_tvsec):\(info.pbi_start_tvusec)"
+        guard pid > 0, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+              info.pbi_pid == UInt32(pid) else { return nil }
+        return "macos:\(info.pbi_start_tvsec):\(info.pbi_start_tvusec)"
+    }
+
+    private static func matchesBirth(_ pid: pid_t, _ birth: String) -> Bool { processBirth(pid) == birth }
+
+    /// True when this process may already send the Rex app every event a remote
+    /// switch uses (get data, perform, show). It never shows a prompt, so the
+    /// picker can call it at open, off the main thread, before any Enter.
+    static func permissionReady(pid: pid_t, birth: String) -> Bool {
+        guard pid > 0, NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.superlogical.rex",
+              matchesBirth(pid, birth) else { return false }
+        let target = Descriptor(processIdentifier: pid)
+        let events = [(AEEventClass(kAECoreSuite), AEEventID(kAEGetData)), (suite, performCommand), (suite, showCommand)]
+        return events.allSatisfy { AEDeterminePermissionToAutomateTarget(target.aeDesc, $0.0, $0.1, false) == noErr }
     }
 
     // Called off the main thread by the resident picker. The Rust helper grants

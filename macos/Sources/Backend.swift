@@ -104,7 +104,10 @@ struct PickerItem: Equatable {
 /// the pipe while typing; Rex collection and matching never run on the main queue.
 final class PickerBackend {
     var onMessage: (([String: Any]) -> Void)?
-    var onFailure: ((String) -> Void)?
+    /// The message, and the id of the request the failure is about when that
+    /// request was never written to the helper (so the helper never read it).
+    /// Nil for a stopped, silent or invalid helper, which may have read anything sent.
+    var onFailure: ((_ message: String, _ unsentRequest: Int?) -> Void)?
     private var process: Process?
     private var input: PickerInput?
     private var serial = 0
@@ -118,13 +121,13 @@ final class PickerBackend {
         self.executable = executable
     }
 
-    private func fail(_ message: String, connection expected: Int) {
+    private func fail(_ message: String, connection expected: Int, unsent request: Int? = nil) {
         // Always report asynchronously: callers assign the returned request ID
         // before handling a failure, including when the helper is already gone.
         DispatchQueue.main.async { [weak self] in
             guard let self, self.connection == expected else { return }
             self.stop()
-            self.onFailure?(message)
+            self.onFailure?(message, request)
         }
     }
 
@@ -237,7 +240,7 @@ final class PickerBackend {
         let sentNS = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         message["sent_ns"] = sentNS
         guard var data = try? JSONSerialization.data(withJSONObject: message), let input else {
-            fail("Unable to reach the search helper. Press ⌘R to reconnect.", connection: connection)
+            fail("Unable to reach the search helper. Press ⌘R to reconnect.", connection: connection, unsent: id)
             return id
         }
         data.append(10)
@@ -252,8 +255,10 @@ final class PickerBackend {
             guard input.isActive else { return }
             do { try input.handle.write(contentsOf: data) }
             catch {
+                // A write fails only once the helper no longer reads its
+                // input, so the helper never read this line whole.
                 input.cancel()
-                self?.fail("Unable to reach the search helper. Press ⌘R to reconnect.", connection: connection)
+                self?.fail("Unable to reach the search helper. Press ⌘R to reconnect.", connection: connection, unsent: id)
             }
         }
         return id

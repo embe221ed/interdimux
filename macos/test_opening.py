@@ -9,7 +9,7 @@ import tempfile
 BACKEND = '''
 final class PickerBackend {
     var onMessage: (([String: Any]) -> Void)?
-    var onFailure: ((String) -> Void)?
+    var onFailure: ((String, Int?) -> Void)?
     var serial = 0
     var connection = 0
     var requests: [(type: String, fields: [String: Any])] = []
@@ -38,6 +38,14 @@ def run(controller_source=None):
     # to this test and suppress window presentation; never send system events.
     source = source.split(marker, 1)[0].replace("private ", "")
     source = source.replace("panel.makeKeyAndOrderFront(nil)", "panel.orderOut(nil)")
+    # Effects outside this process: no test may activate the running Rex app,
+    # ask macOS for an Automation decision, or speak through VoiceOver. Tests
+    # that check these calls inject their own closures.
+    for real, inert in (("= PickerApplication.activateRex\n", "= { _ in }\n"),
+                        ("= PickerApplication.postAnnouncement\n", "= { _ in }\n"),
+                        ("= RemoteSessionAutomation.permissionReady\n", "= { _, _ in false }\n")):
+        assert source.count(real) == 1, real
+        source = source.replace(real, inert)
     item_source = (root / "Sources/Backend.swift").read_text().split("/// One local process", 1)[0]
     with tempfile.TemporaryDirectory(prefix="interdimux-opening-tests-") as directory:
         work = Path(directory)
@@ -51,7 +59,8 @@ def run(controller_source=None):
         subprocess.run(["xcrun", "swiftc", str(controller), str(backend),
                         *map(str, sources), str(root / "Tests/OpeningTests.swift"),
                         "-framework", "AppKit", "-o", str(binary)], check=True)
-        subprocess.run([str(binary)], check=True, timeout=15)
+        # About 15 s on a loaded Mac before M-795 added its checks; the bound only catches a hang.
+        subprocess.run([str(binary)], check=True, timeout=60)
 
 
 if __name__ == "__main__":

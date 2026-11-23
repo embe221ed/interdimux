@@ -78,12 +78,15 @@ func run() throws {
     defer { backend.stop() }
     var messages: [[String: Any]] = []
     var failures: [String] = []
+    // The request each failure names as never written (M-795), in order.
+    var unsent: [Int?] = []
     var assignedRequest = 0
     var sawUnassignedRequest = false
     backend.onMessage = { messages.append($0) }
-    backend.onFailure = { message in
+    backend.onFailure = { message, request in
         if assignedRequest == 0 { sawUnassignedRequest = true }
         failures.append(message)
+        unsent.append(request)
     }
 
     // A request after termination must fail after its ID has been assigned,
@@ -92,6 +95,9 @@ func run() throws {
     try require(failures.isEmpty, "Failure callback ran before send returned")
     try wait("disconnected request failure") { failures.count == 1 }
     try require(!sawUnassignedRequest, "Failure preceded request assignment")
+    // Nothing was written: the failure names that request, so a switch reads it as no change.
+    try require(unsent == [assignedRequest], "A request with no helper was not reported as never written: \(unsent)")
+    unsent.removeAll()
 
     // A queued failure from an old connection must not cancel a new request.
     failures.removeAll()
@@ -133,6 +139,9 @@ func run() throws {
     try require(failures[0].contains("invalid response"), "Malformed response was silently ignored")
     settle()
     try require(failures.count == 1, "One broken connection emitted duplicate failures")
+    // The helper read what was sent, so no request counts as never written.
+    try require(unsent == [nil], "An invalid response was reported as an unwritten request")
+    unsent.removeAll()
     failures.removeAll()
     messages.removeAll()
     try backend.start()
@@ -144,6 +153,8 @@ func run() throws {
     // that disconnected process for a functioning helper.
     backend.send("close-output")
     try wait("closed stdout failure") { failures.count == 1 }
+    try require(unsent == [nil], "A silent helper was reported as an unwritten request")
+    unsent.removeAll()
     failures.removeAll()
     messages.removeAll()
     try backend.start()
@@ -187,11 +198,16 @@ func run() throws {
     messages.removeAll()
     backend.send("close-input")
     try wait("closed helper input") { messages.first?["type"] as? String == "closed-input" }
-    for _ in 0..<500 { backend.send("query", fields: ["query": "normal search"]) }
+    var written: Set<Int> = []
+    for _ in 0..<500 { written.insert(backend.send("query", fields: ["query": "normal search"])) }
     try wait("closed-pipe failure") { failures.count == 1 }
     settle()
     try require(failures.count == 1 && !backend.isRunning,
                 "Closed pipe produced duplicate failures or left a stale helper")
+    // The write that failed names its own request.
+    try require(unsent.count == 1 && unsent[0].map(written.contains) == true,
+                "A failed write did not name its request as never written: \(unsent)")
+    unsent.removeAll()
     failures.removeAll()
     messages.removeAll()
     try backend.start()
@@ -256,7 +272,7 @@ func run() throws {
     try Data().write(to: release)
     try wait("released preview") { previewMessages.count == 1 }
     try require(previewMessages[0]["text"] as? String == "captured", "Preview channel failed after query")
-    print("Swift backend checks passed: size/encoding limits, closed-pipe writes, obsolete write cancellation, reconnect, fragmented UTF-8, malformed reply, live-child EOF, independent preview channel, send/receive stamps")
+    print("Swift backend checks passed: size/encoding limits, closed-pipe writes, unwritten-request reporting, obsolete write cancellation, reconnect, fragmented UTF-8, malformed reply, live-child EOF, independent preview channel, send/receive stamps")
 }
 
 do { try run() }

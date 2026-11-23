@@ -9,6 +9,81 @@ private func check(_ condition: @autoclosure () -> Bool, _ message: String) thro
     if !condition() { throw TestFailure(description: message) }
 }
 
+/// The only way a test orders a panel in: at alpha 0, far off every screen,
+/// made opaque (when asked) only once AppKit has kept the frame there. open()
+/// and dismiss() move the panel and restore its alpha, so tests order it out
+/// before every open().
+private func orderInOffscreen(_ panel: NSPanel, opaque: Bool) throws {
+    let origin = NSPoint(x: -40000, y: -40000)
+    panel.alphaValue = 0
+    panel.ignoresMouseEvents = true
+    panel.setFrameOrigin(origin)
+    panel.orderBack(nil)
+    guard panel.frame.origin == origin, !NSScreen.screens.contains(where: { $0.frame.intersects(panel.frame) }) else {
+        panel.orderOut(nil)
+        throw TestFailure(description: "AppKit moved the test panel onto a screen")
+    }
+    if opaque {
+        panel.alphaValue = 1
+        panel.ignoresMouseEvents = false
+    }
+}
+
+/// Records every moment a watched panel is ordered in, not transparent, and
+/// on a real screen: an alpha change, a move or a visibility change.
+private final class ScreenGuard {
+    private(set) var violations: [String] = []
+    private(set) var observed = 0
+    private var observations: [NSKeyValueObservation] = []
+    private var tokens: [NSObjectProtocol] = []
+
+    func watch(_ panel: NSPanel, _ name: String) {
+        let inspect: (String) -> Void = { [weak self, weak panel] event in
+            guard let self, let panel else { return }
+            self.observed += 1
+            if panel.isVisible && panel.alphaValue > 0
+                && NSScreen.screens.contains(where: { $0.frame.intersects(panel.frame) }) {
+                self.violations.append("\(name) after \(event)")
+            }
+        }
+        observations.append(panel.observe(\.alphaValue, options: [.new]) { _, _ in inspect("an alpha change") })
+        for notification in [NSWindow.didMoveNotification, NSWindow.didResizeNotification,
+                             NSWindow.didChangeOcclusionStateNotification] {
+            tokens.append(NotificationCenter.default.addObserver(forName: notification, object: panel, queue: nil) { _ in
+                inspect(notification.rawValue)
+            })
+        }
+    }
+
+    func verify() throws {
+        try check(observed > 0, "The screen guard observed nothing")
+        try check(violations.isEmpty, "A test panel was ordered in on a screen while visible: \(violations)")
+    }
+
+    deinit { tokens.forEach(NotificationCenter.default.removeObserver) }
+}
+
+/// An origin app that is another real process, for open()'s origin and
+/// Automation readiness. Nothing activates it: activateOrigin is a closure.
+private final class StandInApplication: NSRunningApplication, @unchecked Sendable {
+    private let pid: pid_t
+    init(pid: pid_t) {
+        self.pid = pid
+        super.init()
+    }
+    override var processIdentifier: pid_t { pid }
+    override var isTerminated: Bool { false }
+    override var bundleIdentifier: String? { "dev.interdimux.test-origin" }
+}
+
+/// A process's parent, so a test can name a second real process it did not start.
+private func parentProcess(of pid: pid_t) -> pid_t? {
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout.size(ofValue: info))
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size, info.pbi_ppid > 1 else { return nil }
+    return pid_t(info.pbi_ppid)
+}
+
 @main
 struct OpeningTests {
     static func main() {
@@ -189,6 +264,7 @@ struct OpeningTests {
         try lazyProjectSearch()
         try remoteSessions()
         try remoteFocusPreparation()
+        try hideAtEnter()
         try residentRemoteCatalog()
         try remoteAutomation()
         try keyboardShortcuts()
@@ -1046,9 +1122,8 @@ struct OpeningTests {
         let transports = makePicker("transports")
         defer { transports.panel.close() }
         press(transports, "origin=key&press=2-1")
-        // A normal-level panel that is not key takes dismiss()'s handed-off
-        // return, so the test never activates a running Rex app.
-        transports.panel.level = .normal
+        // dismiss() returns focus through activateOrigin, which the offscreen
+        // harness makes inert, so the test never activates a running Rex app.
         transports.dismiss()
         reply(transports)
         _ = transports.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
@@ -1498,20 +1573,652 @@ struct OpeningTests {
                   "A catalog read accepted a replaced process")
     }
 
+    // M-795: Enter on a session, tab or pane hides the panel within the same
+    // main-queue turn, keeps it key with keys dropped, and ends at the reply.
+    // Each panel is ordered in only far off every screen, checked while still
+    // transparent, so "ordered out" is real and no window ever appears. Key
+    // state, app activation and speech go through injected closures.
+    private static func hideAtEnter() throws {
+        var template = Array("/tmp/imux-switch-trace-XXXXXX".utf8CString)
+        guard let made = mkdtemp(&template) else { throw TestFailure(description: "Cannot create a trace directory") }
+        let root = URL(fileURLWithPath: String(cString: made), isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var key = true
+        var activations = 0
+        var spoken: [String] = []
+        var pickers: [PickerApplication] = []
+        defer { for picker in pickers { picker.panel.orderOut(nil); picker.panel.close() } }
+        let screens = ScreenGuard()
+        func makePicker(_ name: String, trace: Bool = true) -> PickerApplication {
+            let picker = PickerApplication()
+            picker.settings.traceEnabled = { trace }
+            picker.trace.log = PickerTraceLog(directory: root.appendingPathComponent(name))
+            picker.setupPanel()
+            picker.panel.isReleasedWhenClosed = false
+            picker.panelIsKey = { key }
+            picker.activateOrigin = { _ in activations += 1 }
+            picker.announce = { spoken.append($0) }
+            // No test reads the app in front: the origin is set where a check needs one.
+            picker.frontmostApplication = { nil }
+            screens.watch(picker.panel, name)
+            pickers.append(picker)
+            return picker
+        }
+        let remoteID = "remote:server:window:secret"
+        let rows: [[String: Any]] = [
+            ["id": "session:home", "kind": "session", "title": "Home", "current": true],
+            ["id": "session:local", "kind": "session", "title": "Local work"],
+            ["id": "session:local/tab", "kind": "window", "title": "Local tab", "parent_id": "session:local"],
+            ["id": remoteID, "kind": "window", "title": "Remote tab", "host": "devbox", "host_id": "host:devbox",
+             "session_id": "session:remote", "window_id": "window:remote"],
+            ["id": "directory:secret", "kind": "directory", "title": "Secret project", "path": "/Users/secret/project"],
+        ]
+        func deliver(_ picker: PickerApplication, _ shown: [[String: Any]] = rows, preferred: String = "session:local",
+                     extra: [String: Any] = [:]) {
+            picker.receive(["id": picker.pending, "type": "results", "query": picker.content.search.stringValue,
+                            "rows": shown, "preferred_id": preferred].merging(extra) { $1 })
+        }
+        func open(_ picker: PickerApplication, preferred: String = "session:local") throws {
+            // open() moves the panel onto the screen, so it is never ordered in then.
+            picker.panel.orderOut(nil)
+            picker.open(context: ["client_id": "client:one", "session_id": "session:home"])
+            deliver(picker, preferred: preferred)
+            try orderInOffscreen(picker.panel, opaque: true)
+        }
+        // open() reads the frontmost app as the origin; make it this process,
+        // with Automation known to be granted.
+        func grantAutomation(_ picker: PickerApplication) {
+            picker.originApplication = NSRunningApplication.current
+            picker.automationReady = (pid: getpid(), birth: RemoteSessionAutomation.processBirth(getpid()) ?? "")
+        }
+        func select(_ picker: PickerApplication, _ id: String) throws {
+            guard let index = picker.items.firstIndex(where: { $0.id == id }) else { throw TestFailure(description: "Missing row \(id)") }
+            picker.content.table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        }
+        func activates(_ picker: PickerApplication) -> [String] {
+            picker.backend.requests.compactMap { $0.type == "activate" ? $0.fields["target_id"] as? String : nil }
+        }
+        func isHidden(_ picker: PickerApplication) -> Bool {
+            picker.panel.alphaValue == 0 && picker.panel.ignoresMouseEvents && picker.panel.holdsKeys
+        }
+        func isRestored(_ picker: PickerApplication) -> Bool {
+            picker.panel.alphaValue == 1 && !picker.panel.ignoresMouseEvents && !picker.panel.holdsKeys
+        }
+        func spin(_ seconds: TimeInterval) { RunLoop.current.run(until: Date(timeIntervalSinceNow: seconds)) }
+        func keyEvent(_ type: NSEvent.EventType, _ picker: PickerApplication, _ text: String, keyCode: UInt16,
+                      modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
+            NSEvent.keyEvent(with: type, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                             windowNumber: picker.panel.windowNumber, context: nil, characters: text,
+                             charactersIgnoringModifiers: text, isARepeat: false, keyCode: keyCode)!
+        }
+        func type(_ picker: PickerApplication, _ text: String, keyCode: UInt16) {
+            picker.panel.sendEvent(keyEvent(.keyDown, picker, text, keyCode: keyCode))
+            picker.panel.sendEvent(keyEvent(.keyUp, picker, text, keyCode: keyCode))
+        }
+        func records(_ picker: PickerApplication) -> [[String: Any]] {
+            picker.trace.log.drain()
+            let text = (try? String(contentsOf: picker.trace.log.currentFile, encoding: .utf8)) ?? ""
+            return text.split(separator: "\n").map { (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] ?? [:] }
+        }
+        func number(_ record: [String: Any], _ field: String) -> Double? { (record[field] as? NSNumber)?.doubleValue }
+
+        // A local row hides on the same turn as Enter, with no orderOut, and
+        // keys typed before the reply edit nothing and send nothing.
+        let local = makePicker("local")
+        try open(local)
+        try check(local.selectedItem?.id == "session:local" && local.panel.isVisible && isRestored(local),
+                  "The local fixture did not open with an opaque, selectable panel")
+        local.accept()
+        try check(isHidden(local) && local.panel.isVisible && local.projectSearchVisible
+                  && local.switchTarget?.id == "session:local" && activates(local) == ["session:local"],
+                  "Enter on a local row did not hide the panel within the same main-queue turn, or ordered it out")
+        try check(spoken.last == "Switching to Local work", "The hidden state was not announced: \(spoken)")
+        let sentBeforeKeys = local.backend.requests.count
+        type(local, "x", keyCode: 7)
+        type(local, "\r", keyCode: 36)
+        type(local, "\u{1b}", keyCode: 53)
+        // Key equivalents are swallowed without a beep and reach no command:
+        // Cmd+Q would quit the hidden picker, Cmd+1 change its scope, Cmd+R
+        // refresh. Counters stand in for the commands, so a regression records
+        // the call instead of running it.
+        let realCommand = local.panel.onCommand, realShortcut = local.panel.onShortcut
+        var reached: [String] = []
+        local.panel.onCommand = { reached.append("command \($0)"); return true }
+        local.panel.onShortcut = { reached.append("shortcut \($0.charactersIgnoringModifiers ?? "")"); return false }
+        for (text, code) in [("r", UInt16(15)), ("1", UInt16(18)), ("q", UInt16(12))] {
+            try check(local.panel.performKeyEquivalent(with: keyEvent(.keyDown, local, text, keyCode: code, modifiers: .command)),
+                      "A held panel did not swallow Cmd+\(text)")
+        }
+        local.panel.onCommand = realCommand
+        local.panel.onShortcut = realShortcut
+        try check(reached.isEmpty, "A held panel passed key equivalents to the picker: \(reached)")
+        try check(local.content.search.stringValue.isEmpty && local.backend.requests.count == sentBeforeKeys
+                  && isHidden(local) && local.activation != nil,
+                  "Keys typed before the reply edited the search, sent a request or ended the switch")
+        spin(0.05)
+        local.receive(["id": local.activation ?? -1, "type": "activated"])
+        try check(!local.panel.isVisible && isRestored(local) && local.switchTarget == nil && activations == 1,
+                  "The reply did not order the panel out, reset it and return focus to Rex once")
+        var trace = records(local)
+        let raw = (try? String(contentsOf: local.trace.log.currentFile, encoding: .utf8)) ?? ""
+        try check(trace.count == 1 && Set(trace[0].keys) == Set(PickerSwitchTracer.keys),
+                  "Expected one switch record with every key: \(raw)")
+        let positions = PickerSwitchTracer.keys.compactMap { raw.range(of: "\"\($0)\":")?.lowerBound }
+        try check(positions.count == PickerSwitchTracer.keys.count && positions == positions.sorted(),
+                  "Switch record keys are not in the documented order: \(raw)")
+        try check(trace[0]["event"] as? String == "switch" && trace[0]["kind"] as? String == "session"
+                  && trace[0]["remote"] as? Bool == false && trace[0]["hidden"] as? Bool == true
+                  && (number(trace[0], "hidden_ms") ?? -1) >= 0
+                  && (number(trace[0], "reply_ms") ?? -1) >= (number(trace[0], "hidden_ms") ?? 0)
+                  && trace[0]["marker_ms"] is NSNull && trace[0]["resigned_key_ms"] is NSNull
+                  && trace[0]["outcome"] as? String == "activated" && trace[0]["panel_key"] as? Bool == true
+                  && trace[0]["handed_off"] as? Bool == false,
+                  "The switch record lost Enter, hidden or reply: \(raw)")
+
+        // Create and directory rows keep the visible, confirmed behaviour.
+        try open(local)
+        try select(local, "directory:secret")
+        local.accept()
+        try check(isRestored(local) && local.switchTarget == nil && local.content.status.stringValue == "Opening project…",
+                  "A directory row was hidden at Enter")
+        local.receive(["id": local.activation ?? -1, "type": "error", "message": "Directory failed"])
+        try check(local.content.status.stringValue == "Directory failed" && records(local).count == 1,
+                  "A directory error changed, or a directory Enter wrote a switch record")
+
+        // Without a known Automation grant a remote row stays visible.
+        let remote = makePicker("remote")
+        try open(remote)
+        try select(remote, remoteID)
+        remote.accept()
+        try check(isRestored(remote) && remote.content.status.stringValue == "Switching to Remote tab…"
+                  && remote.switchTarget?.id == remoteID && activates(remote) == [remoteID],
+                  "A remote row hid before Automation was known to be granted")
+        key = false
+        remote.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: remote.panel))
+        try check(isRestored(remote), "A loss of key hid a remote switch that was visible at Enter")
+        key = true
+        remote.receive(["id": remote.activation ?? -1, "type": "error", "message": "First lookup failed", "outcome": "none"])
+        try check(remote.panel.level == .floating && remote.content.status.stringValue == "First lookup failed",
+                  "A visible remote failure did not restore the picker")
+
+        // A visible switch keeps the normal level throughout, so Rex can cover
+        // the picker: its marker only updates the status, and a loss of key
+        // changes nothing. Its error still shows in the picker after a loss of
+        // key, as before M-795, so a first Automation denial is never lost.
+        let visible = makePicker("visible")
+        visible.switchMarkerDelay = 0.05
+        try open(visible, preferred: remoteID)
+        try select(visible, remoteID)
+        visible.accept()
+        spin(0.12)
+        try check(isRestored(visible) && visible.panel.level == .normal && visible.switchTarget?.id == remoteID
+                  && visible.content.status.stringValue == "Still switching to Remote tab…"
+                  && spoken.last == "Still switching to Remote tab…",
+                  "The marker of a visible switch raised the picker or did not update its status")
+        key = false
+        visible.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: visible.panel))
+        try check(isRestored(visible) && visible.panel.level == .normal,
+                  "A visible switch floated over the window the user went to")
+        let visibleActivations = activations
+        let denied = "Allow Automation access to Rex in System Settings, then press Enter again."
+        visible.receive(["id": visible.activation ?? -1, "type": "error", "message": denied, "outcome": "none"])
+        try check(visible.panel.isVisible && isRestored(visible) && visible.pendingNotice == nil
+                  && visible.content.status.stringValue == denied && spoken.last == denied
+                  && visible.replayBlockedID == nil && activations == visibleActivations,
+                  "A visible switch's error after a loss of key was not shown in the picker")
+        // An unknown outcome there still blocks replay.
+        key = true
+        visible.accept()
+        key = false
+        visible.receive(["id": visible.activation ?? -1, "type": "error", "message": "Rex timed out.", "outcome": "unknown"])
+        try check(visible.panel.isVisible && visible.replayBlockedID == remoteID && visible.pendingNotice == nil,
+                  "A visible switch's unknown outcome after a loss of key allowed a replay")
+        // Its `activated` after a loss of key hands focus off (M-569), as before.
+        key = true
+        visible.move(-1)
+        try select(visible, remoteID)
+        visible.accept()
+        try check(activates(visible).count == 3 && visible.panel.level == .normal, "The visible retry did not start")
+        key = false
+        visible.receive(["id": visible.activation ?? -1, "type": "activated"])
+        try check(!visible.panel.isVisible && isRestored(visible) && visible.panel.level == .floating
+                  && activations == visibleActivations, "A visible switch handed off still activated Rex")
+        key = true
+
+        // With it, the remote row hides. An error while key restores the same
+        // query, selection and rows, announces the error, and Enter retries.
+        try open(remote, preferred: remoteID)
+        grantAutomation(remote)
+        let typed = "Remote"
+        remote.content.search.stringValue = typed
+        remote.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: remote.content.search))
+        deliver(remote, preferred: remoteID)
+        try select(remote, remoteID)
+        let shownRows = remote.items.map(\.id)
+        remote.accept()
+        try check(isHidden(remote) && remote.panel.isVisible, "A remote row with Automation granted did not hide")
+        spin(0.05)
+        let slow = "Rex took too long to identify this Mac's connection. Press Enter again."
+        remote.receive(["id": remote.activation ?? -1, "type": "error", "message": slow, "outcome": "none"])
+        try check(isRestored(remote) && remote.panel.isVisible && remote.panel.level == .floating
+                  && remote.content.search.stringValue == typed && remote.selectedItem?.id == remoteID
+                  && remote.items.map(\.id) == shownRows && remote.content.status.stringValue == slow
+                  && spoken.last == slow && activations == 1,
+                  "An error while key did not restore the query, selection, rows and error text")
+        remote.accept()
+        try check(activates(remote) == [remoteID, remoteID, remoteID] && isHidden(remote),
+                  "Enter did not retry after an error with nothing changed")
+        spin(0.05)
+        remote.receive(["id": remote.activation ?? -1, "type": "activated", "prepared_client_used": true,
+                        "served_by_parked_connection": true, "client_source": "cache", "focus_pending": true,
+                        "timing_ms": ["wait": 0, "lookup": 0, "check_and_perform": 212.4]])
+        try check(!remote.panel.isVisible && activations == 2, "The retried remote switch did not dismiss")
+        trace = records(remote)
+        try check(trace.count == 3 && trace[0]["hidden"] as? Bool == false && trace[0]["hidden_ms"] is NSNull
+                  && trace[0]["outcome"] as? String == "none"
+                  && trace[1]["remote"] as? Bool == true && trace[1]["hidden"] as? Bool == true
+                  && trace[1]["kind"] as? String == "window" && trace[1]["outcome"] as? String == "none"
+                  && trace[2]["outcome"] as? String == "activated" && trace[2]["prepared_client_used"] as? Bool == true
+                  && trace[2]["served_by_parked_connection"] as? Bool == true && trace[2]["client_source"] as? String == "cache"
+                  && trace[2]["focus_pending"] as? Bool == true
+                  && number(trace[2]["timing_ms"] as? [String: Any] ?? [:], "check_and_perform") == 212.4,
+                  "Remote switch records lost their outcome or route fields: \(trace)")
+
+        // An unknown outcome blocks replay of that target until a user action.
+        let unknown = "Rex timed out. The switch may still happen."
+        let notConfirmed = "Rex did not confirm the switch; it may still happen. ⌘R refreshes."
+        func blockReplay(_ picker: PickerApplication) throws {
+            try select(picker, remoteID)
+            picker.accept()
+            spin(0.02)
+            picker.receive(["id": picker.activation ?? -1, "type": "error", "message": unknown, "outcome": "unknown"])
+            let before = activates(picker).count
+            picker.accept()
+            try check(isRestored(picker) && picker.replayBlockedID == remoteID && activates(picker).count == before
+                      && picker.content.status.stringValue.hasPrefix("Rex did not confirm the last switch")
+                      && picker.content.status.toolTip == unknown,
+                      "Enter replayed a switch Rex may still carry out")
+        }
+        try open(remote, preferred: remoteID)
+        grantAutomation(remote)
+        try select(remote, remoteID)
+        remote.accept()
+        spin(0.02)
+        remote.receive(["id": remote.activation ?? -1, "type": "error", "message": unknown, "outcome": "unknown"])
+        try check(remote.content.status.stringValue == notConfirmed && spoken.last == notConfirmed,
+                  "An unknown outcome did not say the switch may still happen")
+        var before = activates(remote).count
+        remote.accept()
+        try check(activates(remote).count == before, "Enter replayed a switch Rex may still carry out")
+        // A result update that re-selects the same target at a new index keeps the block.
+        let inserted = [["id": "session:new", "kind": "session", "title": "New"] as [String: Any]] + rows
+        let oldIndex = remote.content.table.selectedRow
+        deliver(remote, inserted, preferred: "session:local")
+        try check(remote.selectedItem?.id == remoteID && remote.content.table.selectedRow == oldIndex + 1,
+                  "The fixture did not re-select the blocked target at a new index")
+        remote.accept()
+        try check(activates(remote).count == before && remote.replayBlockedID == remoteID,
+                  "A result update lifted the replay block")
+        // A shorter update drops the old index first: AppKit deselects, then
+        // the reply re-selects the target. Neither is the user's choice.
+        deliver(remote, [rows[3], rows[4]], preferred: "session:local")
+        try check(remote.selectedItem?.id == remoteID && remote.content.table.selectedRow == 0,
+                  "The fixture did not move the blocked target to the top")
+        remote.accept()
+        try check(activates(remote).count == before && remote.replayBlockedID == remoteID,
+                  "A shorter result update lifted the replay block")
+        // Refreshes and queries the picker starts itself keep it: the refresh
+        // after an action, and the re-query when rows answer another query.
+        guard let localTab = PickerItem(rows[2]) else { throw TestFailure(description: "Missing local tab") }
+        remote.sendAction("zoom", target: localTab)
+        remote.receive(["id": remote.actionRequest ?? -1, "type": "action_done", "operation": "zoom"])
+        try check(remote.backend.requests.last?.type == "refresh", "The action did not refresh the picker")
+        deliver(remote, preferred: remoteID)
+        remote.accept()
+        try check(remote.selectedItem?.id == remoteID && remote.replayBlockedID == remoteID && activates(remote).count == before,
+                  "A refresh the picker started lifted the replay block")
+        remote.refresh()
+        deliver(remote, preferred: remoteID)
+        try check(remote.replayBlockedID == remoteID, "A direct refresh lifted the replay block")
+        remote.receive(["id": remote.pending, "type": "results", "query": "elsewhere", "rows": rows, "preferred_id": remoteID])
+        try check(remote.backend.requests.last?.type == "query", "Rows for another query did not re-query")
+        deliver(remote, preferred: remoteID)
+        remote.accept()
+        try check(remote.selectedItem?.id == remoteID && remote.replayBlockedID == remoteID && activates(remote).count == before,
+                  "A query the picker started lifted the replay block")
+        deliver(remote, preferred: "session:local")
+        // Typing lifts it: a real key event, now that keys are no longer held.
+        type(remote, "r", keyCode: 15)
+        try check(remote.content.search.stringValue == "r" && remote.replayBlockedID == nil,
+                  "A key typed after the restore did not reach the search or keep the block")
+        deliver(remote, preferred: remoteID)
+        try select(remote, remoteID)
+        remote.accept()
+        try check(activates(remote).count == before + 1, "Typing did not re-enable Enter")
+        spin(0.02)
+        remote.receive(["id": remote.activation ?? -1, "type": "error", "message": unknown, "outcome": "unknown"])
+        // Choosing another row lifts it.
+        remote.accept()
+        before = activates(remote).count
+        remote.move(-1)
+        remote.move(1)
+        try check(remote.selectedItem?.id == remoteID && remote.replayBlockedID == nil, "Choosing another row kept the block")
+        remote.accept()
+        try check(activates(remote).count == before + 1, "Choosing another row did not re-enable Enter")
+        spin(0.02)
+        // Cmd+R lifts it.
+        remote.receive(["id": remote.activation ?? -1, "type": "error", "message": unknown, "outcome": "unknown"])
+        try check(remote.replayBlockedID == remoteID, "The third unknown outcome did not block replay")
+        try check(remote.command("r") && remote.replayBlockedID == nil && remote.backend.requests.last?.type == "refresh",
+                  "Cmd+R did not lift the block and refresh")
+        deliver(remote, preferred: remoteID)
+        try select(remote, remoteID)
+        before = activates(remote).count
+        remote.accept()
+        try check(activates(remote).count == before + 1, "Cmd+R did not re-enable Enter")
+        spin(0.02)
+        remote.receive(["id": remote.activation ?? -1, "type": "activated"])
+        // Reopening lifts it too.
+        try open(remote, preferred: remoteID)
+        grantAutomation(remote)
+        try blockReplay(remote)
+        remote.panel.orderOut(nil)
+        remote.open(context: ["client_id": "client:one", "session_id": "session:home"])
+        try check(remote.replayBlockedID == nil, "Reopening kept the replay block")
+        // Also on the row the reopening selects again, where no selection
+        // change lifts it: only open() does.
+        deliver(remote, preferred: "session:local")
+        try orderInOffscreen(remote.panel, opaque: true)
+        try select(remote, "session:local")
+        remote.accept()
+        spin(0.02)
+        remote.receive(["id": remote.activation ?? -1, "type": "error", "message": unknown, "outcome": "unknown"])
+        try check(remote.replayBlockedID == "session:local" && isRestored(remote), "The local row's switch did not block replay")
+        remote.panel.orderOut(nil)
+        remote.open(context: ["client_id": "client:one", "session_id": "session:home"])
+        // Rows are still loading, so read the table's selection itself.
+        try check(remote.replayBlockedID == nil && remote.items.indices.contains(remote.content.table.selectedRow)
+                  && remote.items[remote.content.table.selectedRow].id == "session:local",
+                  "Reopening on the blocked row kept the replay block")
+        deliver(remote, preferred: "session:local")
+        try orderInOffscreen(remote.panel, opaque: true)
+        before = activates(remote).count
+        remote.accept()
+        try check(activates(remote).count == before + 1 && activates(remote).last == "session:local",
+                  "Reopening did not re-enable Enter on the row it selected again")
+        spin(0.02)
+        remote.receive(["id": remote.activation ?? -1, "type": "activated"])
+
+        // The helper stopping mid-switch is an unknown outcome too.
+        try open(remote, preferred: remoteID)
+        grantAutomation(remote)
+        try select(remote, remoteID)
+        remote.accept()
+        remote.helperFailed("The search helper stopped.")
+        try check(isRestored(remote) && remote.activation == nil && remote.replayBlockedID == remoteID
+                  && remote.content.status.stringValue == notConfirmed && records(remote).last?["outcome"] as? String == "lost",
+                  "A helper that stopped mid-switch allowed a replay or left the panel hidden")
+        // An `activate` line that was never written reached nothing: the
+        // helper's own text, no block, and Enter retries.
+        let unreachable = "Unable to reach the search helper. Press ⌘R to reconnect."
+        remote.move(-1)
+        try select(remote, remoteID)
+        remote.accept()
+        remote.helperFailed(unreachable, unsentRequest: remote.activation)
+        try check(isRestored(remote) && remote.activation == nil && remote.replayBlockedID == nil
+                  && remote.content.status.stringValue == unreachable && remote.switchTarget == nil
+                  && records(remote).last?["outcome"] as? String == "none",
+                  "A switch whose activate was never written was reported as possibly happening")
+        before = activates(remote).count
+        remote.accept()
+        try check(activates(remote).count == before + 1, "Enter did not retry after an unwritten activate")
+        // A later request of the same switch that was not written (a reveal
+        // completion) comes after the activate reached the helper: unknown.
+        remote.helperFailed(unreachable, unsentRequest: (remote.activation ?? 0) + 1)
+        try check(remote.replayBlockedID == remoteID && remote.content.status.stringValue == notConfirmed,
+                  "An unwritten follow-up request hid that the activate had been delivered")
+        // With the helper already gone, Enter neither hides nor sends: the
+        // reconnect error, as before M-795.
+        remote.backend.isRunning = false
+        remote.move(-1)
+        try select(remote, remoteID)
+        let sentBeforeStopped = remote.backend.requests.count
+        let recordsBeforeStopped = records(remote).count
+        remote.accept()
+        remote.backend.isRunning = true
+        try check(isRestored(remote) && remote.switchTarget == nil && remote.activation == nil
+                  && remote.backend.requests.count == sentBeforeStopped && remote.content.status.stringValue == unreachable
+                  && records(remote).count == recordsBeforeStopped,
+                  "Enter with the helper gone hid the picker, sent a request or traced a switch")
+        // After the user left a hidden switch, the next opening says what
+        // happened to it, not the helper's reconnect hint (open() restarts it).
+        remote.accept()
+        key = false
+        remote.helperFailed("The search helper stopped. Press ⌘R to reconnect.")
+        key = true
+        try check(!remote.panel.isVisible && remote.pendingNotice == "Rex did not confirm the switch to Remote tab; it may still have happened.",
+                  "A helper loss after the user left did not keep a switch notice for the next opening")
+        try open(remote, preferred: remoteID)
+        try check(remote.content.status.stringValue == "Rex did not confirm the switch to Remote tab; it may still have happened."
+                  && remote.pendingNotice == nil, "The next opening did not show the helper-loss notice")
+
+        // The bounded wait: still key after the delay shows the marker, keys
+        // stay held, and a late reply still dismisses.
+        let marker = makePicker("marker")
+        marker.switchMarkerDelay = 0.05
+        try open(marker)
+        var activationsBefore = activations
+        marker.accept()
+        spin(0.12)
+        try check(marker.panel.alphaValue == 1 && !marker.panel.ignoresMouseEvents && marker.panel.holdsKeys
+                  && marker.panel.level == .floating && marker.content.status.stringValue == "Still switching to Local work…"
+                  && spoken.last == "Still switching to Local work…",
+                  "A switch with no reply did not end in a visible state within the bound")
+        // Leaving the shown marker hides it again; keys stay held.
+        key = false
+        marker.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: marker.panel))
+        try check(isHidden(marker) && marker.panel.isVisible, "The marker kept covering the window the user went to")
+        key = true
+        marker.receive(["id": marker.activation ?? -1, "type": "activated"])
+        try check(!marker.panel.isVisible && isRestored(marker) && activations == activationsBefore + 1,
+                  "A late reply after the marker did not dismiss")
+        try check(number(records(marker)[0], "marker_ms").map { $0 >= 50 } == true, "The marker was not traced")
+        // No longer key: the marker shows nothing over the window the user moved to.
+        try open(marker)
+        activationsBefore = activations
+        key = false
+        marker.accept()
+        spin(0.12)
+        try check(isHidden(marker) && marker.content.status.stringValue == "Switching to Local work…",
+                  "The marker covered the window the user moved to")
+        marker.receive(["id": marker.activation ?? -1, "type": "activated"])
+        try check(!marker.panel.isVisible && activations == activationsBefore, "A handed-off switch activated Rex")
+        key = true
+
+        // M-569 through the real routing order: Enter hides, the panel loses
+        // key, then the reply arrives. Nothing is activated; the control is.
+        let handoff = makePicker("handoff")
+        for keepsKey in [false, true] {
+            try open(handoff, preferred: remoteID)
+            grantAutomation(handoff)
+            try select(handoff, remoteID)
+            handoff.accept()
+            try check(handoff.switchTarget?.id == remoteID && isHidden(handoff), "The hand-off fixture did not hide")
+            spin(0.02)
+            activationsBefore = activations
+            if !keepsKey {
+                key = false
+                handoff.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: handoff.panel))
+            }
+            handoff.receive(["id": handoff.activation ?? -1, "type": "activated"])
+            try check(!handoff.panel.isVisible && isRestored(handoff)
+                      && activations == activationsBefore + (keepsKey ? 1 : 0),
+                      keepsKey ? "A switch that kept key did not return focus to Rex once"
+                               : "A switch handed off to another app still activated Rex")
+            key = true
+        }
+        trace = records(handoff)
+        try check(trace.count == 2 && (number(trace[0], "resigned_key_ms") ?? -1) >= 0
+                  && trace[0]["panel_key"] as? Bool == false && trace[0]["handed_off"] as? Bool == true
+                  && trace[1]["resigned_key_ms"] is NSNull && trace[1]["handed_off"] as? Bool == false,
+                  "The hand-off was not traced: \(trace)")
+
+        // An error after the user left: ordered out, nothing activated, and
+        // the next opening says so once.
+        try open(handoff)
+        activationsBefore = activations
+        handoff.accept()
+        key = false
+        let late = "The selected target is no longer available; refresh the picker"
+        handoff.receive(["id": handoff.activation ?? -1, "type": "error", "message": late])
+        key = true
+        try check(!handoff.panel.isVisible && isRestored(handoff) && activations == activationsBefore && handoff.pendingNotice == late,
+                  "An error after the user left re-showed the panel or activated Rex")
+        handoff.panel.orderOut(nil)
+        handoff.open(context: ["client_id": "client:one", "session_id": "session:home"])
+        try check(handoff.content.status.stringValue == late && handoff.pendingNotice == nil,
+                  "The next opening did not show the earlier error at once")
+        // The opening's own helper notice joins the earlier error, and the
+        // same text shows once.
+        let focusNotice = "Build tab on build: The session opened, but Rex could not focus the selection"
+        deliver(handoff, extra: ["notice": focusNotice])
+        try check(handoff.content.status.stringValue == "\(late) · \(focusNotice)"
+                  && handoff.content.status.toolTip == "\(late) · \(focusNotice)",
+                  "The opening's rows replaced the earlier error or dropped their own notice")
+        handoff.panel.orderOut(nil)
+        handoff.open(context: ["client_id": "client:one", "session_id": "session:home"])
+        deliver(handoff)
+        try check(handoff.content.status.stringValue != late && !handoff.content.status.stringValue.contains(focusNotice),
+                  "The earlier error was shown twice")
+        try orderInOffscreen(handoff.panel, opaque: true)
+        handoff.accept()
+        key = false
+        handoff.receive(["id": handoff.activation ?? -1, "type": "error", "message": late])
+        key = true
+        handoff.panel.orderOut(nil)
+        handoff.open(context: ["client_id": "client:one", "session_id": "session:home"])
+        deliver(handoff, extra: ["notice": late])
+        try check(handoff.content.status.stringValue == late, "The same notice from the helper was shown twice")
+
+        // Privacy: no names, ids, hosts, paths or error text in any record.
+        let secrets = ["Local work", "Remote tab", "Secret", "session:local", "session:remote", remoteID, "devbox",
+                       "host:devbox", "/Users/secret", "client:one", "Rex took too long", "may still happen",
+                       "no longer available", "search helper"]
+        for name in ["local", "remote", "visible", "marker", "handoff"] {
+            let text = (try? String(contentsOf: root.appendingPathComponent(name).appendingPathComponent("picker-trace.jsonl"),
+                                    encoding: .utf8)) ?? ""
+            try check(!text.isEmpty && !secrets.contains(where: { text.contains($0) }), "A switch record leaked a name: \(text)")
+        }
+        // Tracing off: nothing is written.
+        let quiet = makePicker("quiet", trace: false)
+        try open(quiet)
+        quiet.accept()
+        quiet.receive(["id": quiet.activation ?? -1, "type": "activated"])
+        quiet.trace.log.drain()
+        try check(!FileManager.default.fileExists(atPath: quiet.trace.log.directory.path), "Tracing off still wrote a switch record")
+
+        // Readiness: checked without a prompt, once per app process; a denied
+        // check is repeated at the next open. Enter needs the same origin.
+        let ready = makePicker("ready", trace: false)
+        var checks: [(pid_t, String)] = []
+        var granted = false
+        ready.automationGranted = { pid, birth in checks.append((pid, birth)); return granted }
+        func settle() {
+            let end = Date(timeIntervalSinceNow: 2)
+            while ready.automationCheckPID != nil && Date() < end { spin(0.005) }
+        }
+        ready.checkAutomation(pid: getpid())
+        settle()
+        try check(checks.count == 1 && checks[0].1 == RemoteSessionAutomation.processBirth(getpid()) && ready.automationReady == nil,
+                  "A denied Automation check was kept")
+        granted = true
+        ready.checkAutomation(pid: getpid())
+        settle()
+        ready.checkAutomation(pid: getpid())
+        settle()
+        try check(checks.count == 2 && ready.automationReady?.pid == getpid(), "A granted check was not kept once per process")
+        ready.originApplication = NSRunningApplication.current
+        try check(ready.originAutomationReady, "The granted origin was not ready at Enter")
+        ready.originApplication = nil
+        try check(!ready.originAutomationReady, "Another origin counted as ready")
+        ready.originApplication = NSRunningApplication.current
+        ready.automationReady = (pid: getpid(), birth: "macos:0:0")
+        try check(!ready.originAutomationReady, "A replaced process counted as ready")
+        try check(!RemoteSessionAutomation.permissionReady(pid: getpid(), birth: RemoteSessionAutomation.processBirth(getpid()) ?? ""),
+                  "A process that is not Rex passed the permission check")
+
+        // Wiring: open() checks the origin Rex app's Automation off the main
+        // queue, once per app process, and a remote Enter then hides. Another
+        // origin is checked anew; an origin that is not Rex is never checked.
+        // Stand-in origins are the test's parent and grandparent processes.
+        let wired = makePicker("wired", trace: false)
+        guard let first = parentProcess(of: getpid()), let second = parentProcess(of: first),
+              let firstBirth = RemoteSessionAutomation.processBirth(first) else {
+            throw TestFailure(description: "Cannot name two parent processes for the origin checks")
+        }
+        var origin: NSRunningApplication = StandInApplication(pid: first)
+        var wiredChecks: [(pid: pid_t, birth: String, onMain: Bool)] = []
+        var wiredGrants: Set<pid_t> = [first]
+        wired.frontmostApplication = { origin }
+        wired.isRexApplication = { $0 is StandInApplication }
+        wired.automationGranted = { pid, birth in
+            wiredChecks.append((pid: pid, birth: birth, onMain: Thread.isMainThread))
+            return wiredGrants.contains(pid)
+        }
+        func settleWired() {
+            let end = Date(timeIntervalSinceNow: 2)
+            repeat { spin(0.005) } while wired.automationCheckPID != nil && Date() < end
+        }
+        try open(wired, preferred: remoteID)
+        settleWired()
+        try check(wiredChecks.count == 1 && wiredChecks[0].pid == first && wiredChecks[0].birth == firstBirth
+                  && !wiredChecks[0].onMain && wired.automationReady?.pid == first && wired.originAutomationReady,
+                  "open() did not check the origin Rex app's Automation once, off the main queue")
+        try select(wired, remoteID)
+        wired.accept()
+        try check(isHidden(wired), "A remote Enter after open() found the grant did not hide")
+        wired.receive(["id": wired.activation ?? -1, "type": "activated"])
+        try open(wired, preferred: remoteID)
+        settleWired()
+        try check(wiredChecks.count == 1 && wired.originAutomationReady, "A second open with the same origin checked again")
+        origin = StandInApplication(pid: second)
+        wiredGrants = []
+        try open(wired, preferred: remoteID)
+        settleWired()
+        try check(wiredChecks.count == 2 && wiredChecks[1].pid == second && wired.automationReady == nil
+                  && !wired.originAutomationReady, "Another origin kept the first one's readiness")
+        try select(wired, remoteID)
+        wired.accept()
+        try check(isRestored(wired) && wired.content.status.stringValue == "Switching to Remote tab…",
+                  "A remote Enter for an origin without a grant hid the picker")
+        wired.receive(["id": wired.activation ?? -1, "type": "activated"])
+        wired.isRexApplication = { _ in false }
+        try open(wired, preferred: remoteID)
+        settleWired()
+        try check(wiredChecks.count == 2, "An origin that is not Rex was checked")
+
+        try screens.verify()
+        withExtendedLifetime(pickers) {}
+        print("Hide-at-Enter checks passed: hidden on the Enter turn, keys and key equivalents held, click-through, reply dismiss, visible create/directory and first remote Enter (normal level kept by its marker and loss of key, its late error shown), error restore and retry, no replay after unknown (kept across re-selection and the picker's own refresh and query; typing, another row, Cmd+R, reopen lift it), helper loss (unwritten activate retries; notice after leaving), bounded marker, M-569 hand-off, late error as next-open notice merged with the helper's, announcements, switch trace and privacy, Automation readiness wired through open(), no panel ordered in on a screen")
+    }
+
     private static func remoteFocusPreparation() throws {
         // The helper fills this Mac's client id per host at open and poll. The
         // picker sends nothing for it: not on highlight, typing, scope or dismissal.
         let picker = PickerApplication()
         picker.setupPanel()
         picker.panel.isReleasedWhenClosed = false
-        defer { picker.panel.close() }
+        defer { picker.panel.orderOut(nil); picker.panel.close() }
+        let screens = ScreenGuard()
+        screens.watch(picker.panel, "focus preparation")
         _ = picker.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
         try check(picker.context.isEmpty && picker.backend.requests.last?.type == "open",
                   "Finder reopen must ask the helper to resolve the Mac client")
         // Exercise window visibility and real table selection without taking keyboard focus.
-        picker.panel.alphaValue = 0
-        picker.panel.ignoresMouseEvents = true
-        picker.panel.orderBack(nil)
+        // Ordered in only far off every screen: open() moves the panel onto one
+        // and an error reply makes it opaque, so it is ordered out before each open().
+        func present() throws { try orderInOffscreen(picker.panel, opaque: false) }
+        try present()
         let table = picker.content.table
         let rows: [[String: Any]] = [
             ["id": "local", "kind": "window"],
@@ -1553,8 +2260,9 @@ struct OpeningTests {
 
         // A Finder reopen that fails must not accept a late result of the previous opening.
         let oldRequest = picker.pending
+        picker.panel.orderOut(nil)
         _ = picker.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
-        picker.panel.orderBack(nil)
+        try present()
         picker.receive(["id": picker.pending, "type": "error", "message": "Ambiguous Mac client"])
         picker.receive(["id": oldRequest, "type": "results", "rows": rows, "preferred_id": "remote-tab"])
         picker.accept()
@@ -1562,8 +2270,9 @@ struct OpeningTests {
                   "A failed Finder reopen accepted a previous opening's target")
 
         // Enter on a remote pane sends only the activation.
+        picker.panel.orderOut(nil)
         picker.open(context: ["client_id": "client:one", "session_id": "session:home"])
-        picker.panel.orderBack(nil)
+        try present()
         picker.receive(["id": picker.pending, "type": "results", "rows": rows])
         select(3)
         picker.accept()
@@ -1575,8 +2284,9 @@ struct OpeningTests {
         // A notice about an earlier switch shows in this opening's status line,
         // survives a background update, and gives way to typing.
         let notice = "Build tab on build: The session opened, but Rex could not focus the selection"
+        picker.panel.orderOut(nil)
         picker.open(context: ["client_id": "client:one", "session_id": "session:home"])
-        picker.panel.orderBack(nil)
+        try present()
         picker.receive(["id": picker.pending, "type": "results", "rows": rows, "notice": notice])
         let status = picker.content.status
         try check(status.stringValue == notice && status.toolTip == notice && status.textColor === Palette.accent,
@@ -1588,10 +2298,13 @@ struct OpeningTests {
         picker.receive(["id": picker.pending, "type": "results", "query": "x", "rows": rows])
         try check(status.stringValue != notice && status.toolTip == nil && status.textColor !== Palette.accent,
                   "Typing kept the earlier notice")
+        picker.panel.orderOut(nil)
         picker.open(context: ["client_id": "client:one", "session_id": "session:home"])
-        picker.panel.orderBack(nil)
+        try present()
         picker.receive(["id": picker.pending, "type": "results", "rows": rows])
         try check(status.stringValue != notice, "An opening without a notice repeated the last one")
+        picker.panel.orderOut(nil)
+        try screens.verify()
     }
 
     private static func remoteSessions() throws {
@@ -1820,8 +2533,12 @@ struct OpeningTests {
         picker.accept()
         try check(picker.backend.requests.last?.fields["target_id"] as? String == remoteID,
                   "A remote result did not switch using its host-scoped ID")
-        try check(picker.panel.level == .normal,
-                  "The floating picker would cover Rex while remote focus was being confirmed")
+        // Without a known Automation grant a remote Enter keeps the visible
+        // state (M-795), so a first consent prompt never sits behind an
+        // invisible panel that drops keys; Rex may still cover the picker.
+        try check(picker.panel.alphaValue == 1 && !picker.panel.holdsKeys && !picker.panel.ignoresMouseEvents
+                  && picker.panel.level == .normal && picker.switchTarget?.id == remoteID,
+                  "A remote Enter without a known Automation grant hid the picker, or let it cover Rex")
         guard let handshake = picker.activation else { throw TestFailure(description: "Missing activation request") }
         try check(picker.backend.requests.last?.fields["native_reveal"] as? Bool == true,
                   "Session Enter did not advertise the resident reveal")
@@ -1839,7 +2556,8 @@ struct OpeningTests {
                   && (completions[0].fields["result"] as? [String: Any])?["error"] != nil,
                   "Replaced process or duplicate grant caused an incorrect native completion")
         picker.showError("Synthetic switch failure")
-        try check(picker.panel.level == .floating && picker.content.status.stringValue == "Synthetic switch failure",
+        try check(picker.panel.level == .floating && picker.content.status.stringValue == "Synthetic switch failure"
+                  && picker.switchTarget == nil && picker.switchMarkerWork == nil,
                   "A failed switch did not restore the picker and report the error")
 
         picker.open(context: remote)

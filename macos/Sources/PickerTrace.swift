@@ -244,6 +244,77 @@ final class PickerOpenTrace {
     var fields: [(String, Any?)] { Self.keys.map { ($0, values[$0]) } }
 }
 
+/// One `switch` record per Enter on a session, tab or pane (M-795), in the open
+/// trace's file and under its flag. Times are ms after Enter: the panel hidden
+/// (stamped on the main-queue turn after the hide was flushed), the bounded-wait
+/// marker shown, the panel's first loss of key, and the helper's reply. The
+/// reply adds its route fields. Only enums, numbers and booleans are written:
+/// never names, ids, hosts or error text.
+final class PickerSwitchTracer {
+    static let keys = ["v", "event", "t", "build", "kind", "remote", "hidden",
+                       "hidden_ms", "marker_ms", "resigned_key_ms", "reply_ms", "panel_key", "handed_off", "outcome",
+                       "prepared_client_used", "served_by_parked_connection", "client_source", "focus_pending", "timing_ms"]
+    /// `activated`; the helper's error `outcome` (`none` or `unknown`, and
+    /// `none` for an `activate` line that was never written); or `lost` when
+    /// no reply came (the helper stopped, or the switch was abandoned).
+    static let outcomes: Set<String> = ["activated", "none", "unknown", "lost"]
+    static let kinds: Set<String> = ["session", "window", "pane"]
+
+    private final class Record {
+        let at: TimeInterval
+        var values: [String: Any]
+        init(at: TimeInterval, values: [String: Any]) { self.at = at; self.values = values }
+    }
+
+    private let enabled: () -> Bool
+    /// Its writer, build id and clock, so both records share one file.
+    private let shared: PickerOpenTracer
+    private var current: Record?
+
+    init(enabled: @escaping () -> Bool, shared: PickerOpenTracer) {
+        self.enabled = enabled
+        self.shared = shared
+    }
+
+    /// Enter on a switch row. The flag is read here, once per switch.
+    func enter(kind: String, remote: Bool, hidden: Bool) {
+        current = nil
+        guard enabled(), Self.kinds.contains(kind) else { return }
+        let record = Record(at: shared.uptime(), values: [
+            "v": 1, "event": "switch", "t": PickerOpenTracer.timestamp(Date()),
+            "kind": kind, "remote": remote, "hidden": hidden,
+        ])
+        record.values["build"] = shared.build
+        current = record
+    }
+
+    /// `hidden_ms`, `marker_ms` or `resigned_key_ms`; only the first one counts.
+    func mark(_ key: String) {
+        guard let record = current, record.values[key] == nil else { return }
+        record.values[key] = PickerOpenTracer.round((shared.uptime() - record.at) * 1000)
+    }
+
+    /// The end of the switch: writes the record.
+    func finish(outcome: String, reply: [String: Any] = [:], panelKey: Bool, handedOff: Bool) {
+        guard let record = current else { return }
+        current = nil
+        record.values["reply_ms"] = PickerOpenTracer.round((shared.uptime() - record.at) * 1000)
+        record.values["outcome"] = Self.outcomes.contains(outcome) ? outcome : "none"
+        record.values["panel_key"] = panelKey
+        record.values["handed_off"] = handedOff
+        for key in ["prepared_client_used", "served_by_parked_connection", "focus_pending"] {
+            if let flag = reply[key] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() { record.values[key] = flag.boolValue }
+        }
+        // The helper's fixed source names only (`cache`, `joined`, `inline`, ...).
+        if let source = reply["client_source"] as? String, (1...24).contains(source.utf8.count),
+           source.utf8.allSatisfy({ (97...122).contains($0) || $0 == 95 }) {
+            record.values["client_source"] = source
+        }
+        record.values["timing_ms"] = (reply["timing_ms"] as? [String: Any]).map(PickerOpenTracer.helperStages)
+        shared.log.append(Self.keys.map { ($0, record.values[$0]) })
+    }
+}
+
 /// Follows each trigger through the controller's hooks. Signposts are always
 /// emitted; the file is written only when tracing is enabled for that open.
 final class PickerOpenTracer {

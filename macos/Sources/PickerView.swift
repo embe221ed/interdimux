@@ -73,9 +73,19 @@ extension NSEvent {
 final class PickerPanel: NSPanel {
     var onCommand: ((String) -> Bool)?
     var onShortcut: ((NSEvent) -> Bool)?
+    /// Set while a switch is pending after Enter (M-795). The panel stays key,
+    /// so keys typed before the reply land here and are dropped, without a
+    /// beep and without editing the search, instead of reaching the pane the
+    /// switch is leaving.
+    var holdsKeys = false
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    override func sendEvent(_ event: NSEvent) {
+        if holdsKeys && (event.type == .keyDown || event.type == .keyUp) { return }
+        super.sendEvent(event)
+    }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if holdsKeys { return true }
         if onShortcut?(event) == true { return true }
         if event.pickerModifiers == .command,
            let key = event.charactersIgnoringModifiers?.lowercased(), onCommand?(key) == true { return true }

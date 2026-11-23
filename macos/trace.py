@@ -20,6 +20,12 @@ pre-started child, which serves one collection), `oneshot` (a new `rex`
 CLI), or `resident` (a child's later exchange; only a debug build set to
 reuse children reports it). The dump also gives `helper.client_snapshot`
 per connection kind.
+
+`--event switch` summarises the Enter records (M-795) per row kind x
+local/remote x hidden/visible at Enter x build: the times from Enter
+(`hidden_ms`, `marker_ms`, `resigned_key_ms`, `reply_ms`), the helper's
+`timing.<stage>` for the reply, and counts of outcomes, hand-offs, route
+flags and client sources.
 """
 import argparse
 from collections import Counter
@@ -37,6 +43,13 @@ HELPER_ORDER = ("client_snapshot", "agents", "rows", "projects", "index", "open"
 DERIVED = ("transport_ms", "parse_hop_ms")
 SIZES = ("reply_bytes", "row_count")
 GROUP_KEYS = ("process_state", "transport", "build")
+# Switch records (M-795): their times from Enter, the helper's stages, the
+# flags counted per group, and the keys that split local from remote routes.
+SWITCH_STAGES = ("hidden_ms", "marker_ms", "resigned_key_ms", "reply_ms")
+TIMING_ORDER = ("wait", "lookup", "check_and_perform", "focus")
+SWITCH_FLAGS = ("handed_off", "prepared_client_used", "served_by_parked_connection", "focus_pending")
+SWITCH_GROUP_KEYS = ("kind", "remote", "hidden", "build")
+SWITCH_LABELS = {"remote": ("remote", "local"), "hidden": ("hidden", "visible")}
 
 
 def number(value):
@@ -68,6 +81,13 @@ def read_records(directory, event="open"):
 
 def samples(record, event="open"):
     """Every numeric stage of one record, including helper and derived stages."""
+    if event == "switch":
+        values = {key: number(record.get(key)) for key in SWITCH_STAGES}
+        timing = record.get("timing_ms")
+        if isinstance(timing, dict):
+            for key, value in timing.items():
+                values["timing." + str(key)] = number(value)
+        return {key: value for key, value in values.items() if value is not None}
     if event != "open":
         return {key: value for key, value in record.items()
                 if key != "v" and number(value) is not None}
@@ -95,7 +115,9 @@ def percentile(ordered, percent):
 def stage_order(keys):
     helpers = sorted((key for key in keys if key.startswith("helper.")),
                      key=lambda key: (HELPER_ORDER.index(key[7:]) if key[7:] in HELPER_ORDER else len(HELPER_ORDER), key))
-    known = OPEN_STAGES + tuple(helpers) + DERIVED + SIZES
+    timing = sorted((key for key in keys if key.startswith("timing.")),
+                    key=lambda key: (TIMING_ORDER.index(key[7:]) if key[7:] in TIMING_ORDER else len(TIMING_ORDER), key))
+    known = OPEN_STAGES + tuple(helpers) + DERIVED + SIZES + SWITCH_STAGES + tuple(timing)
     return [key for key in known if key in keys] + sorted(key for key in keys if key not in known)
 
 
@@ -111,17 +133,32 @@ def summarize(records, event="open", exclude=()):
     for key in stage_order(collected):
         ordered = sorted(collected[key])
         stages[key] = {"n": len(ordered), "p50": percentile(ordered, 50), "p95": percentile(ordered, 95)}
-    counts = {
-        "outcome": dict(sorted(Counter(str(record.get("outcome")) for record in records).items())),
-        "cached_rows": sum(record.get("cached_rows") is True for record in records),
-        "rows_changed": sum(record.get("rows_changed") is True for record in records),
-        "panel_key_false": sum(record.get("panel_key") is False for record in records),
-    }
+    counts = {"outcome": dict(sorted(Counter(str(record.get("outcome")) for record in records).items()))}
+    if event == "switch":
+        for flag in SWITCH_FLAGS:
+            counts[flag] = sum(record.get(flag) is True for record in records)
+        counts["client_source"] = dict(sorted(Counter(
+            record["client_source"] for record in records if isinstance(record.get("client_source"), str)).items()))
+    else:
+        counts["cached_rows"] = sum(record.get("cached_rows") is True for record in records)
+        counts["rows_changed"] = sum(record.get("rows_changed") is True for record in records)
+    counts["panel_key_false"] = sum(record.get("panel_key") is False for record in records)
     return {"n": len(records), "stages": stages, "counts": counts}
 
 
 def label(value):
     return "unknown" if value is None else str(value)
+
+
+def group_keys(event):
+    return SWITCH_GROUP_KEYS if event == "switch" else GROUP_KEYS
+
+
+def group_label(event, key, value):
+    """A group value; switch flags read as remote/local and hidden/visible."""
+    if event == "switch" and key in SWITCH_LABELS and isinstance(value, bool):
+        return SWITCH_LABELS[key][0 if value else 1]
+    return label(value)
 
 
 def report(records, last=200, event="open"):
@@ -145,10 +182,11 @@ def report(records, last=200, event="open"):
             result["client_snapshot_by_connection"] = {
                 name: summarize(members, event)["stages"].get("helper.client_snapshot")
                 for name, members in sorted(by_connection.items())}
+    keys = group_keys(event)
     groups = {}
     for record in selected:
-        groups.setdefault(tuple(label(record.get(key)) for key in GROUP_KEYS), []).append(record)
-    result["groups"] = [dict(zip(GROUP_KEYS, key), **summarize(members, event))
+        groups.setdefault(tuple(group_label(event, key, record.get(key)) for key in keys), []).append(record)
+    result["groups"] = [dict(zip(keys, key), **summarize(members, event))
                         for key, members in sorted(groups.items())]
     return result
 
@@ -164,8 +202,14 @@ def table(summary, indent="  "):
     counts = summary["counts"]
     outcomes = " ".join(f"{name}={count}" for name, count in counts["outcome"].items())
     lines.append(f"{indent}outcomes: {outcomes or 'none'}")
-    lines.append(f"{indent}cached_rows={counts['cached_rows']} rows_changed={counts['rows_changed']} "
-                 f"panel_key=false: {counts['panel_key_false']}")
+    if "client_source" in counts:
+        flags = " ".join(f"{flag}={counts[flag]}" for flag in SWITCH_FLAGS)
+        lines.append(f"{indent}{flags} panel_key=false: {counts['panel_key_false']}")
+        sources = " ".join(f"{name}={count}" for name, count in counts["client_source"].items())
+        lines.append(f"{indent}client_source: {sources or 'none'}")
+    else:
+        lines.append(f"{indent}cached_rows={counts['cached_rows']} rows_changed={counts['rows_changed']} "
+                     f"panel_key=false: {counts['panel_key_false']}")
     return lines
 
 
@@ -192,7 +236,7 @@ def render(result, directory):
             lines.append(f"    {name:<20} {text}")
     for group in result["groups"]:
         lines.append("")
-        lines.append(" · ".join(group[key] for key in GROUP_KEYS) + f" (n={group['n']})")
+        lines.append(" · ".join(group[key] for key in group_keys(result["event"])) + f" (n={group['n']})")
         lines.extend(table(group))
     return "\n".join(lines)
 

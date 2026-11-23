@@ -126,6 +126,59 @@ class TraceDumpTests(unittest.TestCase):
         prewarm = json.loads(self.dump("--json", "--event", "prewarm"))
         self.assertEqual(prewarm["all"]["stages"], {"prewarm_ms": {"n": 1, "p50": 5.0, "p95": 5.0}})
 
+    def test_switch_records(self):
+        # M-795: one record per Enter, in the same files as the opens.
+        def switch(second, **fields):
+            base = {"v": 1, "event": "switch", "t": f"2026-11-25T09:00:{second:02d}.000Z", "build": NEW,
+                    "kind": "window", "remote": True, "hidden": True, "hidden_ms": 0.4, "marker_ms": None,
+                    "resigned_key_ms": None, "reply_ms": 250.0, "panel_key": True, "handed_off": False,
+                    "outcome": "activated", "prepared_client_used": True, "served_by_parked_connection": True,
+                    "client_source": "cache", "focus_pending": True,
+                    "timing_ms": {"wait": 0, "lookup": 0, "check_and_perform": 200.0}}
+            base.update(fields)
+            return base
+        local = dict(kind="session", remote=False, prepared_client_used=None, served_by_parked_connection=None,
+                     client_source=None, focus_pending=None, timing_ms=None)
+        self.write("picker-trace.jsonl", [record(5), switch(1), switch(2, reply_ms=450.0, resigned_key_ms=120.0,
+                                                                      panel_key=False, handed_off=True,
+                                                                      timing_ms={"wait": 0, "lookup": 0,
+                                                                                 "check_and_perform": 400.0}),
+                                          switch(3, hidden=False, hidden_ms=None, outcome="unknown", reply_ms=7000.0,
+                                                 client_source="inline", prepared_client_used=False, timing_ms=None),
+                                          switch(4, reply_ms=40.0, **local), switch(5, reply_ms=60.0, **local)])
+        result = json.loads(self.dump("--json", "--event", "switch"))
+        self.assertEqual(result["records"], 5)
+        overall = result["all"]
+        stages = overall["stages"]
+        self.assertEqual(stages["hidden_ms"], {"n": 4, "p50": 0.4, "p95": 0.4})
+        self.assertEqual(stages["reply_ms"], {"n": 5, "p50": 250.0, "p95": 7000.0})
+        self.assertEqual(stages["resigned_key_ms"]["n"], 1)
+        # The helper's stages per reply, flattened; booleans are never samples.
+        self.assertEqual(stages["timing.check_and_perform"], {"n": 2, "p50": 200.0, "p95": 400.0})
+        self.assertEqual(list(stages), ["hidden_ms", "resigned_key_ms", "reply_ms",
+                                        "timing.wait", "timing.lookup", "timing.check_and_perform"])
+        self.assertNotIn("hidden", stages)
+        counts = overall["counts"]
+        self.assertEqual(counts["outcome"], {"activated": 4, "unknown": 1})
+        self.assertEqual((counts["panel_key_false"], counts["handed_off"], counts["prepared_client_used"],
+                          counts["served_by_parked_connection"], counts["focus_pending"]), (1, 1, 2, 3, 3))
+        self.assertEqual(counts["client_source"], {"cache": 2, "inline": 1})
+        self.assertNotIn("cached_rows", counts)
+        # Local and remote routes, and hidden and visible Enters, never pool.
+        groups = {(group["kind"], group["remote"], group["hidden"], group["build"]): group for group in result["groups"]}
+        self.assertEqual(set(groups), {("session", "local", "hidden", NEW), ("window", "remote", "hidden", NEW),
+                                       ("window", "remote", "visible", NEW)})
+        self.assertEqual(groups[("session", "local", "hidden", NEW)]["stages"]["reply_ms"], {"n": 2, "p50": 40.0, "p95": 60.0})
+        remote = groups[("window", "remote", "hidden", NEW)]
+        self.assertEqual((remote["n"], remote["stages"]["reply_ms"]["p95"], remote["counts"]["handed_off"]), (2, 450.0, 1))
+        self.assertEqual(groups[("window", "remote", "visible", NEW)]["counts"]["outcome"], {"unknown": 1})
+        text = self.dump("--event", "switch")
+        self.assertIn("window · remote · hidden · " + NEW + " (n=2)", text)
+        self.assertIn("handed_off=1 prepared_client_used=2", text)
+        self.assertIn("client_source: cache=2 inline=1", text)
+        self.assertNotIn("cached_rows", text)
+        self.assertEqual(json.loads(self.dump("--json"))["records"], 1)
+
     def test_text_report_and_empty_directory(self):
         self.assertIn("No records", self.dump())
         self.fixture()

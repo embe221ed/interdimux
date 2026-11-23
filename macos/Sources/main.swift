@@ -78,6 +78,32 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     private var remoteResultsRequest: Int?
     // What happened after an earlier Enter's reply, shown by the opening that carries it.
     private var openingNotice: String?
+    // M-795: Enter on a session, tab or pane hides the panel at once, keeps it
+    // key so type-ahead is dropped, and ends it at the reply.
+    static let switchKinds: Set<String> = ["session", "window", "pane"]
+    private var switchTarget: PickerItem?          // from Enter on a switch row until its reply
+    private var switchHidden = false               // that switch hid the panel at Enter
+    private var switchRequest: Int?                // its `activate` request
+    private var switchMarkerWork: DispatchWorkItem?
+    var switchMarkerDelay: TimeInterval = 1.5
+    // A target whose last switch Rex did not confirm: Enter on it waits for a user action.
+    private var replayBlockedID: String?
+    // An error that came after the user left the panel, shown by the next open().
+    private var pendingNotice: String?
+    // Selection changes while a reply is applied are not the user's.
+    private var applyingResults = false
+    // The origin Rex app once this picker may automate it without a prompt.
+    private var automationReady: (pid: pid_t, birth: String)?
+    private var automationCheckPID: pid_t?
+    lazy var panelIsKey: () -> Bool = { [weak self] in self?.panel?.isKeyWindow == true }
+    // Effects outside this process. The offscreen harness replaces all three
+    // defaults, so no test activates an app, checks a permission or speaks.
+    var activateOrigin: (NSRunningApplication?) -> Void = PickerApplication.activateRex
+    var announce: (String) -> Void = PickerApplication.postAnnouncement
+    var automationGranted: (pid_t, String) -> Bool = RemoteSessionAutomation.permissionReady
+    // The origin open() reads, and which origins are Rex apps; tests inject both.
+    var frontmostApplication: () -> NSRunningApplication? = { NSWorkspace.shared.frontmostApplication }
+    var isRexApplication: (NSRunningApplication) -> Bool = PickerApplication.isRex
     private let remoteEmptyHint = "Checking remote hosts…"
     private let noMatchingHint = "Try another query or choose All fields."
     private let createHint = "↵ create session · keep typing to search"
@@ -106,6 +132,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     // Tests replace these closures; only a real launch reads the defaults domain.
     var settings = PickerSettings()
     lazy var trace = PickerOpenTracer(enabled: { [weak self] in self?.settings.traceEnabled() == true })
+    lazy var switchTrace = PickerSwitchTracer(enabled: { [weak self] in self?.settings.traceEnabled() == true }, shared: trace)
     // The direct entry the Rex action's `imux macos-poke` writes to (M-805).
     private var triggerListener: PickerTriggerListener?
     private var pressFilter = PickerPressFilter()
@@ -126,9 +153,9 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         setupPanel()
         setupMenu()
         backend.onMessage = { [weak self] message in self?.receive(message) }
-        backend.onFailure = { [weak self] message in self?.showError(message) }
+        backend.onFailure = { [weak self] message, unsent in self?.helperFailed(message, unsentRequest: unsent) }
         previewBackend.onMessage = { [weak self] message in self?.receivePreview(message) }
-        previewBackend.onFailure = { [weak self] message in self?.previewFailure(message) }
+        previewBackend.onFailure = { [weak self] message, _ in self?.previewFailure(message) }
         let arguments = CommandLine.arguments
         if let index = arguments.firstIndex(of: "--benchmark-output"), index + 1 < arguments.count {
             benchmarkOutput = arguments[index + 1]
@@ -313,6 +340,9 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     @discardableResult
     func open(context supplied: [String: String], dashboard showDashboard: Bool = false) -> Bool {
         guard activation == nil, actionRequest == nil, dashboardRequest == nil, !presentingDialog else { return false }
+        abandonSwitch()
+        restorePanelInput()
+        replayBlockedID = nil
         cancelProjectSearch()
         stopRemoteUpdates()
         projectSearchVisible = true
@@ -323,7 +353,9 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         openingRequest = nil
         cancelOpeningSelection()
         openingFrameMS = nil
-        openingNotice = nil
+        // An error that arrived after the user left the last switch.
+        openingNotice = pendingNotice
+        pendingNotice = nil
         hasOpened = true
         queryDeferred = false
         dashboardVisible = showDashboard
@@ -335,12 +367,13 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         context = supplied
         // Launch Services can deliver a URL after activating this app. Never
         // replace the real origin with ourselves when reopening the picker.
-        if let frontmost = NSWorkspace.shared.frontmostApplication,
+        if let frontmost = frontmostApplication(),
            frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             originApplication = frontmost
         } else if !panel.isVisible {
             originApplication = nil
         }
+        checkAutomation()
         // Collect while AppKit prepares the opening frame, rather than
         // starting the request only after layout and presentation finish.
         var startupError: String?
@@ -412,6 +445,11 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         if content.previewVisible { content.showPreview(title: "Preview", detail: "", text: "Choose a terminal or project to inspect.") }
         content.status.stringValue = items.isEmpty ? "Connecting to Rex…" : "Refreshing…"
         content.status.textColor = Palette.secondary
+        if let notice = openingNotice {
+            content.status.stringValue = notice
+            content.status.toolTip = notice
+            content.status.textColor = Palette.accent
+        }
         if showDashboard {
             let view = ensureDashboard()
             var firstSummary = reuseOpening ? dashboardSummary : DashboardSummary()
@@ -666,8 +704,23 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             }
             nativeRevealRequest = nil
             self.activation = nil
-            if type == "activated" { dismiss(returnToDashboard: false) }
-            else { showError(message["message"] as? String ?? "Could not switch to that target.") }
+            let target = switchTarget
+            let hidden = switchHidden
+            // Read before endSwitch() clears the switch (M-569): a panel that
+            // lost key during the switch hands focus to wherever the user went.
+            let wasKey = panelIsKey()
+            let handedOff = endSwitch()
+            if type == "activated" {
+                switchTrace.finish(outcome: "activated", reply: message, panelKey: wasKey, handedOff: handedOff)
+                dismiss(returnToDashboard: false, focusHandedOff: handedOff)
+                return
+            }
+            let text = message["message"] as? String ?? "Could not switch to that target."
+            // An absent outcome (an older helper, or a check before dispatch) means none.
+            let unknown = message["outcome"] as? String == "unknown"
+            switchTrace.finish(outcome: unknown ? "unknown" : "none", panelKey: wasKey, handedOff: handedOff)
+            if let target { failSwitch(target, message: text, unknown: unknown, panelKey: wasKey, hidden: hidden) }
+            else { showError(text) }
             return
         }
         guard route == .query || remoteReply else { return }
@@ -680,7 +733,9 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         let openingReply = openingRequest == id
         if openingReply {
             openingRequest = nil
-            if let notice = message["notice"] as? String, !notice.isEmpty { openingNotice = notice }
+            if let notice = message["notice"] as? String, !notice.isEmpty {
+                openingNotice = openingNotice.map { $0 == notice ? notice : "\($0) · \(notice)" } ?? notice
+            }
         }
         let openingSelection = openingSelectionID
         let acceptOpening = acceptOpeningWhenReady
@@ -717,6 +772,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         let fresh = (message["rows"] as? [[String: Any]] ?? []).compactMap(PickerItem.init)
         let updated = preserveOrder ? PickerTreeLayout.preservingOrder(of: items, in: fresh) : fresh
         let rowsChanged = updated != items
+        applyingResults = true
         if rowsChanged {
             let structureChanged = updated.count != items.count || zip(updated, items).contains {
                 $0.id != $1.id || $0.parentID != $1.parentID
@@ -743,6 +799,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
                 } else { content.table.scrollRowToVisible(selected) }
             } else { content.table.deselectAll(nil) }
         }
+        applyingResults = false
         displayedSearch = search
         let matched = (message["matched"] as? NSNumber)?.intValue ?? items.count
         let total = (message["total"] as? NSNumber)?.intValue ?? items.count
@@ -1064,6 +1121,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     func controlTextDidChange(_ notification: Notification) {
         // The opening's notice gives way to the hints for what is typed.
         openingNotice = nil
+        replayBlockedID = nil
         cancelProjectSearch()
         cancelOpeningSelection()
         displayedSearch = nil
@@ -1174,14 +1232,14 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     func command(_ key: String) -> Bool {
         guard !presentingDialog else { return false }
         if dashboardVisible {
-            if key == "r" { refresh(); return true }
+            if key == "r" { userRefresh(); return true }
             if key == "w" { dismiss(returnToDashboard: false); return true }
             if key == "q" { NSApp.terminate(nil); return true }
             return false
         }
         if let number = Int(key), (1...6).contains(number) { changeScope(content.scopes[number - 1]); return true }
         if key == "r" {
-            refresh()
+            userRefresh()
             return true
         }
         if key == "k" { showActions(); return true }
@@ -1218,7 +1276,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             let actions = ["e": "rename", "x": "close", "z": "zoom", "s": "swap", "t": "send", "o": "project", "/": "preview"]
             if let operation = actions[key] { performAction(operation); return true }
             if key == "g" { showActions(); return true }
-            if key == "r" { refresh(); return true }
+            if key == "r" { userRefresh(); return true }
             if key == "f" { searchDeeper(); return true }
         }
         if modifiers == .option {
@@ -1316,7 +1374,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         cancelProjectSearch()
         if operation == "cancel-swap" { cancelSwap(); return }
         guard swapSource == nil else { showError("Choose a swap destination, or press Escape to cancel the swap."); return }
-        if operation == "refresh" { refresh(); return }
+        if operation == "refresh" { userRefresh(); return }
         if operation == "preview" { togglePreview(); return }
         if operation == "directories" { changeScope(content.scopes[5]); return }
         if operation == "browse-directory" { browseSelectedDirectory(); return }
@@ -1437,6 +1495,13 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         actionRequest = backend.send("action", fields: fields)
     }
 
+    /// Cmd+R, Ctrl+R or the Refresh menu item. Unlike a refresh the picker
+    /// starts itself, it also lets Enter retry a switch Rex did not confirm.
+    func userRefresh() {
+        replayBlockedID = nil
+        refresh()
+    }
+
     func refresh() {
         guard activation == nil, actionRequest == nil, dashboardRequest == nil, !presentingDialog, !loading else { return }
         pendingRemotePrevious = nil
@@ -1501,15 +1566,176 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             performAction(operation)
             return
         }
-        content.status.stringValue = items[row].kind == "create" ? "Creating session…" : items[row].kind == "directory" ? "Opening project…" : "Switching to \(items[row].title)…"
+        let item = items[row]
+        let switching = Self.switchKinds.contains(item.kind)
+        if switching && replayBlockedID == item.id {
+            // Rex may still carry out the last switch here; never replay it unasked (M-494).
+            let text = "Rex did not confirm the last switch to this target. Refresh (⌘R) or choose it again."
+            content.status.stringValue = text
+            content.status.textColor = Palette.accent
+            announce(text)
+            return
+        }
+        if switching && !backend.isRunning {
+            // Nothing could reach Rex: say so, as before M-795, without hiding
+            // the panel or blocking a retry.
+            showError("Unable to reach the search helper. Press ⌘R to reconnect.")
+            return
+        }
+        content.status.stringValue = item.kind == "create" ? "Creating session…" : item.kind == "directory" ? "Opening project…" : "Switching to \(item.title)…"
         stopPreview()
-        // Let Rex cover the picker when it opens the selected session or tab.
-        if items[row].host != nil { panel.level = .normal }
-        let resident = items[row].host != nil && items[row].kind == "session"
-        var fields: [String: Any] = ["target_id": items[row].id]
+        // Create and directory rows keep the visible, confirmed behaviour.
+        if switching { beginSwitch(item) }
+        let resident = item.host != nil && item.kind == "session"
+        var fields: [String: Any] = ["target_id": item.id]
         if resident { fields["native_reveal"] = true }
         activation = backend.send("activate", fields: fields)
+        if switching { switchRequest = activation }
         nativeRevealRequest = resident ? activation : nil
+    }
+
+    /// Enter on a session, tab or pane. Local rows always hide; remote rows only
+    /// once Automation is known to be granted, so a first consent prompt shows
+    /// over a visible picker, never over an invisible one that drops keys.
+    private func beginSwitch(_ item: PickerItem) {
+        let hide = item.host == nil || originAutomationReady
+        switchTarget = item
+        switchHidden = hide
+        switchTrace.enter(kind: item.kind, remote: item.host != nil, hidden: hide)
+        if hide {
+            // Invisible within this frame, clicks pass to the window below, and
+            // the panel stays key so type-ahead cannot reach the pane being left.
+            panel.alphaValue = 0
+            panel.ignoresMouseEvents = true
+            panel.holdsKeys = true
+            CATransaction.flush()
+            DispatchQueue.main.async { [weak self] in self?.switchTrace.mark("hidden_ms") }
+        } else {
+            // Today's visible state: Rex may cover the picker when it opens the target.
+            panel.level = .normal
+        }
+        announce("Switching to \(item.title)")
+        switchMarkerWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.showSwitchMarker() }
+        switchMarkerWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + switchMarkerDelay, execute: work)
+    }
+
+    /// The bounded wait: a switch still pending shows the panel again, but only
+    /// while it is still key. If the user moved to another window, or Rex took
+    /// key at the select, nothing covers it; the switch continues. A switch
+    /// that stayed visible at Enter only updates its status: it keeps the
+    /// normal level, so Rex can still cover the picker when it shows the target.
+    private func showSwitchMarker() {
+        switchMarkerWork = nil
+        guard let item = switchTarget, activation != nil, panelIsKey() else { return }
+        if switchHidden {
+            panel.alphaValue = 1
+            panel.ignoresMouseEvents = false
+            panel.level = .floating
+        }
+        // Keys stay held until the reply.
+        let text = "Still switching to \(item.title)…"
+        content.status.stringValue = text
+        content.status.textColor = Palette.secondary
+        announce(text)
+        switchTrace.mark("marker_ms")
+    }
+
+    /// Ends the pending switch. True when it handed focus off: the panel lost
+    /// key while the switch was pending, so the picker must not activate Rex.
+    @discardableResult
+    private func endSwitch() -> Bool {
+        let handedOff = switchTarget != nil && !panelIsKey()
+        switchTarget = nil
+        switchHidden = false
+        switchRequest = nil
+        switchMarkerWork?.cancel()
+        switchMarkerWork = nil
+        return handedOff
+    }
+
+    /// A switch that ends with no reply (the helper stopped, or the activation
+    /// was dropped): ends its state and its trace record.
+    private func abandonSwitch() {
+        guard switchTarget != nil else { return }
+        let wasKey = panelIsKey()
+        switchTrace.finish(outcome: "lost", panelKey: wasKey, handedOff: endSwitch())
+    }
+
+    private func restorePanelInput() {
+        panel.alphaValue = 1
+        panel.ignoresMouseEvents = false
+        panel.holdsKeys = false
+    }
+
+    /// A switch that failed. While the panel is key it shows again with the
+    /// same query, selection and rows. Once the user left a hidden switch, the
+    /// panel only closes, and the next opening says what happened (`notice`,
+    /// or else `message`). A switch that stayed visible at Enter shows its
+    /// error as before M-795, so a first Automation denial is never lost.
+    private func failSwitch(_ item: PickerItem, message: String, unknown: Bool, panelKey: Bool, hidden: Bool,
+                            notice: String? = nil) {
+        if !panelKey && hidden {
+            pendingNotice = notice ?? message
+            dismiss(returnToDashboard: false, focusHandedOff: true)
+            return
+        }
+        showError(message)
+        if unknown {
+            // The Mac may still switch: Enter on this row waits for a user action.
+            replayBlockedID = item.id
+            content.status.stringValue = "Rex did not confirm the switch; it may still happen. ⌘R refreshes."
+        }
+        announce(content.status.stringValue)
+    }
+
+    /// The helper failed. During a switch the Mac may or may not have switched,
+    /// unless the failure is that the `activate` line itself was never written.
+    private func helperFailed(_ message: String, unsentRequest: Int? = nil) {
+        guard activation != nil, let target = switchTarget else { showError(message); return }
+        let delivered = unsentRequest == nil || unsentRequest != switchRequest
+        let hidden = switchHidden
+        activation = nil
+        nativeRevealRequest = nil
+        let wasKey = panelIsKey()
+        let handedOff = endSwitch()
+        switchTrace.finish(outcome: delivered ? "lost" : "none", panelKey: wasKey, handedOff: handedOff)
+        // The next open restarts the helper, so its reconnect hint would be stale there.
+        let notice = delivered ? "Rex did not confirm the switch to \(target.title); it may still have happened."
+            : "The switch to \(target.title) did not start: the search helper had stopped."
+        failSwitch(target, message: message, unknown: delivered, panelKey: wasKey, hidden: hidden, notice: notice)
+    }
+
+    private var originAutomationReady: Bool {
+        guard let ready = automationReady, let app = originApplication, !app.isTerminated,
+              app.processIdentifier == ready.pid else { return false }
+        return RemoteSessionAutomation.processBirth(ready.pid) == ready.birth
+    }
+
+    /// At open, for an origin Rex app: checks Automation without a prompt, once
+    /// per app process, off the main thread.
+    private func checkAutomation() {
+        guard let app = originApplication, !app.isTerminated, isRexApplication(app) else { return }
+        checkAutomation(pid: app.processIdentifier)
+    }
+
+    func checkAutomation(pid: pid_t) {
+        guard let birth = RemoteSessionAutomation.processBirth(pid) else { return }
+        if let ready = automationReady, ready.pid == pid, ready.birth == birth { return }
+        automationReady = nil
+        guard automationCheckPID != pid else { return }
+        automationCheckPID = pid
+        let granted = automationGranted
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let ready = granted(pid, birth)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.automationCheckPID == pid { self.automationCheckPID = nil }
+                // A denied or undecided permission is checked again at the next open.
+                if ready { self.automationReady = (pid: pid, birth: birth) }
+            }
+        }
     }
 
     @objc func togglePreview() {
@@ -1629,7 +1855,13 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        recordSelection(content.table.selectedRow)
+        let row = content.table.selectedRow
+        // Choosing another row lifts the replay block; a reply that re-selects
+        // the same target at a new index does not.
+        if !applyingResults, let blocked = replayBlockedID, !(items.indices.contains(row) && items[row].id == blocked) {
+            replayBlockedID = nil
+        }
+        recordSelection(row)
         updatePreviewSelection()
     }
 
@@ -1673,7 +1905,9 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         return view
     }
 
-    func dismiss(returnToDashboard: Bool = true) {
+    /// `focusHandedOff`: the panel lost key during a switch (Rex took key at the
+    /// select, or the user clicked another app, M-569), so Rex is not activated.
+    func dismiss(returnToDashboard: Bool = true, focusHandedOff: Bool = false) {
         if activation != nil || actionRequest != nil || dashboardRequest != nil || presentingDialog { return }
         if swapSource != nil { cancelSwap(); return }
         if returnToDashboard && dashboardOrigin { self.returnToDashboard(); return }
@@ -1685,20 +1919,32 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         openingRefresh = false
         deferredDashboardAction = nil
         stopPreview()
-        let focusHandedOff = panel.level == .normal && !panel.isKeyWindow
         panel.orderOut(nil)
+        restorePanelInput()
         panel.level = .floating
         if focusHandedOff { return }
         // Escape/Cmd+W must return keyboard focus just like accepting a result.
         // Hiding an accessory app's panel alone can leave Rex without focus.
+        activateOrigin(originApplication)
+    }
+
+    static func postAnnouncement(_ text: String) {
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                             userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+    }
+
+    static func isRex(_ app: NSRunningApplication) -> Bool {
+        app.bundleIdentifier?.hasPrefix("com.superlogical.rex") == true
+    }
+
+    static func activateRex(_ origin: NSRunningApplication?) {
         let target: NSRunningApplication?
-        if let app = originApplication, !app.isTerminated,
-           app.bundleIdentifier?.hasPrefix("com.superlogical.rex") == true {
+        if let app = origin, !app.isTerminated, isRex(app) {
             target = app
         } else {
             // Standalone launch has no originating Rex window. The POC is
             // local-only and the helper requires an unambiguous Rex client.
-            let rexApps = NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier?.hasPrefix("com.superlogical.rex") == true && $0.activationPolicy == .regular }
+            let rexApps = NSWorkspace.shared.runningApplications.filter { isRex($0) && $0.activationPolicy == .regular }
             target = rexApps.count == 1 ? rexApps[0] : nil
         }
         if let target {
@@ -1711,6 +1957,14 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        if switchTarget != nil {
+            switchTrace.mark("resigned_key_ms")
+            // A marker shown for a hidden switch never covers the window the user went to.
+            if switchHidden {
+                panel.alphaValue = 0
+                panel.ignoresMouseEvents = true
+            }
+        }
         // Clicking another app dismisses without stealing focus back from it.
         if !benchmarking && openBenchmarkOutput == nil && activation == nil && actionRequest == nil && dashboardRequest == nil && !presentingDialog {
             trace.finish(.dismissed)
@@ -1726,6 +1980,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
 
     func showError(_ message: String) {
         trace.finish(.error)
+        abandonSwitch()
+        restorePanelInput()
         panel.level = .floating
         cancelProjectSearch()
         cancelOpeningSelection()
