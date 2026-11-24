@@ -1458,23 +1458,51 @@ mod tests {
     /// check alone (tests/mac_picker.rs) would make it one-shot.
     #[test]
     fn the_janitor_replaces_an_old_spare() {
-        let max_age = Duration::from_millis(1000);
+        // Headroom: the new spare must still be younger than max_age when
+        // the collection below reaches it, even on a loaded host.
+        let max_age = Duration::from_millis(2000);
         let stub = Stub::new(Policy { max_age, ..Policy::default() });
-        // The helper's own spawn times, so a slow (loaded) stub start does
-        // not blur the bound.
-        let born = || match &lock(&stub.local.inner.state).slot {
-            Slot::Child(child) => child.born,
-            _ => panic!("no child in the slot"),
+        // Pid and spawn time are read together from the slot, on the
+        // helper's own clock. The stub's log is no guide: on a loaded host
+        // its Python can start more slowly than max_age, so by the time it
+        // logs, the janitor may already have replaced that child.
+        let slot = || match &lock(&stub.local.inner.state).slot {
+            Slot::Child(child) => Some((child.line.pid(), child.born)),
+            _ => None,
         };
-        stub.start_child();
-        let old = stub.resident_pids()[0];
-        let old_born = born();
-        let next = wait_spawns(&stub, 2);
-        let replaced_after = Duration::from_nanos(born() - old_born);
+        let (result, connection) = stub.local.collect_native(&context(), oneshot);
+        assert!(result.is_ok());
+        assert_eq!(connection.fallback, Some("first_open"));
+        stub.local.after_reply();
+        let (old, old_born) = slot().expect("after_reply started no spare");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (next, next_born) = loop {
+            match slot() {
+                Some((pid, born)) if pid != old => break (pid, born),
+                _ => {}
+            }
+            assert!(Instant::now() < deadline, "no replacement: {:?}", stub.lines("spawns"));
+            thread::sleep(Duration::from_millis(10));
+        };
+        let replaced_after = Duration::from_nanos(next_born - old_born);
         assert!(replaced_after >= max_age, "replaced before max_age: {replaced_after:?}");
-        assert_ne!(next, old);
         // Dropped (killed and reaped) by the round that spawned its successor.
         assert!(!alive(old), "the old spare survived its replacement");
+        // The janitor reads the new spare's handshake; wait for it, so the
+        // collection below meets a ready spare rather than `not_ready`.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut state = lock(&stub.local.inner.state);
+            match stub.local.inner.read_ready(&mut state, None) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(failure) => panic!("the new spare's handshake failed: {failure:?}"),
+            }
+            drop(state);
+            assert!(Instant::now() < deadline, "the new spare never became ready");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(slot().map(|(pid, _)| pid), Some(next), "replaced again before the collection");
         let (_, connection) = stub.local.collect_native(&context(), || panic!("served one-shot"));
         assert_eq!((connection.kind, connection.uses), ("spare", Some(1)));
         assert_eq!(served_pids(&stub), [next]);

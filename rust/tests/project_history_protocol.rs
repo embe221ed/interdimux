@@ -138,6 +138,21 @@ else:
             PathBuf::from("/bin"),
         ])
         .unwrap();
+        // The same first-execution delay as the zoxide shim above, for the
+        // `rex` shim the helper's open runs. Fixtures set up in parallel
+        // wait on each other's first run (measured up to 2.4 s for six), which
+        // could push `open` past the exchange's 5 s bound.
+        let mut warm = Command::new(&rex)
+            .env_clear()
+            .env("PATH", &path)
+            .env("IMUX_HISTORY_TEST_ROOT", &root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        warm.stdin.take().unwrap().write_all(b"local snapshot=").unwrap();
+        assert!(warm.wait().unwrap().success());
+        fs::remove_file(root.join("calls")).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_imux"))
             .arg("macos-serve")
             .env_clear()
