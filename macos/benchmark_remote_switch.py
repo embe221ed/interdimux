@@ -13,6 +13,11 @@ select (T1), resized the target tab (T2), reopened its terminal stream (T3) and
 stopped receiving bytes (T4). Each trial also records which route served Enter
 (the helper's parked connection or a one-shot `rex do`), from the helper's
 descendant processes.
+
+Lookup trials (B10, M-796): --fresh-lookup forgets the host's client id before
+each tab or pane Enter, so the trial measures a lookup. Helpers named with
+--native-lookup run it as the resident picker does, through this checkout's
+Swift driver.
 """
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -64,12 +69,15 @@ ROW_KIND = {"session": "session", "window": "window", "pane": "pane", "single": 
 # Reply fields newer helpers may add. Absent fields are recorded as null.
 REPLY_FIELDS = ("prepared_client_used", "served_by_parked_connection", "timing_ms", "client_source",
                 "focus_pending", "outcome")
-CELL_KEYS = ("target", "origin", "load", "prior_tab", "dwell_ms", "enter_after_open_ms", "target_drawn_before")
+CELL_KEYS = ("target", "origin", "load", "prior_tab", "dwell_ms", "enter_after_open_ms", "target_drawn_before",
+             "fresh_lookup")
 METRICS = ("app_selected_ms", "ack_ms", "t1_ms", "t2_ms", "t3_ms", "t4_ms", "t4_after_ms",
            "home_client_changed_ms", "open_to_row_ms", "open_reply_ms", "prepare_ack_ms", "enter_late_ms",
            "helper_idle_s", "route_idle_s", "burst_bytes_in", "burst_bytes_out",
-           "tunnel_bytes_in", "tunnel_bytes_out", "focus_done_ms")
+           "tunnel_bytes_in", "tunnel_bytes_out", "focus_done_ms", "background_lookup_ms", "enter_lookup_ms",
+           "fresh_to_enter_ms")
 ROUTE_METRICS = ("app_selected_ms", "ack_ms", "t1_ms", "t2_ms", "t3_ms", "t4_ms")
+SOURCE_METRICS = ("app_selected_ms", "ack_ms", "enter_lookup_ms", "background_lookup_ms", "fresh_to_enter_ms")
 FLAGS = ("prepared_client_used", "served_by_parked_connection", "prepare_sent", "row_in_open_reply",
          "parked_at_enter", "oneshot_focus", "lookup_started", "parked_same_process", "ui_enter",
          "displayed_check", "marks_valid", "burst_complete", "focus_first_read_matched")
@@ -498,9 +506,14 @@ def picker_target(helper, context, label, session, window, block, kind, exact_bl
 
 @contextmanager
 def native_driver(directory, catalog=False):
-    # A cold-row driver only accepts read-only catalog requests.
+    # A cold-row driver only accepts read-only catalog requests. The switch driver
+    # reveals sessions, and runs client lookups (B10) for requests naming `lookup`.
+    lookup = 'RemoteSessionAutomation.lookup(%s, request: request, beforePrompt: {})'
     operation = ('["hosts": RemoteSessionAutomation.boundedCatalog(RemoteSessionAutomation.readCatalog(request), '
-                 'token: request["token"] as? UInt64 ?? 0)]' if catalog else 'RemoteSessionAutomation.reveal(request)')
+                 'token: request["token"] as? UInt64 ?? 0)]' if catalog else
+                 '(request["lookup"] as? String == "prepare" ? %s : request["lookup"] as? String == "identify" '
+                 '? %s : RemoteSessionAutomation.reveal(request))'
+                 % (lookup % ".prepareRemoteClient", lookup % ".identifyRemoteClient"))
     main = directory / "main.swift"
     main.write_text("""
 import Foundation
@@ -534,12 +547,59 @@ def read_native(driver):
     return json.loads(driver.stdout.readline())
 
 
+class NativeLookups:
+    """A helper driven as the resident picker drives it (B10, M-796).
+
+    Every open advertises `native_lookup`. A background lookup grant on any reply
+    is run by the Swift driver and answered with `native_lookup_done`, whose reply
+    can carry the next grant; the answers are attached to the reply as
+    `native_lookup_replies`. With `hold` the next grant is left unanswered, so an
+    Enter right after a fresh lookup runs that lookup itself. `activate()` sends an
+    Enter's own lookup (`identify_remote`) to `lookup_driver`.
+    """
+
+    def __init__(self, helper, driver):
+        self.helper, self.lookup_driver = helper, driver
+        self.hold = False
+        self.held = []
+
+    def __getattr__(self, name):
+        return getattr(self.helper, name)
+
+    def request(self, request_type, expected="results", **fields):
+        if request_type == "open":
+            fields["native_lookup"] = True
+        reply = self.helper.request(request_type, expected=expected, **fields)
+        if request_type == "open" and reply.get("type") == "results" and reply.get("native_lookups") is not True:
+            # Its lookups would take the process path, so the arm would not measure native lookups.
+            raise RuntimeError("--native-lookup: the helper did not take native lookups (a standalone or pre-M-796 "
+                               "build, or one outside the app bundle)")
+        grant = reply.get("native_lookup")
+        while grant:
+            if self.hold:
+                self.hold = False
+                self.held.append(grant)
+                break
+            send_native(self.lookup_driver, dict(grant, lookup="prepare"))
+            done = self.helper.request("native_lookup_done", expected="native_lookup_done", token=grant["token"],
+                                       result=read_native(self.lookup_driver))
+            reply.setdefault("native_lookup_replies", []).append(done)
+            grant = done.get("native_lookup")
+        return reply
+
+
 def activate(helper, target, driver):
     """The raw reply. An error that carries `outcome` (helpers from M-804 on) is
     returned for the trial row; an older helper's error still raises."""
+    lookups = getattr(helper, "lookup_driver", None)
+    expected = ("activated", "error") + (("identify_remote",) if lookups else ())
     if driver is None:
-        reply = helper.request("activate", expected=("activated", "error"), target_id=target,
-                               timeout=ACTIVATE_TIMEOUT_S)
+        reply = helper.request("activate", expected=expected, target_id=target, timeout=ACTIVATE_TIMEOUT_S)
+        while reply.get("type") == "identify_remote":
+            # B10: the resident picker runs this Enter's lookup, then the helper commits.
+            send_native(lookups, dict(reply, lookup="identify"))
+            reply = helper.request("complete_remote_identify", expected=expected, activation_id=reply["id"],
+                                   token=reply["token"], result=read_native(lookups), timeout=ACTIVATE_TIMEOUT_S)
     else:
         request = helper.request("activate", expected="reveal_remote", target_id=target, native_reveal=True,
                                  timeout=ACTIVATE_TIMEOUT_S)
@@ -1340,6 +1400,22 @@ def summarize(rows, arm_order):
                         counts[r[field]] = counts.get(r[field], 0) + 1
                 if counts:
                     summary[name] = counts
+            # B10: a lookup cell's medians per source, so a joined background lookup
+            # (helpers before M-796) is never mixed with an Enter-time one.
+            sources = {}
+            for r in trials:
+                if isinstance(r.get("client_source"), str):
+                    sources.setdefault(r["client_source"], []).append(r)
+            if any(r.get("fresh_lookup") for r in trials) and sources:
+                summary["by_source"] = {}
+                for source, group in sources.items():
+                    good = [r for r in group if not r.get("error")]
+                    entry = {"trials": len(group), "errors": len(group) - len(good)}
+                    for metric in SOURCE_METRICS:
+                        values = numbers(good, metric)
+                        if values:
+                            entry[metric] = round(statistics.median(values), 2)
+                    summary["by_source"][source] = entry
             # A helper that never reports its route, with a kept connection alive at
             # some Enters and not at others: the cell may mix both routes.
             parked = [r["parked_at_enter"] for r in trials if isinstance(r.get("parked_at_enter"), int)]
@@ -1617,7 +1693,7 @@ class LiveRun:
                       "resident", "enter_after_open_ms", "reopen_after_s", "type_query", "keystroke_ms",
                       "idle_s", "idle_scope", "instances", "alternate_sessions", "compare_remembered_tab",
                       "check_first_tab", "events", "marks_wait_ms", "tunnel_bytes", "burst_quiet_bytes",
-                      "burst_max_s", "baseline_s")},
+                      "burst_max_s", "baseline_s", "native_lookup", "fresh_lookup")},
                   "helpers": {name: describe_binary(path) for name, path in args.helper_paths.items()},
                   "destinations": [{"label": dest.label, "session": dest.session, "family": dest.family,
                                     "load": dest.load, "panes_in_session": len(dest.layout),
@@ -1741,6 +1817,9 @@ class LiveRun:
                                        ROW_KIND[kind], exact_block=kind == "single")
                 reply = instance.helper.request("prepare_remote_focus", expected="remote_focus_prepared",
                                                 target_id=target, wait=True)
+                # A native helper (M-796) cannot wait: its grant was answered with the reply.
+                reply = dict(reply, **{key: value for key, value in (reply.get("native_lookup_replies") or [{}])[0].items()
+                                       if key in ("client_state", "lookup_ms")})
                 if "client_state" not in reply:
                     # An old helper has no prefill: this request started a row lookup in it,
                     # which could replace the next helper's staged request. Stop it at once.
@@ -1973,6 +2052,16 @@ class LiveRun:
                        last_target_event_before_start_ms=ms(settled["last"], start) if settled["last"] else None)
         if reply is not None:
             row.update(reply_fields(reply))
+            # B10: an Enter-time lookup. A helper that ignores `queue: false` (before M-796)
+            # started a background lookup at the fresh request, and its Enter joined it:
+            # that lookup is counted from the fresh request, not from Enter.
+            phases = reply.get("timing_ms")
+            if row.get("fresh_lookup") == "enter" and isinstance(phases, dict):
+                lookup = (phases.get("wait") or 0) + (phases.get("lookup") or 0)
+                joined = reply.get("client_source") == "joined"
+                if joined:
+                    lookup += row.get("fresh_to_enter_ms") or 0
+                row.update(enter_lookup_ms=round(lookup, 2), enter_lookup_from="fresh_request" if joined else "enter")
             if timing.get("prepare_sent") and not isinstance(reply.get("prepared_client_used"), bool):
                 # Recorded rather than fatal, so one helper change cannot end a live window.
                 row["warning"] = "Activation did not report whether it used the prepared client"
@@ -2116,6 +2205,10 @@ class LiveRun:
                 if ui.first_prepare:
                     timing.update(prepare_sent_ms=ms(opened, ui.first_prepare[0]),
                                   prepare_ack_ms=ms(*ui.first_prepare))
+        fresh_sent = None
+        if args.fresh_lookup and kind != "session":
+            fresh, fresh_sent = self.fresh_lookup(helper, target)
+            timing.update(fresh)
         driver = self.driver if arm in args.resident and kind == "session" else None
         roots = self.helper_pids()
         # When the read of the kept connections began, so the field says how old it is at Enter.
@@ -2125,6 +2218,8 @@ class LiveRun:
         watch = ProcessWatch(roots).start()
         self.mark_enter(timing, start)
         timing["parked_sampled_ms_before_enter"] = ms(sampled, start)
+        if fresh_sent is not None:
+            timing["fresh_to_enter_ms"] = ms(fresh_sent, start)
         if planned is not None:
             timing["enter_late_ms"] = ms(planned, start)
         reply = error = None
@@ -2167,6 +2262,42 @@ class LiveRun:
             # Nothing this helper started may still deliver a select.
             timing["killed_after_error"] = kill_tree([root])
         return start, finished, reply, error, no_reply
+
+    def fresh_lookup(self, helper, target):
+        """B10: forget the host's client id right before Enter, so the trial measures
+        a lookup rather than a cache hit (`prepare_remote_focus` with `fresh`).
+        Returns the row fields and when the request was sent.
+
+        background: the lookup runs before Enter. Helpers from M-804 on wait for it
+        and report `lookup_ms`; a native helper (M-796) cannot wait, so its grant is
+        answered through the driver, whose `native_lookup_done` reply reports it.
+        enter: `queue: false` leaves the lookup to Enter, which reports it in
+        `timing_ms`: in two steps for a native helper, inline (with the picker and
+        CLI processes) for any other helper from M-796 on. An older helper ignores
+        `queue` and starts a background lookup that its Enter joins (`client_source`
+        `joined`); `enter_lookup_ms` then counts from this request, so it measures
+        that whole background lookup. A grant a native helper sends anyway is held
+        for the Enter.
+        """
+        mode = self.args.fresh_lookup
+        native = isinstance(helper, NativeLookups)
+        helper.hold = native and mode == "enter"
+        fields = {"fresh": True, "wait": mode == "background"}
+        if mode == "enter":
+            fields["queue"] = False
+        sent = time.monotonic()
+        try:
+            reply = helper.request("prepare_remote_focus", expected="remote_focus_prepared", target_id=target,
+                                   **fields)
+        finally:
+            if native:
+                helper.hold = False
+        result = {"fresh_lookup": mode, "fresh_ack_ms": ms(sent, time.monotonic()), "fresh_queued": reply.get("queued")}
+        if mode == "background":
+            source = (reply.get("native_lookup_replies") or [reply])[0]
+            result.update(background_lookup_ms=source.get("lookup_ms"),
+                          background_client_state=source.get("client_state"))
+        return result, sent
 
     @staticmethod
     def silence_helper(helper, root, wait=True):
@@ -2437,6 +2568,12 @@ def main():
     parser.add_argument("--prepare-delay-ms", type=int, default=80,
                         help="send preparation once the row has been highlighted this long, like the native UI (default 80; "
                              "0 sends it as soon as the row is found, as M-759 measured). Enter before the delay sends none")
+    parser.add_argument("--native-lookup", action="append", default=[], metavar="NAME",
+                        help="drive this helper as the resident picker does (M-796): advertise native_lookup and run "
+                             "its client lookups in this checkout's Swift driver")
+    parser.add_argument("--fresh-lookup", choices=("background", "enter"),
+                        help="forget the host's client id before each tab or pane Enter, so the trial measures a "
+                             "lookup: before Enter (background) or in it (enter)")
     parser.add_argument("--resident-catalog", action="append", default=[], metavar="NAME",
                         help="read the verified Mac app catalog in the resident Swift driver for this cold-row helper")
     parser.add_argument("--targets", nargs="+", choices=TARGETS,
@@ -2498,11 +2635,12 @@ def main():
     if args.rounds < 1 or min(args.dwell_ms) < 0 or args.prepare_delay_ms < 0 or args.instances < 1:
         parser.error("choose positive round and instance counts and nonnegative delays")
     if (args.cold_rows and (args.resident or args.reference or explicit_dwell or args.targets
+                            or args.native_lookup or args.fresh_lookup
                             or any(getattr(args, key) not in (None, False, 0) for key in LIVE_ONLY)
                             or args.instances > 1)) \
             or (args.run_live and (args.early_poll or args.resident_catalog)):
         parser.error("use --early-poll and --resident-catalog with --cold-rows and --targets, --resident, --reference, "
-                     "--dwell-ms and the other switch options with --run-live")
+                     "--native-lookup, --fresh-lookup, --dwell-ms and the other switch options with --run-live")
     if args.reference and args.targets and "session" not in args.targets:
         parser.error("--reference requires the session target")
     if args.check_first_tab and (args.cold_rows or (args.targets and "window" not in args.targets)):
@@ -2518,8 +2656,8 @@ def main():
     args.targets = args.targets or ("session", "window", "pane")
     if "single" in args.targets and args.run_live and "destination" not in (args.events or ()):
         parser.error("--targets single needs --events: the server's tab state does not show what the Mac displays")
-    if (args.prepare_focus or args.compare_remembered_tab) and (args.cold_rows or not {"window", "pane", "single", "same"}.intersection(args.targets)):
-        parser.error("--prepare-focus and --compare-remembered-tab require a live tab or pane trial")
+    if (args.prepare_focus or args.compare_remembered_tab or args.fresh_lookup) and (args.cold_rows or not {"window", "pane", "single", "same"}.intersection(args.targets)):
+        parser.error("--prepare-focus, --compare-remembered-tab and --fresh-lookup require a live tab or pane trial")
     if args.enter_after_open_ms and (explicit_dwell or min(args.enter_after_open_ms) < 0):
         parser.error("choose either --dwell-ms or nonnegative --enter-after-open-ms")
     if (args.reopen_after_s is not None or args.type_query) and not args.enter_after_open_ms:
@@ -2546,8 +2684,10 @@ def main():
             parser.error("each helper needs a unique NAME=PATH other than rex-show")
         paths[name] = Path(path).resolve()
     args.helper_paths = paths
-    if not (set(args.resident) | set(args.early_poll) | set(args.resident_catalog) | set(args.prepare_focus)).issubset(paths):
-        parser.error("--resident, --resident-catalog, --prepare-focus and --early-poll names must match a --helper")
+    if not (set(args.resident) | set(args.early_poll) | set(args.resident_catalog) | set(args.prepare_focus)
+            | set(args.native_lookup)).issubset(paths):
+        parser.error("--resident, --resident-catalog, --prepare-focus, --native-lookup and --early-poll names must "
+                     "match a --helper")
     rex = Rex(rex_binary(None))
     with tempfile.TemporaryDirectory(prefix="imux-switch-") as directory, ExitStack() as stack:
         if args.cold_rows:
@@ -2557,7 +2697,9 @@ def main():
         log = (lambda name, index: args.log_dir / f"helper-{name}-{index + 1}.log") if args.log_dir else (lambda *_: None)
         helpers = {name: [stack.enter_context(isolated_helper(rex, path, log(name, index)))
                           for index in range(args.instances)] for name, path in paths.items()}
-        driver = stack.enter_context(native_driver(Path(directory))) if args.resident else None
+        driver = stack.enter_context(native_driver(Path(directory))) if args.resident or args.native_lookup else None
+        for name in args.native_lookup:
+            helpers[name] = [NativeLookups(helper, driver) for helper in helpers[name]]
         LiveRun(args, helpers, rex, driver).run()
 
 

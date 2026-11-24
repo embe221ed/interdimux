@@ -188,26 +188,36 @@ function M.setup(options)
           return
         end
         local request = requests[args.client_id]
-        if args.phase == "take" and request and request.token == args.token and request.remote_client then
+        if args.phase == "take" and request and request.token == args.token
+            and (request.remote_client or request.error) then
           requests[args.client_id] = nil
-          return { client_id = request.remote_client }
+          if request.remote_client then return { client_id = request.remote_client } end
+          return { error = request.error }
         end
         error("The remote picker request changed. Reopen the picker.", 0)
       end
 
       local request = requests[ctx.client_id]
       if not request then error("Reopen the picker from the Rex app.", 0) end
-      request.remote_client = nil
-      local server = rex.server(request.host)
-      local status, status_error = server.call("server.status", {})
-      if not status then error(status_error, 0) end
-      if status.host_id ~= request.host_id then error("The Rex host changed. Refresh the picker.", 0) end
-      local attached, attach_error = server.call("session.attach", { session_id = request.session_id })
-      if not attached then error(attach_error, 0) end
-      if not attached.view or attached.view.session_id ~= request.session_id or not attached.client_id then
-        error("The selected Rex session is no longer available. Refresh the picker.", 0)
+      request.remote_client, request.error = nil, nil
+      -- The picker's Apple Event no longer reads the host and session first
+      -- (M-796), so this action's own failure is kept for `take`, once.
+      local ok, failure = pcall(function()
+        local server = rex.server(request.host)
+        local status, status_error = server.call("server.status", {})
+        if not status then error(status_error, 0) end
+        if status.host_id ~= request.host_id then error("The Rex host changed. Refresh the picker.", 0) end
+        local attached, attach_error = server.call("session.attach", { session_id = request.session_id })
+        if not attached then error(attach_error, 0) end
+        if not attached.view or attached.view.session_id ~= request.session_id or not attached.client_id then
+          error("The selected Rex session is no longer available. Refresh the picker.", 0)
+        end
+        request.remote_client = attached.client_id
+      end)
+      if not ok then
+        request.error = tostring(failure)
+        error(failure, 0)
       end
-      request.remote_client = attached.client_id
     end
     rex.action {
       name = name, title = title, category = "Interdimux", run = identify,

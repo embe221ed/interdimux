@@ -410,10 +410,15 @@ struct Picker {
     local_host_id: Option<String>,
     local_app: Option<remote::LocalApp>,
     pending_remote_reveal: Option<(u64, Arc<remote::RemoteSessionInfo>)>,
+    // An Enter waiting for the resident picker's lookup (M-796): its activate
+    // id, the row, and the Enter itself.
+    pending_remote_identify: Option<(u64, String, Box<remote::PendingIdentify>)>,
     remote_catalog: remote::RemoteCatalog,
     remote_origin: Option<RemoteOrigin>,
     include_remote: bool,
     native_catalog: bool,
+    // The resident picker runs client lookups itself (`open.native_lookup`, M-796).
+    native_lookup: bool,
     snapshot: Option<Snapshot>,
     lazy_projects: LazyProjects,
     projects_indexed: bool,
@@ -474,10 +479,12 @@ impl Picker {
             local_host_id: None,
             local_app: None,
             pending_remote_reveal: None,
+            pending_remote_identify: None,
             remote_catalog: remote::RemoteCatalog::default(),
             remote_origin: None,
             include_remote: false,
             native_catalog: false,
+            native_lookup: false,
             snapshot: None,
             lazy_projects: LazyProjects::default(),
             projects_indexed: false,
@@ -519,9 +526,11 @@ impl Picker {
         self.context = None;
         self.local_app = None;
         self.pending_remote_reveal = None;
+        self.pending_remote_identify = None;
         self.remote_origin = None;
         self.include_remote = self.fixture.is_none() && request["preview_only"] != true;
         self.native_catalog = self.include_remote && request["native_catalog"] == true;
+        self.native_lookup = false;
         self.snapshot = None;
         self.projects_indexed = false;
         self.preferred_session_id = None;
@@ -592,6 +601,10 @@ impl Picker {
             }).and_then(remote::LocalApp::from_client);
             // Client ids survive reopening, but only for this app and home client.
             self.remote_catalog.retain_clients(self.local_app.as_ref(), &context);
+            // Only the bundled helper of a resident picker grants it lookups; a
+            // standalone helper keeps the process path.
+            self.native_lookup = self.remote_catalog
+                .set_native_lookup(self.include_remote && request["native_lookup"] == true);
             self.local_host_id = host_id;
             self.refresh_remote_catalog(false);
             let mut rows = snapshot_rows_timed(&snapshot, &mut self.open_timing_ms);
@@ -1120,7 +1133,52 @@ impl Picker {
                 response["notice"] = json!(notice);
             }
         }
+        let opening = request["type"] == "open" && response["type"] == "results";
+        if opening && request["native_lookup"] == true {
+            // Whether this helper runs lookups through the picker: only a bundled one does.
+            response["native_lookups"] = json!(self.native_lookup);
+        }
+        // One background lookup grant at a time for the resident picker (M-796),
+        // on replies it reads as they arrive: the opening, a remote poll, the
+        // benchmark's preparation, or the answer to the previous grant.
+        if self.opened && self.native_lookup
+            && (opening || matches!((request["type"].as_str(), response["type"].as_str()),
+                        (Some("remote_update"), Some("remote_update"))
+                        | (Some("prepare_remote_focus"), Some("remote_focus_prepared"))
+                        | (Some("native_lookup_done"), Some("native_lookup_done"))))
+        {
+            if let Some(context) = &self.context {
+                if let Some(grant) = self.remote_catalog.next_native_grant(&self.local, context, opening) {
+                    response["native_lookup"] = grant;
+                }
+            }
+        }
         response
+    }
+
+    /// The reply to an Enter on a remote row, or to its completed lookup: the
+    /// switch (recorded as a visit), its classified failure, or the resident
+    /// picker's lookup to run first.
+    fn finish_remote_activation(&mut self, id: u64, target_id: &str, session_row: String,
+                                activation: remote::Activation) -> Result<Value, String> {
+        match activation {
+            remote::Activation::Done(Ok(fields)) => {
+                let mut response = json!({"id":id,"type":"activated"});
+                if let Value::Object(fields) = fields {
+                    response.as_object_mut().unwrap().extend(fields);
+                }
+                let client = self.context.as_ref().ok_or("Open the picker first")?.client_id.clone();
+                self.observe_visit(&client, SessionVisit::Row(session_row));
+                Ok(response)
+            }
+            // No visit is recorded: the Mac stayed, or may have switched.
+            remote::Activation::Done(Err(failure)) => Ok(failure.reply(id)),
+            remote::Activation::Identify(pending) => {
+                let reply = pending.reply(id);
+                self.pending_remote_identify = Some((id, target_id.to_owned(), pending));
+                Ok(reply)
+            }
+        }
     }
 
     fn action_selection(
@@ -1236,8 +1294,11 @@ impl Picker {
                 let mut state = ("none", None);
                 if let (Some(row), Some(app), Some(context)) = (row, &self.local_app, &self.context) {
                     if let Some(session) = row.remote_session.as_ref().filter(|_| self.include_remote && !row.remote_stale) {
-                        // Host-level: ensure this row's host. `fresh` forgets its id first.
-                        self.remote_catalog.ensure_for_row(session, app, context, request["fresh"] == true);
+                        // Host-level: ensure this row's host. `fresh` forgets its id first;
+                        // `queue: false` then leaves the lookup to the next Enter (B10).
+                        let queue = request["queue"] != false;
+                        response["queued"] = json!(self.remote_catalog.ensure_for_row(
+                            session, app, context, request["fresh"] == true, queue));
                         if request["wait"] == true {
                             state = self.remote_catalog.wait_client(session, app, context);
                         }
@@ -1248,6 +1309,33 @@ impl Picker {
                     response["lookup_ms"] = json!(state.1);
                 }
                 Ok(response)
+            }
+            "native_lookup_done" => {
+                // A wrong or old token is ignored; the grant that is out stays out.
+                let token = request["token"].as_str().ok_or("Missing native lookup token")?;
+                let context = self.context.as_ref().ok_or("Open the picker first")?;
+                let (state, lookup_ms) =
+                    self.remote_catalog.native_lookup_done(&self.local, context, token, &request["result"]);
+                Ok(json!({"id":id, "type":"native_lookup_done", "client_state":state, "lookup_ms":lookup_ms}))
+            }
+            "complete_remote_identify" => {
+                let activation_id = request["activation_id"].as_u64();
+                let token = request["token"].as_str();
+                if !self.pending_remote_identify.as_ref().is_some_and(|(pending_id, _, pending)| {
+                    activation_id == Some(*pending_id) && token == Some(pending.token())
+                }) {
+                    return Err("This remote switch is no longer pending.".into());
+                }
+                let (_, target_id, pending) = self.pending_remote_identify.take().unwrap();
+                // The row can be gone or point elsewhere since the first step: the
+                // proof is still kept, and nothing is committed.
+                let current = self.by_id.get(&target_id).and_then(|&index| self.rows[index].remote_session.clone());
+                let row_gone = current.as_deref() != Some(pending.session());
+                let session_row = pending.session().row_id();
+                let context = self.context.as_ref().ok_or("Open the picker first")?;
+                let activation = remote::complete_identify(pending, &request["result"], row_gone, context,
+                                                           &mut self.remote_catalog, &self.local);
+                self.finish_remote_activation(id, &target_id, session_row, activation)
             }
             "remote_update" | "native_catalog" => {
                 let reply = if operation == "native_catalog" {
@@ -1463,6 +1551,7 @@ impl Picker {
             }
             "activate" => {
                 self.pending_remote_reveal = None;
+                self.pending_remote_identify = None;
                 let target_id = request["target_id"]
                     .as_str()
                     .ok_or("target_id must be a string")?;
@@ -1508,7 +1597,7 @@ impl Picker {
                 };
                 // Both paths recheck membership before focus. Only successful
                 // switches should affect the next opening's selection.
-                let mut response = json!({"id":id,"type":"activated"});
+                let response = json!({"id":id,"type":"activated"});
                 let session_row = if let Some(session) = &row.remote_session {
                     // The resident Mac picker can drive Apple Events itself. Only
                     // its single matching completion may record or retry this visit.
@@ -1518,15 +1607,13 @@ impl Picker {
                         self.pending_remote_reveal = Some((id, session.clone()));
                         return Ok(response);
                     }
-                    // A combined row is a tab with one pane, bound to that pane's id.
-                    match remote::activate(session, window_id.as_deref(), block_id.as_deref(), row.combined,
-                            &row.title, self.local_app.as_ref(), context, &mut self.remote_catalog) {
-                        Ok(Value::Object(fields)) => response.as_object_mut().unwrap().extend(fields),
-                        Ok(_) => {}
-                        // No visit is recorded: the Mac stayed, or may have switched.
-                        Err(failure) => return Ok(failure.reply(id)),
-                    }
-                    session.row_id()
+                    // A combined row is a tab with one pane, bound to that pane's id. The
+                    // resident picker runs a lookup this Enter needs (M-796).
+                    let session_row = session.row_id();
+                    let activation = remote::activate(session, window_id.as_deref(), block_id.as_deref(),
+                        row.combined, &row.title, self.local_app.as_ref(), context, &mut self.remote_catalog,
+                        self.native_lookup.then_some(&self.local));
+                    return self.finish_remote_activation(id, target_id, session_row, activation);
                 } else {
                     rex::activate(context, target)?;
                     session_id.clone()

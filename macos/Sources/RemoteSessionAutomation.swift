@@ -5,6 +5,8 @@ import Carbon
 enum RemoteSessionAutomation {
     typealias Descriptor = NSAppleEventDescriptor
     typealias Send = (AEEventClass, AEEventID, Descriptor) throws -> Descriptor?
+    /// AEDeterminePermissionToAutomateTarget: (target, suite, event, askUserIfNeeded).
+    typealias Permission = (Descriptor, AEEventClass, AEEventID, Bool) -> OSStatus
 
     enum Operation { case show, identifyRemoteClient, prepareRemoteClient }
 
@@ -152,8 +154,11 @@ enum RemoteSessionAutomation {
         }
     }
 
+    /// Show reads the host and the session before its event. The client
+    /// lookups send `perform` alone (`performLookup`).
     static func dispatch(_ operation: Operation, host: String, sessionID: String,
                          verifyIdentity: ((String) throws -> Void)? = nil, send: Send) throws {
+        guard operation == .show else { throw Failure("Rex client lookups send perform alone.") }
         let matching = try records(hostClass, send: send).filter {
             $0.forKeyword(AEKeyword(pName))?.stringValue?.caseInsensitiveCompare(host) == .orderedSame
         }
@@ -168,19 +173,7 @@ enum RemoteSessionAutomation {
               details.forKeyword(remote)?.booleanValue == true,
               details.forKeyword(hostName)?.stringValue == host else { throw Failure(missing) }
         try verifyIdentity?(hostID)
-        switch operation {
-        case .show:
-            _ = try send(suite, showCommand, session)
-        case .identifyRemoteClient, .prepareRemoteClient:
-            // The caller will select the exact tab through this app's connection.
-            // Showing the session here would first display the app's remembered tab.
-            do {
-                let action = operation == .prepareRemoteClient ? "interdimux_macos_prepare_remote_client" : "interdimux_macos_remote_client"
-                _ = try send(suite, performCommand, Descriptor(string: action))
-            } catch let error as Failure where error.message == missing {
-                throw Failure("Load the native Interdimux picker integration and choose Reload Configuration in Rex to select a remote tab or pane.")
-            }
-        }
+        _ = try send(suite, showCommand, session)
     }
 
     static func eventFailure(_ code: Int, detail: String?) -> Failure {
@@ -211,6 +204,87 @@ enum RemoteSessionAutomation {
 
     private static func matchesBirth(_ pid: pid_t, _ birth: String) -> Bool { processBirth(pid) == birth }
 
+    /// The exact Rex app process the helper named.
+    static func isRexProcess(_ pid: pid_t, _ birth: String) -> Bool {
+        pid > 0 && NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.superlogical.rex"
+            && matchesBirth(pid, birth)
+    }
+
+    static let systemPermission: Permission = { target, suite, event, ask in
+        AEDeterminePermissionToAutomateTarget(target.aeDesc, suite, event, ask)
+    }
+
+    // Background lookups check permission once per Rex app process (pid and birth).
+    private static var permittedLookups = Set<String>()
+    private static let permittedLock = NSLock()
+    private static func permitted<T>(_ body: (inout Set<String>) -> T) -> T {
+        permittedLock.lock()
+        defer { permittedLock.unlock() }
+        return body(&permittedLookups)
+    }
+    private static let notPermitted = eventFailure(Int(errAEEventNotPermitted), detail: nil).message
+
+    /// A client lookup (M-796): the Apple Event `perform` with the lookup
+    /// action's name and nothing else. The action itself checks the host and
+    /// attaches the session; `take` returns its own failure text. Callers
+    /// pass the request the helper staged; the event carries no arguments.
+    ///
+    /// A background lookup never prompts: one non-prompting permission check,
+    /// kept per app process, before any event, and on denial nothing is sent.
+    /// The explicit lookup follows an Enter, so it may prompt; when it would,
+    /// `beforePrompt` runs first, so a consent dialog never sits behind an
+    /// invisible panel.
+    static func performLookup(_ operation: Operation, pid: pid_t, birth: String, timeout: TimeInterval,
+                              isOrigin: (pid_t, String) -> Bool = isRexProcess,
+                              permission: Permission = systemPermission,
+                              beforePrompt: () -> Void = {}, send: Send? = nil) -> [String: Any] {
+        let background = operation == .prepareRemoteClient
+        let key = "\(pid):\(birth)"
+        do {
+            guard operation != .show else { throw Failure("Invalid remote lookup request.") }
+            guard isOrigin(pid, birth) else { throw Failure(closed) }
+            let target = Descriptor(processIdentifier: pid)
+            if background {
+                let known = permitted { $0.contains(key) }
+                if !known {
+                    guard permission(target, suite, performCommand, false) == noErr
+                    else { throw Failure("Rex automation is unavailable for background preparation.") }
+                    _ = permitted { $0.insert(key) }
+                }
+            } else if permission(target, suite, performCommand, false) == OSStatus(errAEEventWouldRequireUserConsent) {
+                beforePrompt()
+            }
+            let limit = background ? 2 : min(12, max(0, timeout))
+            let deadline = ProcessInfo.processInfo.systemUptime + limit
+            let deliver = send ?? sender(to: target, pid: pid, birth: birth, deadline: deadline, eventLimit: limit)
+            let action = background ? "interdimux_macos_prepare_remote_client" : "interdimux_macos_remote_client"
+            do {
+                // The caller will select the exact tab through this app's connection.
+                // Showing the session here would first display the app's remembered tab.
+                _ = try deliver(suite, performCommand, Descriptor(string: action))
+            } catch let error as Failure where error.message == missing {
+                throw Failure("Load the native Interdimux picker integration and choose Reload Configuration in Rex to select a remote tab or pane.")
+            }
+            return ["identified": true]
+        } catch {
+            if background, (error as? Failure)?.message == notPermitted {
+                // Revoked since it was checked: check again next time.
+                _ = permitted { $0.remove(key) }
+            }
+            return ["error": error.localizedDescription]
+        }
+    }
+
+    /// The resident picker's lookup for a helper grant or `identify_remote`
+    /// reply, off the main thread: `{pid, birth, timeout_ms?}`.
+    static func lookup(_ operation: Operation, request: [String: Any],
+                       beforePrompt: @escaping () -> Void) -> [String: Any] {
+        guard let pid = request["pid"] as? pid_t, pid > 0, let birth = request["birth"] as? String, !birth.isEmpty
+        else { return ["error": "Invalid remote lookup request."] }
+        let timeout = (request["timeout_ms"] as? Double).map { $0 / 1000 } ?? 12
+        return performLookup(operation, pid: pid, birth: birth, timeout: timeout, beforePrompt: beforePrompt)
+    }
+
     /// True when this process may already send the Rex app every event a remote
     /// switch uses (get data, perform, show). It never shows a prompt, so the
     /// picker can call it at open, off the main thread, before any Enter.
@@ -232,7 +306,8 @@ enum RemoteSessionAutomation {
         return perform(.show, pid: pid, host: host, session: session, physicalID: physicalID, birth: birth)
     }
 
-    private static func sender(to target: Descriptor, pid: pid_t, birth: String, deadline: TimeInterval) -> Send {
+    private static func sender(to target: Descriptor, pid: pid_t, birth: String, deadline: TimeInterval,
+                               eventLimit: TimeInterval = 8) -> Send {
         { suite, command, object in
             guard matchesBirth(pid, birth) else { throw Failure(closed) }
             let event = Descriptor(eventClass: suite, eventID: command, targetDescriptor: target,
@@ -241,7 +316,7 @@ enum RemoteSessionAutomation {
             let reply: Descriptor
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             guard remaining > 0 else { throw eventFailure(Int(errAETimeout), detail: nil) }
-            do { reply = try event.sendEvent(options: .waitForReply, timeout: min(8, remaining)) }
+            do { reply = try event.sendEvent(options: .waitForReply, timeout: min(eventLimit, remaining)) }
             catch let error as NSError { throw eventFailure(error.code, detail: error.localizedDescription) }
             if let code = reply.paramDescriptor(forKeyword: AEKeyword(keyErrorNumber))?.int32Value, code != 0 {
                 throw eventFailure(Int(code), detail: reply.paramDescriptor(forKeyword: AEKeyword(keyErrorString))?.stringValue)
@@ -253,17 +328,9 @@ enum RemoteSessionAutomation {
     private static func perform(_ operation: Operation, pid: pid_t, host: String, session: String,
                                 physicalID: String?, birth: String) -> [String: Any] {
         do {
-            guard pid > 0, NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.superlogical.rex",
-                  matchesBirth(pid, birth) else { throw Failure(closed) }
+            guard isRexProcess(pid, birth) else { throw Failure(closed) }
             let target = Descriptor(processIdentifier: pid)
-            // Highlighting a row must never bring up an Automation permission dialog.
-            if operation == .prepareRemoteClient {
-                guard AEDeterminePermissionToAutomateTarget(target.aeDesc, AEEventClass(kAECoreSuite),
-                          AEEventID(kAEGetData), false) == noErr,
-                      AEDeterminePermissionToAutomateTarget(target.aeDesc, suite, performCommand, false) == noErr
-                else { throw Failure("Rex automation is unavailable for background preparation.") }
-            }
-            let deadline = ProcessInfo.processInfo.systemUptime + (operation == .prepareRemoteClient ? 2 : 12)
+            let deadline = ProcessInfo.processInfo.systemUptime + 12
             let verify = physicalID.map { expected in
                 { (scriptingID: String) in
                     try verifyHost(host, scriptingID: scriptingID, physicalID: expected, registry: savedHosts())
@@ -271,16 +338,21 @@ enum RemoteSessionAutomation {
             }
             try dispatch(operation, host: host, sessionID: session, verifyIdentity: verify,
                          send: sender(to: target, pid: pid, birth: birth, deadline: deadline))
-            return operation == .show ? ["shown": true] : ["identified": true]
+            return ["shown": true]
         } catch is NeedsRemoteCheck { return ["needs_remote_check": true] }
         catch { return ["error": error.localizedDescription] }
     }
 
+    /// `--show-remote-session`, and the lookups older helpers start as a fresh
+    /// process (`--identify-remote-client`, `--prepare-remote-client`), which
+    /// now send `perform` alone too. Their host and session arguments stay.
     static func run(_ operation: Operation, arguments: [String]) {
         let result: [String: Any]
         if (4...5).contains(arguments.count), let pid = pid_t(arguments[0]) {
-            result = perform(operation, pid: pid, host: arguments[2], session: arguments[3],
-                             physicalID: arguments.count == 5 ? arguments[4] : nil, birth: arguments[1])
+            result = operation == .show
+                ? perform(operation, pid: pid, host: arguments[2], session: arguments[3],
+                          physicalID: arguments.count == 5 ? arguments[4] : nil, birth: arguments[1])
+                : performLookup(operation, pid: pid, birth: arguments[1], timeout: 12)
         } else { result = ["error": closed] }
         write(result)
     }

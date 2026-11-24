@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import benchmark_remote_switch as bench  # noqa: E402
@@ -419,7 +420,10 @@ class Helpers(unittest.TestCase):
                 (["--targets", "single", "--events", "home"], "--targets single needs --events"),
                 (["--targets", "window", "--events", "elsewhere"], "destination and home"),
                 (["--targets", "window", "--enter-after-open-ms", "200", "--type-query", "abc"], "every keystroke"),
-                (["--targets", "window", "--ui-keeps-prepare", "a"], "unrecognized")):
+                (["--targets", "window", "--ui-keeps-prepare", "a"], "unrecognized"),
+                (["--targets", "session", "--fresh-lookup", "enter"], "--fresh-lookup require a live tab"),
+                (["--targets", "window", "--native-lookup", "b"], "must match a --helper"),
+                (["--targets", "window", "--fresh-lookup", "later"], "invalid choice")):
             process = subprocess.run(base + extra, capture_output=True, text=True, timeout=20,
                                      env={**os.environ, "INTERDIMUX_REX_BIN": "/nonexistent"})
             self.assertEqual(process.returncode, 2, (extra, process.stderr))
@@ -747,8 +751,13 @@ class FakeApp:
 class DryHelper:
     """Rows for every fake session; activation moves the fake Mac like the helper's focus."""
 
-    def __init__(self, remote, app, failures=(), waits=True, focus_delay=None):
+    def __init__(self, remote, app, failures=(), waits=True, focus_delay=None, old_lookup=False):
         self.remote, self.app, self.failures = remote, app, list(failures)
+        # B10: the last fresh preparation, which the next Enter's reply reports. A
+        # helper before M-796 (`old_lookup`) ignores `queue: false`, so its Enter
+        # joins the background lookup the fresh request started.
+        self.fresh = None
+        self.old_lookup = old_lookup
         # M-799: with a delay, tab rows (single-pane ones included) reply with focus_pending
         # and the destination focuses that long after the reply; "never" leaves it unfocused.
         self.focus_delay = focus_delay
@@ -782,6 +791,10 @@ class DryHelper:
             reply = {"type": "remote_focus_prepared"}
             if self.waits and fields.get("wait"):
                 reply.update(client_state="ready", lookup_ms=12.5)
+            if fields.get("fresh"):
+                self.fresh = fields
+                if not self.old_lookup:
+                    reply["queued"] = fields.get("queue") is not False
             return reply
         if request_type in ("open", "query"):
             return {"type": "results", "rows": self.rows(), "remote_pending": False}
@@ -822,8 +835,107 @@ class DryHelper:
                 self.pending_focus = timer
             self.app.arrive("hostkey/" + sid, window)
             self.activated.append(fields["target_id"])
-            return {"type": "activated", "focus_pending": True} if pending else {"type": "activated"}
+            reply = {"type": "activated", "focus_pending": True} if pending else {"type": "activated"}
+            fresh, self.fresh = self.fresh, None
+            if fresh is not None:
+                if fresh.get("wait"):
+                    source, phases = "cache", {"wait": 0.0, "lookup": 0.0}
+                elif fresh.get("queue") is False and not self.old_lookup:
+                    source, phases = "inline", {"wait": 0.0, "lookup": 40.0}
+                else:
+                    source, phases = "joined", {"wait": 25.0, "lookup": 0.0}
+                reply.update(client_source=source, timing_ms=dict(phases, check_and_perform=5.0))
+            return reply
         return {"type": expected}
+
+
+class NativeDryHelper(DryHelper):
+    """A helper with native lookups on (M-796): a grant on an open while the host's id
+    is unknown and on each fresh preparation; an Enter whose grant went unanswered gets
+    `identify_remote`, and its completion switches like an ordinary Enter."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.grants = 0
+        self.out = None
+        self.cached = False
+        self.identify = None
+
+    def grant(self):
+        self.grants += 1
+        self.out = "grant-%d" % self.grants
+        return {"token": self.out, "pid": 4242, "birth": "macos:1:2"}
+
+    def record(self, request_type, fields):
+        self.serial += 1
+        self.sent.append((request_type, fields, time.monotonic()))
+
+    def request(self, request_type, expected="results", timeout=25, **fields):
+        if request_type == "open":
+            assert fields.get("native_lookup") is True, fields
+            reply = super().request(request_type, expected, timeout, **fields)
+            reply["native_lookups"] = True
+            if not self.cached and self.out is None:
+                reply["native_lookup"] = self.grant()
+            return reply
+        if request_type == "prepare_remote_focus" and fields.get("fresh"):
+            self.record(request_type, fields)
+            self.cached = False
+            if fields.get("queue") is False:
+                # Nothing is queued: the next Enter looks the id up itself.
+                return {"type": "remote_focus_prepared", "queued": False}
+            # A native lookup cannot be waited for: the reply carries its grant instead.
+            return {"type": "remote_focus_prepared", "client_state": "pending", "lookup_ms": None, "queued": True,
+                    "native_lookup": self.grant()}
+        if request_type == "native_lookup_done":
+            self.record(request_type, fields)
+            ok = fields["token"] == self.out and fields["result"] == {"identified": True}
+            self.out = None
+            self.cached = self.cached or ok
+            return {"type": "native_lookup_done", "client_state": "ready" if ok else "ignored",
+                    "lookup_ms": 42.0 if ok else None}
+        if request_type == "activate" and not self.cached:
+            self.record(request_type, fields)
+            # The Enter takes over an unanswered grant and asks the picker for its own lookup.
+            self.out = None
+            self.identify = (self.serial, fields)
+            return {"type": "identify_remote", "id": self.serial, "token": "enter-%d" % self.serial,
+                    "pid": 4242, "birth": "macos:1:2", "timeout_ms": 11000}
+        if request_type == "complete_remote_identify":
+            serial, activation = self.identify
+            assert (fields["activation_id"], fields["token"], fields["result"]) == \
+                   (serial, "enter-%d" % serial, {"identified": True}), fields
+            self.identify, self.cached = None, True
+            reply = super().request("activate", expected, timeout, **activation)
+            reply.update(client_source="inline", prepared_client_used=False,
+                         timing_ms={"wait": 0.1, "lookup": 30.0, "check_and_perform": 5.0})
+            return reply
+        reply = super().request(request_type, expected, timeout, **fields)
+        if request_type == "activate" and reply.get("type") == "activated":
+            reply.update(client_source="cache", prepared_client_used=True,
+                         timing_ms={"wait": 0.0, "lookup": 0.0, "check_and_perform": 5.0})
+        return reply
+
+
+@contextmanager
+def fake_driver(log):
+    """Stands in for the Swift driver: every lookup or reveal is identified, and logged."""
+    script = ("import json, sys\n"
+              "for line in sys.stdin:\n"
+              "    open(%r, 'a').write(line)\n"
+              "    print(json.dumps({'identified': True}), flush=True)\n" % str(log))
+    process = subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               text=True)
+    try:
+        yield process
+    finally:
+        process.stdin.close()
+        process.wait(timeout=5)
+        process.stdout.close()
+
+
+def driver_log(log):
+    return [json.loads(line) for line in Path(log).read_text().splitlines()] if Path(log).exists() else []
 
 
 class FakeRex:
@@ -835,12 +947,16 @@ class FakeRex:
 
 
 class DryRun(bench.LiveRun):
-    def __init__(self, args, single_zoom=True, failures=(), waits=True, focus_delay=None):
+    def __init__(self, args, single_zoom=True, failures=(), waits=True, focus_delay=None, driver=None,
+                 old_lookup=False):
         self.fake_remote = FakeRemote(single_zoom=single_zoom)
         self.fake_app = FakeApp(self.fake_remote)
-        self.dry_helpers = [DryHelper(self.fake_remote, self.fake_app, failures, waits, focus_delay)
+        kind = NativeDryHelper if driver else DryHelper
+        self.dry_helpers = [kind(self.fake_remote, self.fake_app, failures, waits, focus_delay, old_lookup=old_lookup)
                             for _ in range(args.instances)]
-        super().__init__(args, {"current": self.dry_helpers}, FakeRex(), None)
+        # B10: a --native-lookup arm is driven through the wrapper, as main() does.
+        arm = [bench.NativeLookups(helper, driver) for helper in self.dry_helpers] if driver else self.dry_helpers
+        super().__init__(args, {"current": arm}, FakeRex(), None)
 
     def connect(self):
         self.client_id, self.remote, self.app = "client:mac", self.fake_remote, self.fake_app
@@ -860,7 +976,7 @@ def dry_args(**overrides):
                   idle_scope="helper", instances=1, alternate_sessions=False, compare_remembered_tab=True,
                   check_first_tab=False, events=None, marks_wait_ms=0, tunnel_bytes=False, burst_quiet_bytes=4096,
                   burst_max_s=1, baseline_s=1, helper_paths={"current": Path("/nonexistent")}, warnings=[],
-                  notes=[], log_dir=None, reference=True, host="h", client=None)
+                  notes=[], log_dir=None, reference=True, host="h", client=None, native_lookup=[], fresh_lookup=None)
     values.update(overrides)
     return type("Args", (), values)
 
@@ -1174,6 +1290,184 @@ class DryRunTests(unittest.TestCase):
             self.assertGreaterEqual(row["focus_late_ms"], 200, row)
             self.assertLess(row["focus_late_ms"], 2000, row)
         self.assertEqual([helper.focus_still_running for helper in run.dry_helpers], [0])
+
+
+class NativeLookupArms(unittest.TestCase):
+    """B10 (M-796): a --native-lookup arm answers its grants and its Enter-time lookups
+    through the driver; --fresh-lookup makes each trial measure a lookup."""
+
+    class Scripted:
+        def __init__(self, replies):
+            self.replies, self.sent, self.timeouts = replies, [], []
+
+        def request(self, request_type, expected="results", timeout=25, **fields):
+            self.sent.append((request_type, fields))
+            self.timeouts.append(timeout)
+            reply = dict(self.replies[request_type].pop(0))
+            self.assertion(reply["type"] in (expected if isinstance(expected, tuple) else (expected,)), reply)
+            return reply
+
+        @staticmethod
+        def assertion(ok, reply):
+            assert ok, reply
+
+    def test_grants_are_answered_chained_or_held(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp, fake_driver(Path(temp) / "log") as driver:
+            helper = self.Scripted({
+                "open": [{"type": "results", "native_lookups": True,
+                          "native_lookup": {"token": "t1", "pid": 7, "birth": "b"}}],
+                "native_lookup_done": [{"type": "native_lookup_done", "client_state": "ready", "lookup_ms": 9.0,
+                                        "native_lookup": {"token": "t2", "pid": 7, "birth": "b"}},
+                                       {"type": "native_lookup_done", "client_state": "ready", "lookup_ms": 8.0}],
+                "remote_update": [{"type": "remote_update", "native_lookup": {"token": "t3", "pid": 7, "birth": "b"}}],
+            })
+            native = bench.NativeLookups(helper, driver)
+            reply = native.request("open", context={"client_id": "c"})
+            self.assertEqual(helper.sent[0], ("open", {"context": {"client_id": "c"}, "native_lookup": True}))
+            self.assertEqual([r["lookup_ms"] for r in reply["native_lookup_replies"]], [9.0, 8.0])
+            self.assertEqual([(kind, fields["token"], fields["result"]) for kind, fields in helper.sent[1:]],
+                             [("native_lookup_done", "t1", {"identified": True}),
+                              ("native_lookup_done", "t2", {"identified": True})])
+            self.assertEqual([(r["lookup"], r["token"]) for r in driver_log(Path(temp) / "log")],
+                             [("prepare", "t1"), ("prepare", "t2")])
+            # Held: the next grant is left for the Enter, and nothing reaches the driver.
+            native.hold = True
+            native.request("remote_update", expected="remote_update")
+            self.assertEqual((native.hold, [g["token"] for g in native.held]), (False, ["t3"]))
+            self.assertEqual(len(driver_log(Path(temp) / "log")), 2)
+            self.assertFalse(any(kind == "native_lookup_done" and fields["token"] == "t3"
+                                 for kind, fields in helper.sent), "the held grant was answered")
+
+    def test_a_helper_that_did_not_take_native_lookups_stops_the_arm(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp, fake_driver(Path(temp) / "log") as driver:
+            # A standalone or older helper: no `native_lookups` (or false) in its open reply.
+            for reply in ({"type": "results"}, {"type": "results", "native_lookups": False}):
+                helper = self.Scripted({"open": [reply]})
+                with self.assertRaisesRegex(RuntimeError, "did not take native lookups"):
+                    bench.NativeLookups(helper, driver).request("open", context={"client_id": "c"})
+            self.assertEqual(driver_log(Path(temp) / "log"), [])
+
+    def test_an_enter_time_lookup_completes_through_the_driver(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp, fake_driver(Path(temp) / "log") as driver:
+            helper = self.Scripted({
+                "activate": [{"type": "identify_remote", "id": 5, "token": "e", "pid": 7, "birth": "b",
+                              "timeout_ms": 11000}],
+                "complete_remote_identify": [{"type": "activated", "client_source": "inline"}],
+            })
+            reply = bench.activate(bench.NativeLookups(helper, driver), "row", None)
+            self.assertEqual(reply["client_source"], "inline")
+            kind, fields = helper.sent[1]
+            self.assertEqual((kind, fields["activation_id"], fields["token"], fields["result"]),
+                             ("complete_remote_identify", 5, "e", {"identified": True}))
+            self.assertEqual(helper.timeouts, [bench.ACTIVATE_TIMEOUT_S] * 2)
+            self.assertEqual(driver_log(Path(temp) / "log")[0]["lookup"], "identify")
+            # Without the wrapper an identify_remote is not an expected reply.
+            helper = self.Scripted({"activate": [{"type": "identify_remote", "id": 6, "token": "e"}]})
+            with self.assertRaises(AssertionError):
+                bench.activate(helper, "row", None)
+
+    def dry(self, mode, temp):
+        log = Path(temp) / "driver"
+        with fake_driver(log) as driver:
+            run = DryRun(dry_args(targets=("session", "window"), compare_remembered_tab=False, reference=False,
+                                  rounds=2, native_lookup=["current"], fresh_lookup=mode), driver=driver)
+            lines = dry_output(run)
+        return lines, driver_log(log), run
+
+    def test_background_lookup_trials_report_the_native_answer(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            lines, driven, run = self.dry("background", temp)
+        rows = [line for line in lines if "round" in line]
+        self.assertEqual([row for row in rows if row.get("error")], [])
+        tabs = [row for row in rows if row["target"] == "window"]
+        self.assertEqual(len(tabs), 2)
+        for row in tabs:
+            self.assertEqual((row["fresh_lookup"], row["background_lookup_ms"], row["background_client_state"]),
+                             ("background", 42.0, "ready"))
+            self.assertEqual(row["client_source"], "cache")
+            self.assertNotIn("enter_lookup_ms", row)
+        # Session rows switch with Show and keep no client id: no fresh lookup.
+        self.assertTrue(all("fresh_lookup" not in row for row in rows if row["target"] == "session"))
+        summary = next(line for line in lines if line.get("target") == "window" and "round" not in line
+                       and "trials" in line)
+        self.assertEqual((summary["fresh_lookup"], summary["median"]["background_lookup_ms"]), ("background", 42.0))
+        # Every grant (the opening's and one per trial) was run as a background lookup.
+        self.assertEqual({r["lookup"] for r in driven}, {"prepare"})
+        self.assertEqual(len(driven), run.dry_helpers[0].grants)
+        options = next(line["run"]["options"] for line in lines if "run" in line)
+        self.assertEqual((options["native_lookup"], options["fresh_lookup"]), (["current"], "background"))
+
+    def test_enter_lookup_trials_leave_the_grant_to_the_enter(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            lines, driven, run = self.dry("enter", temp)
+        rows = [line for line in lines if "round" in line and line["target"] == "window"]
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            self.assertIsNone(row.get("error"))
+            self.assertEqual((row["fresh_lookup"], row["client_source"], row["enter_lookup_ms"]), ("enter", "inline", 30.1))
+        # Each trial's fresh request queued nothing (`queue: false`): the driver ran one
+        # identify per trial, and the only background lookup was the first opening's.
+        self.assertEqual([r["lookup"] for r in driven].count("identify"), 2)
+        self.assertEqual([r["lookup"] for r in driven].count("prepare"), 1)
+        fresh = [fields for kind, fields, _ in run.dry_helpers[0].sent if kind == "prepare_remote_focus"
+                 and fields.get("fresh")]
+        self.assertTrue(fresh and all(f["queue"] is False and f["wait"] is False for f in fresh), fresh)
+        self.assertTrue(all(row["fresh_queued"] is False and row["enter_lookup_from"] == "enter" for row in rows))
+        summary = next(line for line in lines if line.get("target") == "window" and "round" not in line
+                       and "trials" in line)
+        self.assertEqual(summary["median"]["enter_lookup_ms"], 30.1)
+        self.assertEqual(summary["client_sources"], {"inline": 2})
+        self.assertEqual(summary["by_source"]["inline"]["enter_lookup_ms"], 30.1)
+
+    def process_path(self, mode, old_lookup=False):
+        run = DryRun(dry_args(targets=("window",), compare_remembered_tab=False, reference=False, rounds=2,
+                              fresh_lookup=mode), old_lookup=old_lookup)
+        lines = dry_output(run)
+        rows = [line for line in lines if "round" in line and line["target"] == "window"]
+        summary = next(line for line in lines if line.get("target") == "window" and "round" not in line
+                       and "trials" in line)
+        fresh = [fields for kind, fields, _ in run.dry_helpers[0].sent if kind == "prepare_remote_focus"
+                 and fields.get("fresh")]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(fresh), 2)
+        self.assertEqual([row.get("error") for row in rows], [None, None])
+        return rows, summary, fresh
+
+    def test_process_path_lookup_trials_measure_the_lookup_in_both_modes(self):
+        # Background: the helper waits for its background lookup and reports it.
+        rows, summary, fresh = self.process_path("background")
+        self.assertTrue(all(f["wait"] is True and "queue" not in f for f in fresh), fresh)
+        for row in rows:
+            self.assertEqual((row["background_lookup_ms"], row["background_client_state"], row["client_source"]),
+                             (12.5, "ready", "cache"))
+            self.assertNotIn("enter_lookup_ms", row)
+        self.assertEqual(summary["median"]["background_lookup_ms"], 12.5)
+        # Enter: `queue: false` leaves the lookup to the Enter, which runs it inline.
+        rows, summary, fresh = self.process_path("enter")
+        self.assertTrue(all(f["queue"] is False and f["wait"] is False for f in fresh), fresh)
+        for row in rows:
+            self.assertEqual((row["client_source"], row["enter_lookup_ms"], row["enter_lookup_from"],
+                              row["fresh_queued"]), ("inline", 40.0, "enter", False))
+            self.assertGreaterEqual(row["fresh_to_enter_ms"], 0)
+        self.assertEqual(set(summary["by_source"]), {"inline"})
+        self.assertEqual({key: summary["by_source"]["inline"][key] for key in ("trials", "errors", "enter_lookup_ms")},
+                         {"trials": 2, "errors": 0, "enter_lookup_ms": 40.0})
+
+    def test_an_older_helpers_joined_lookup_counts_from_the_fresh_request(self):
+        # A helper before M-796 ignores `queue`: its Enter joins the lookup the fresh
+        # request started, so the cell measures that whole background lookup.
+        rows, summary, _ = self.process_path("enter", old_lookup=True)
+        for row in rows:
+            self.assertEqual((row["client_source"], row["enter_lookup_from"], row["fresh_queued"]),
+                             ("joined", "fresh_request", None))
+            self.assertEqual(row["enter_lookup_ms"], round(25.0 + row["fresh_to_enter_ms"], 2))
+        self.assertEqual(set(summary["by_source"]), {"joined"})
+        self.assertGreaterEqual(summary["by_source"]["joined"]["enter_lookup_ms"], 25.0)
 
 if __name__ == "__main__":
     unittest.main()

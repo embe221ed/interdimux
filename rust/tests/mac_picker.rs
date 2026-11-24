@@ -3,6 +3,7 @@
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 #[cfg(unix)]
@@ -687,6 +688,368 @@ esac
     assert_eq!(events()[1], "background session:b");
     serve.close();
     fs::remove_dir_all(temp).unwrap();
+}
+
+/// M-796: with the resident picker (`open.native_lookup`), a client lookup,
+/// background or at Enter, starts no `rex` and no picker process. The helper
+/// stages and collects over its resident local connection (M-813), and the
+/// test plays the picker's part: it answers each grant and `identify_remote`.
+/// A helper without the flag, or without the app bundle, keeps today's path.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn native_lookups_start_no_rex_or_picker_process() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    let shim = LocalShim::new("native-lookup");
+    let root = shim.root.clone();
+    // The resident child and the local one-shot collection are the counting stub;
+    // the SSH hosts and the lookup's CLI fallback are this shell, which logs its
+    // starts. `gone` empties the fast host's tab; `two_hosts` adds a second host.
+    fs::rename(root.join("rex"), root.join("local_stub.py")).unwrap();
+    fs::write(root.join("rex"), r#"#!/bin/sh
+root=$IMUX_TEST_ROOT
+for payload do :; done
+case " $* " in
+    *'imux-local-connection'*|*' do - '*) exec python3 "$root/local_stub.py" "$@" ;;
+    *' hosts list --json '*)
+        if [ -f "$root/two_hosts" ]; then
+            echo '{"hosts":[{"label":"fast-vps","host_id":"fast"},{"label":"second-vps","host_id":"second"}]}'
+        else
+            echo '{"hosts":[{"label":"fast-vps","host_id":"fast"}]}'
+        fi ;;
+    *' --server=fast-vps api call session.bootstrap '*)
+        echo '{"server_status":{"host_id":"fast"},"attach_all":{"sessions":[{"session_id":"session:a","label":"Alpha"}]}}' ;;
+    *' --server=second-vps api call session.bootstrap '*)
+        echo '{"server_status":{"host_id":"second"},"attach_all":{"sessions":[{"session_id":"session:z","label":"Zulu"}]}}' ;;
+    *' --server=fast-vps '*'com.superlogical.terminal.title'*)
+        echo '{"host_id":"fast","metadata":{}}' ;;
+    *' --server=second-vps '*'com.superlogical.terminal.title'*)
+        echo '{"host_id":"second","metadata":{}}' ;;
+    *'imux:enter-connection'*) exit 3 ;;
+    *' --server=fast-vps '*'session.attach_all'*)
+        if [ -f "$root/gone" ]; then
+            echo '{"host_id":"fast","layouts":{"session:a":[]}}'
+        else
+            echo '{"host_id":"fast","layouts":{"session:a":[{"window_id":"window:a","label":"Alpha tab","panes":[{"block_id":"block:a1","label":"one","terminal":true,"focused":true},{"block_id":"block:a2","label":"two","terminal":true}]}]}}'
+        fi ;;
+    *' --server=second-vps '*'session.attach_all'*)
+        echo '{"host_id":"second","layouts":{"session:z":[{"window_id":"window:z","label":"Zulu tab","panes":[{"block_id":"block:z1","label":"one","terminal":true,"focused":true}]}]}}' ;;
+    *' --server=fast-vps '*'session.focus_window'*)
+        printf '%s\n' "$payload" >> "$root/commits"
+        echo '{"focused":true}' ;;
+    *' api call client.action '*)
+        echo "action $$" >> "$root/spawns"
+        printf '%s\n' "$payload" >> "$root/cli_actions"
+        case "$payload" in
+            *'"phase":"prepare"'*) echo '{"client_actions":[]}' ;;
+            *'"phase":"take"'*) echo '{"client_actions":[],"result":{"client_id":"client:on-fast"}}' ;;
+            *) exit 2 ;;
+        esac ;;
+    *) exit 3 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(root.join("rex"), fs::Permissions::from_mode(0o700)).unwrap();
+    // The bundle: the helper finds its picker next to it, and the picker logs any
+    // start. `picker_fail_prepare` makes its background lookup fail.
+    let contents = root.join("Test Picker.app/Contents");
+    fs::create_dir_all(contents.join("MacOS")).unwrap();
+    fs::create_dir_all(contents.join("Helpers")).unwrap();
+    let bundled = contents.join("Helpers/imux");
+    fs::copy(env!("CARGO_BIN_EXE_imux"), &bundled).unwrap();
+    fs::write(contents.join("MacOS/InterdimuxPicker"), r#"#!/bin/sh
+echo "$1 $5" >> "$IMUX_TEST_ROOT/picker"
+if [ "$1" = --prepare-remote-client ] && [ -f "$IMUX_TEST_ROOT/picker_fail_prepare" ]; then
+    echo 'Background Automation unavailable' >&2
+    exit 1
+fi
+echo '{"identified":true}'
+"#).unwrap();
+    fs::set_permissions(contents.join("MacOS/InterdimuxPicker"), fs::Permissions::from_mode(0o700)).unwrap();
+    let command = |binary: &Path| {
+        let mut command = shim.command_for(binary);
+        command.env("IMUX_TEST_APP_PID", std::process::id().to_string());
+        command
+    };
+    let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    // As the app opens: it reads the cold catalog itself (M-741), so no picker starts for it.
+    let open = |native: bool| {
+        let mut open = json!({"type":"open","native_catalog":true,
+                              "context":{"client_id":"client:mac","session_id":"session:local"}});
+        if native {
+            open["native_lookup"] = json!(true);
+        }
+        open
+    };
+    let row = |serve: &mut Serve, scope: &str, host: &str, block: Option<&str>| -> Value {
+        serve.exchange(json!({"type":"query","query":"","scope":scope}))["rows"].as_array().unwrap().iter()
+            .find(|row| row["kind"] == scope && row["host"] == host
+                  && block.map_or(true, |block| row["block_id"] == block))
+            .map(|row| row["id"].clone()).unwrap_or(Value::Null)
+    };
+    let tab = |serve: &mut Serve| row(serve, "window", "fast-vps", None);
+    let lookup_starts = || (shim.spawned("action").len(),
+                            shim.lines("picker").iter().filter(|line| line.contains("-remote-client")).count());
+    let actions = || shim.lines("actions");
+    let commits = || shim.lines("commits").len();
+    // The host of the lookup request the resident child read for `token`.
+    let staged_host = |token: &str| -> Value {
+        let needle = format!(r#""token":"{token}""#);
+        let line = shim.lines("requests").into_iter().find(|line| line.contains(&needle) && line.contains("prepare"))
+            .unwrap_or_else(|| panic!("no staged prepare for {token}"));
+        let request: Value = serde_json::from_str(line.split_once(' ').unwrap().1).unwrap();
+        request["params"]["args"]["host"].clone()
+    };
+
+    // Background: the first grant comes on a remote poll once the host answered.
+    let mut serve = Serve::spawn(command(&bundled));
+    let opened = serve.exchange(open(true));
+    assert!(opened.get("native_lookup").is_none(), "{opened}");
+    assert_eq!(opened["native_lookups"], true, "the bundled helper did not take native lookups");
+    let resident = shim.wait_resident(1);
+    shim.wait_ready(resident);
+    let mut grant = Value::Null;
+    until("a background lookup grant", &mut || {
+        grant = serve.exchange(json!({"type":"remote_update"}))["native_lookup"].clone();
+        grant.is_object()
+    });
+    let token = grant["token"].as_str().unwrap().to_owned();
+    assert_eq!((grant["pid"].as_u64(), grant["birth"].is_string()), (Some(std::process::id() as u64), true), "{grant}");
+    // Staged with that token on the resident child before the grant went out.
+    assert_eq!(actions(), [format!("{resident} interdimux_macos_prepare_remote_client prepare {token}")]);
+    // A wrong token is ignored; the grant stays out.
+    let ignored = serve.exchange(json!({"type":"native_lookup_done","token":"wrong","result":{"identified":true}}));
+    assert_eq!((&ignored["client_state"], &ignored["lookup_ms"]), (&json!("ignored"), &Value::Null), "{ignored}");
+    let done = serve.exchange(json!({"type":"native_lookup_done","token":token,"result":{"identified":true}}));
+    assert_eq!(done["client_state"], "ready", "{done}");
+    assert!(done["lookup_ms"].as_f64().is_some(), "{done}");
+    assert_eq!(actions().last().unwrap(), &format!("{resident} interdimux_macos_prepare_remote_client take {token}"));
+    let mut alpha = Value::Null;
+    until("the remote tab", &mut || { serve.exchange(json!({"type":"remote_update"})); alpha = tab(&mut serve); !alpha.is_null() });
+    let activated = serve.exchange(json!({"type":"activate","target_id":alpha}));
+    assert_eq!((&activated["type"], &activated["client_source"], &activated["prepared_client_used"]),
+               (&json!("activated"), &json!("cache"), &json!(true)), "{activated}");
+
+    // At Enter: a denied background lookup leaves the id to the Enter, which the
+    // picker runs in two steps through `identify_remote`.
+    let deny = |serve: &mut Serve| {
+        let prepared = serve.exchange(json!({"type":"prepare_remote_focus","target_id":alpha,"fresh":true,"wait":true}));
+        assert_eq!(prepared["client_state"], "pending", "{prepared}");
+        let token = prepared["native_lookup"]["token"].as_str()
+            .unwrap_or_else(|| panic!("no grant for the fresh lookup: {prepared}")).to_owned();
+        let denied = serve.exchange(json!({"type":"native_lookup_done","token":token,
+                                           "result":{"error":"Background Automation unavailable"}}));
+        assert_eq!(denied["client_state"], "failed", "{denied}");
+    };
+    deny(&mut serve);
+    let identify = serve.exchange(json!({"type":"activate","target_id":alpha}));
+    assert_eq!(identify["type"], "identify_remote", "{identify}");
+    let (activation, token) = (identify["id"].clone(), identify["token"].as_str().unwrap().to_owned());
+    assert_eq!(identify["pid"], grant["pid"]);
+    assert!(identify["timeout_ms"].as_u64().is_some_and(|ms| ms > 0 && ms <= 12_000), "{identify}");
+    assert_eq!(actions().last().unwrap(), &format!("{resident} interdimux_macos_remote_client prepare {token}"));
+    // A stale activation id or token is an error, and the Enter stays pending.
+    for (id, wrong) in [(json!(1), token.clone()), (activation.clone(), "stale".to_owned())] {
+        let stale = serve.raw(json!({"type":"complete_remote_identify","activation_id":id,"token":wrong,
+                                     "result":{"identified":true}}));
+        assert_eq!((&stale["type"], &stale["message"]), (&json!("error"), &json!("This remote switch is no longer pending.")));
+    }
+    let before = commits();
+    let completed = serve.exchange(json!({"type":"complete_remote_identify","activation_id":activation,"token":token,
+                                          "result":{"identified":true}}));
+    assert_eq!((&completed["type"], &completed["client_source"], &completed["prepared_client_used"]),
+               (&json!("activated"), &json!("inline"), &json!(false)), "{completed}");
+    assert!(completed["timing_ms"]["lookup"].as_f64().is_some_and(|ms| ms > 0.0), "{completed}");
+    assert_eq!(commits(), before + 1);
+    assert_eq!(actions().last().unwrap(), &format!("{resident} interdimux_macos_remote_client take {token}"));
+
+    // The action's own failure, returned by `take` over the resident connection:
+    // the background lookup fails, and the Enter's error names it.
+    shim.set("take_error", "The Rex host changed. Refresh the picker.");
+    let prepared = serve.exchange(json!({"type":"prepare_remote_focus","target_id":alpha,"fresh":true,"wait":true}));
+    let token = prepared["native_lookup"]["token"].as_str().expect("no grant for the fresh lookup").to_owned();
+    let failed = serve.exchange(json!({"type":"native_lookup_done","token":token,"result":{"identified":true}}));
+    assert_eq!(failed["client_state"], "failed", "{failed}");
+    let identify = serve.exchange(json!({"type":"activate","target_id":alpha}));
+    assert_eq!(identify["type"], "identify_remote", "{identify}");
+    let before = commits();
+    let refused = serve.raw(json!({"type":"complete_remote_identify","activation_id":identify["id"],
+                                   "token":identify["token"],"result":{"identified":true}}));
+    assert_eq!((&refused["type"], &refused["message"], &refused["outcome"]),
+               (&json!("error"), &json!("fast-vps: The Rex host changed. Refresh the picker."), &json!("none")),
+               "{refused}");
+    assert_eq!(commits(), before);
+    shim.clear("take_error");
+
+    // Another Enter while the picker runs the first one's lookup replaces it:
+    // the first completion is refused and commits nothing.
+    deny(&mut serve);
+    let first = serve.exchange(json!({"type":"activate","target_id":alpha}));
+    assert_eq!(first["type"], "identify_remote", "{first}");
+    let pane = row(&mut serve, "pane", "fast-vps", Some("block:a2"));
+    assert!(!pane.is_null(), "no pane row");
+    let second = serve.exchange(json!({"type":"activate","target_id":pane}));
+    assert_eq!(second["type"], "identify_remote", "{second}");
+    let before = commits();
+    let superseded = serve.raw(json!({"type":"complete_remote_identify","activation_id":first["id"],
+                                      "token":first["token"],"result":{"identified":true}}));
+    assert_eq!(superseded["message"], "This remote switch is no longer pending.", "{superseded}");
+    assert_eq!(commits(), before);
+    let completed = serve.exchange(json!({"type":"complete_remote_identify","activation_id":second["id"],
+                                          "token":second["token"],"result":{"identified":true}}));
+    assert_eq!((&completed["type"], &completed["client_source"]), (&json!("activated"), &json!("inline")), "{completed}");
+    assert_eq!(commits(), before + 1);
+    // So does an Enter that needs no lookup: here a local row (this stub cannot switch it).
+    deny(&mut serve);
+    let first = serve.exchange(json!({"type":"activate","target_id":alpha}));
+    assert_eq!(first["type"], "identify_remote", "{first}");
+    let local = serve.exchange(json!({"type":"query","query":"","scope":"session"}))["rows"].as_array().unwrap().iter()
+        .find(|row| row["kind"] == "session" && row["host"].is_null()).map(|row| row["id"].clone()).expect("no local row");
+    assert_ne!(serve.raw(json!({"type":"activate","target_id":local}))["type"], "identify_remote");
+    let before = commits();
+    let superseded = serve.raw(json!({"type":"complete_remote_identify","activation_id":first["id"],
+                                      "token":first["token"],"result":{"identified":true}}));
+    assert_eq!(superseded["message"], "This remote switch is no longer pending.", "{superseded}");
+    assert_eq!(commits(), before);
+    // Every lookup so far ran with no `rex` process of its own and no picker process.
+    assert_eq!(lookup_starts(), (0, 0), "{:?} {:?}", shim.lines("spawns"), shim.lines("picker"));
+    assert_eq!(shim.spawned("resident"), [resident], "a lookup started another resident child");
+
+    // A row gone by the second step commits nothing, and the proof is kept.
+    deny(&mut serve);
+    let identify = serve.exchange(json!({"type":"activate","target_id":alpha}));
+    assert_eq!(identify["type"], "identify_remote", "{identify}");
+    shim.set("gone", "");
+    // Cmd+R spends the resident child; its spare serves the second step.
+    serve.exchange(json!({"type":"refresh"}));
+    shim.wait_ready(shim.wait_resident(2));
+    until("the tab to leave", &mut || {
+        let reply = serve.exchange(json!({"type":"remote_update"}));
+        reply["pending"] == false && tab(&mut serve).is_null()
+    });
+    let before = commits();
+    let gone = serve.raw(json!({"type":"complete_remote_identify","activation_id":identify["id"],
+                                "token":identify["token"],"result":{"identified":true}}));
+    assert_eq!((&gone["type"], &gone["outcome"]), (&json!("error"), &json!("none")), "{gone}");
+    assert_eq!(commits(), before);
+    shim.clear("gone");
+    serve.exchange(json!({"type":"refresh"}));
+    shim.wait_ready(shim.wait_resident(3));
+    let mut back = Value::Null;
+    until("the tab to return", &mut || { serve.exchange(json!({"type":"remote_update"})); back = tab(&mut serve); !back.is_null() });
+    let activated = serve.exchange(json!({"type":"activate","target_id":back}));
+    assert_eq!((&activated["type"], &activated["client_source"]), (&json!("activated"), &json!("cache")), "{activated}");
+    assert_eq!(lookup_starts(), (0, 0), "{:?} {:?}", shim.lines("spawns"), shim.lines("picker"));
+
+    // An open between the two steps clears the pending Enter.
+    deny(&mut serve);
+    let identify = serve.exchange(json!({"type":"activate","target_id":alpha}));
+    assert_eq!(identify["type"], "identify_remote", "{identify}");
+    serve.exchange(open(true));
+    let cleared = serve.raw(json!({"type":"complete_remote_identify","activation_id":identify["id"],
+                                   "token":identify["token"],"result":{"identified":true}}));
+    assert_eq!(cleared["message"], "This remote switch is no longer pending.", "{cleared}");
+
+    // The process-path Enter, after a failed background lookup: `--identify-remote-client`
+    // and the CLI, never `identify_remote`.
+    let process_enter = |serve: &mut Serve, target: &Value| {
+        shim.set("picker_fail_prepare", "");
+        let prepared = serve.exchange(json!({"type":"prepare_remote_focus","target_id":target,"fresh":true,"wait":true}));
+        assert_eq!(prepared["client_state"], "failed", "{prepared}");
+        assert!(prepared.get("native_lookup").is_none(), "{prepared}");
+        shim.clear("picker_fail_prepare");
+        let (cli_before, before) = (shim.spawned("action").len(), commits());
+        let activated = serve.exchange(json!({"type":"activate","target_id":target}));
+        assert_eq!((&activated["type"], &activated["client_source"]), (&json!("activated"), &json!("inline")),
+                   "{activated}");
+        assert_eq!(shim.lines("picker").last().map(String::as_str), Some("--identify-remote-client session:a"));
+        assert_eq!(shim.spawned("action").len(), cli_before + 2, "the Enter's lookup did not stage and take by CLI");
+        assert_eq!(commits(), before + 1);
+    };
+    // An open without the flag on the same helper: the process path, at Enter too.
+    let reopened = serve.exchange(open(false));
+    assert!(reopened.get("native_lookups").is_none() && reopened.get("native_lookup").is_none(), "{reopened}");
+    let mut target = Value::Null;
+    until("the reopened remote tab", &mut || { serve.exchange(json!({"type":"remote_update"})); target = tab(&mut serve); !target.is_null() });
+    process_enter(&mut serve, &target);
+    serve.close();
+
+    // Without the flag, the bundled helper keeps the process path: no grant, and the
+    // background lookup starts the picker and the CLI as before.
+    for log in ["actions", "picker", "cli_actions"] {
+        fs::write(root.join(log), "").unwrap();
+    }
+    let mut serve = Serve::spawn(command(&bundled));
+    let opened = serve.exchange(open(false));
+    assert!(opened.get("native_lookup").is_none() && opened.get("native_lookups").is_none(), "{opened}");
+    until("the process-path background lookup", &mut || {
+        let reply = serve.exchange(json!({"type":"remote_update"}));
+        assert!(reply.get("native_lookup").is_none(), "{reply}");
+        shim.lines("cli_actions").iter().any(|line| line.contains(r#""phase":"take""#))
+    });
+    assert_eq!(shim.lines("picker").first().map(String::as_str), Some("--prepare-remote-client session:a"));
+    let mut target = Value::Null;
+    until("the process-path remote tab", &mut || { serve.exchange(json!({"type":"remote_update"})); target = tab(&mut serve); !target.is_null() });
+    process_enter(&mut serve, &target);
+    assert!(actions().is_empty(), "{:?}", actions());
+    serve.close();
+
+    // Two hosts: one grant at a time, and the answer to one carries the next.
+    shim.set("two_hosts", "");
+    let residents = shim.spawned("resident").len();
+    let mut serve = Serve::spawn(command(&bundled));
+    assert_eq!(serve.exchange(open(true))["native_lookups"], true);
+    let resident = shim.wait_resident(residents + 1);
+    shim.wait_ready(resident);
+    let mut first = Value::Null;
+    until("the first host's grant", &mut || {
+        first = serve.exchange(json!({"type":"remote_update"}))["native_lookup"].clone();
+        first.is_object()
+    });
+    // While it is out, no reply carries another, even once both hosts answered.
+    until("both hosts' tabs", &mut || {
+        let reply = serve.exchange(json!({"type":"remote_update"}));
+        assert!(reply.get("native_lookup").is_none(), "a second grant while one was out: {reply}");
+        reply["pending"] == false && !tab(&mut serve).is_null()
+            && !row(&mut serve, "window", "second-vps", None).is_null()
+    });
+    let first_token = first["token"].as_str().unwrap().to_owned();
+    let chained = serve.exchange(json!({"type":"native_lookup_done","token":first_token,"result":{"identified":true}}));
+    assert_eq!(chained["client_state"], "ready", "{chained}");
+    let next_token = chained["native_lookup"]["token"].as_str()
+        .unwrap_or_else(|| panic!("the answer did not carry the next host's grant: {chained}")).to_owned();
+    assert_ne!(next_token, first_token);
+    // Staged on the resident child before it went out, for the other host.
+    let hosts = [staged_host(&first_token), staged_host(&next_token)];
+    assert!(hosts.contains(&json!("fast-vps")) && hosts.contains(&json!("second-vps")), "{hosts:?}");
+    assert_eq!(actions().last().unwrap(), &format!("{resident} interdimux_macos_prepare_remote_client prepare {next_token}"));
+    let last = serve.exchange(json!({"type":"native_lookup_done","token":next_token,"result":{"identified":true}}));
+    assert_eq!(last["client_state"], "ready", "{last}");
+    assert!(last.get("native_lookup").is_none(), "{last}");
+    serve.close();
+    shim.clear("two_hosts");
+
+    // Without the app bundle, `native_lookup` grants nothing and runs no lookup.
+    let (starts, staged) = (lookup_starts(), actions().len());
+    let mut serve = Serve::spawn(command(Path::new(env!("CARGO_BIN_EXE_imux"))));
+    let opened = serve.exchange(open(true));
+    assert!(opened.get("native_lookup").is_none(), "{opened}");
+    assert_eq!(opened["native_lookups"], false, "a standalone helper took native lookups");
+    let mut rows = Value::Null;
+    until("the standalone helper's remote tab", &mut || {
+        let reply = serve.exchange(json!({"type":"remote_update"}));
+        assert!(reply.get("native_lookup").is_none(), "{reply}");
+        rows = tab(&mut serve);
+        !rows.is_null() && reply["pending"] == false
+    });
+    shim.settle();
+    assert_eq!((lookup_starts(), actions().len()), (starts, staged));
+    serve.close();
 }
 
 /// M-799: on the host's Enter connection (M-798), a tab row and a single-pane
@@ -1688,7 +2051,12 @@ impl LocalShim {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_imux"));
+        self.command_for(Path::new(env!("CARGO_BIN_EXE_imux")))
+    }
+
+    /// The same isolated environment for another helper binary (a bundle's copy).
+    fn command_for(&self, binary: &Path) -> Command {
+        let mut command = Command::new(binary);
         command
             .env_clear()
             .env("PATH", "/usr/bin:/bin")

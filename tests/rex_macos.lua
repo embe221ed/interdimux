@@ -493,9 +493,31 @@ prepare("mac-a", "changed")
 physical_host, calls = "replacement", {}
 assert(not pcall(identify, { client_id = "mac-a" }) and #calls == 1,
   "a reassigned host label must fail before attaching")
-assert(not pcall(take, "mac-a", "changed"))
+-- M-796: the picker's Apple Event no longer reads the host first, so take
+-- returns the action's own failure instead of a proof, once, for its token only.
+assert(not pcall(take, "mac-a", "other"), "a mismatched token must still fail")
+local changed = take("mac-a", "changed")
+assert(changed.client_id == nil and changed.error == "The Rex host changed. Refresh the picker.",
+  "take must return the action's own failure")
+assert(not pcall(take, "mac-a", "changed"), "an action failure must be reported once")
+prepare("mac-a", "changed")
 physical_host, attach_error = "physical-build", "disconnected"
 assert(not pcall(identify, { client_id = "mac-a" }))
-assert(not pcall(take, "mac-a", "changed"), "a failed attachment produced a usable connection")
+local failed = take("mac-a", "changed")
+assert(failed.client_id == nil and failed.error == "disconnected", "a failed attachment produced a usable connection")
+-- A rerun clears an earlier failure, and a failure never outlives a newer prepare.
+prepare("mac-a", "rerun")
+attach_error = "disconnected"
+assert(not pcall(identify, { client_id = "mac-a" }))
+attach_error, remote_client = nil, "client:rerun"
+identify({ client_id = "mac-a" })
+assert(take("mac-a", "rerun").client_id == "client:rerun", "a rerun kept an earlier failure")
+prepare("mac-a", "stale")
+attach_error = "disconnected"
+assert(not pcall(identify, { client_id = "mac-a" }))
+attach_error = nil
+prepare("mac-a", "fresh")
+assert(not pcall(take, "mac-a", "stale") and not pcall(take, "mac-a", "fresh"),
+  "an earlier failure reached a newer request")
 io.open = real_open
 print("passed: native picker/dashboard bindings, origin validation, direct launch, sender choice and fallback, config-load prewarm, and verified remote tab routing")

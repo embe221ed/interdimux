@@ -45,10 +45,13 @@ def run(controller_source=None):
     source = source.replace(present, "panel.orderOut(nil); testPanelPresentations += 1")
     # Effects outside this process: no test may activate the running Rex app,
     # ask macOS for an Automation decision, or speak through VoiceOver. Tests
-    # that check these calls inject their own closures.
+    # that check these calls inject their own closures. A client lookup sends
+    # Rex an action (M-796), so the harness never runs the real one.
     for real, inert in (("= PickerApplication.activateRex\n", "= { _ in }\n"),
                         ("= PickerApplication.postAnnouncement\n", "= { _ in }\n"),
-                        ("= RemoteSessionAutomation.permissionReady\n", "= { _, _ in false }\n")):
+                        ("= RemoteSessionAutomation.permissionReady\n", "= { _, _ in false }\n"),
+                        ("= RemoteSessionAutomation.lookup\n",
+                         "= { _, _, _ in [\"error\": \"No Apple Events in tests\"] }\n")):
         assert source.count(real) == 1, real
         source = source.replace(real, inert)
     item_source = (root / "Sources/Backend.swift").read_text().split("/// One local process", 1)[0]

@@ -18,7 +18,8 @@ mod connection;
 use connection::{socket_identity, EnterConnections, EnterRoute, FocusNotice};
 #[path = "mac_picker_focus.rs"]
 mod focus;
-use focus::{ClientIds, ClientKey, ClientLookup, Found, Miss, Source};
+use focus::{ClientIds, ClientKey, ClientLookup, Exchange, Fallback, Found, Home, Miss, Source};
+use crate::rex_local::LocalRex;
 
 const HOST_WORKERS: usize = 4;
 const METADATA_BATCH_SIZE: usize = 4;
@@ -419,21 +420,51 @@ impl RemoteCatalog {
     }
 
     /// Benchmark hook for `prepare_remote_focus`: ensure this row's host, after
-    /// forgetting its id with `fresh`.
+    /// forgetting its id with `fresh`. Without `queue` nothing is started, so the
+    /// next Enter runs its own lookup. Returns whether a lookup was queued.
     pub fn ensure_for_row(&mut self, session: &RemoteSessionInfo, app: &LocalApp, context: &rex::RexContext,
-                          fresh: bool) {
+                          fresh: bool, queue: bool) -> bool {
         let key = ClientKey::new(app, session, context);
         if fresh {
             self.clients.forget(&key);
         }
+        if !queue {
+            return false;
+        }
         let socket = socket_identity(session.tunnel.as_deref());
-        self.clients.ensure(ClientLookup { key, session_id: session.session_id.clone() }, socket);
+        self.clients.ensure(ClientLookup { key, session_id: session.session_id.clone() }, socket)
     }
 
     /// Benchmark hook: wait for the row host's background lookup.
     pub fn wait_client(&mut self, session: &RemoteSessionInfo, app: &LocalApp, context: &rex::RexContext)
                        -> (&'static str, Option<f64>) {
         self.clients.wait(&ClientKey::new(app, session, context), Instant::now() + CLIENT_WAIT)
+    }
+
+    /// At open: whether the resident picker runs this opening's lookups (M-796).
+    /// Returns the effective value: only a bundled helper can grant them.
+    pub fn set_native_lookup(&mut self, native: bool) -> bool {
+        self.clients.set_native(native)
+    }
+
+    /// The next background lookup grant for the resident picker, staged over the
+    /// resident home connection (M-813), or the CLI when it is unavailable (never
+    /// on an `opening` reply, whose own collection spent the connection).
+    pub fn next_native_grant(&mut self, local: &LocalRex, context: &rex::RexContext, opening: bool)
+                             -> Option<Value> {
+        let mut home = |action: &str, args: Value, bound: Duration, fallback: Fallback| {
+            focus::home_action(local, context, action, args, bound, fallback)
+        };
+        self.clients.next_grant(&mut home, opening)
+    }
+
+    /// The resident picker's answer to a background grant: `client_state` and `lookup_ms`.
+    pub fn native_lookup_done(&mut self, local: &LocalRex, context: &rex::RexContext, token: &str, result: &Value)
+                              -> (&'static str, Option<f64>) {
+        let mut home = |action: &str, args: Value, bound: Duration, fallback: Fallback| {
+            focus::home_action(local, context, action, args, bound, fallback)
+        };
+        self.clients.native_done(token, result, &mut home)
     }
 
     fn push_notice(&mut self, text: String) {
@@ -1445,6 +1476,10 @@ fn one_shot_focus() -> &'static str {
     SCRIPT.get_or_init(|| format!("local function focus(target, conn)\n{FOCUS_REMOTE}\nend\nreturn focus(rex.args, nil)\n"))
 }
 
+/// The SSH forward was replaced while the picker identified this Mac's
+/// connection, so the id it proved belongs to the app's previous connection.
+const FORWARD_REPLACED: &str = "The connection to this host changed while the switch started. Press Enter again.";
+
 /// The previous Enter's focus phase held the host's Enter connection until too
 /// little of this Enter was left. Nothing was sent.
 const STILL_FOCUSING: &str = "Rex was still finishing the previous switch to this host. Press Enter again.";
@@ -1531,7 +1566,18 @@ fn millis(duration: Duration) -> f64 {
     (duration.as_secs_f64() * 100_000.0).round() / 100.0
 }
 
+/// How an Enter on a remote row ended, or that the resident picker must run
+/// its client lookup first (M-796).
+pub(super) enum Activation {
+    Done(Result<Value, ActivationFailure>),
+    /// Reply `identify_remote`; `complete_identify` resumes the Enter.
+    Identify(Box<PendingIdentify>),
+}
+
 /// `single_pane`: the row is a tab with one pane, activated with that pane's id.
+/// With `native` (the resident picker, M-796) a lookup the Enter needs is
+/// staged over the resident home connection and run by the picker itself, in
+/// two steps; without it, the helper runs it inline, starting processes.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn activate(
     session: &RemoteSessionInfo,
@@ -1542,11 +1588,14 @@ pub(super) fn activate(
     app: Option<&LocalApp>,
     context: &rex::RexContext,
     catalog: &mut RemoteCatalog,
-) -> Result<Value, ActivationFailure> {
-    let app = app.ok_or_else(|| ActivationFailure::plain(
-        "Reopen the picker from a running local Rex app to switch remote sessions.".into()))?;
+    native: Option<&LocalRex>,
+) -> Activation {
+    let Some(app) = app else {
+        return Activation::Done(Err(ActivationFailure::plain(
+            "Reopen the picker from a running local Rex app to switch remote sessions.".into())));
+    };
     if block_id.is_some() && window_id.is_none() {
-        return Err(ActivationFailure::plain("A remote Rex pane must identify its tab.".into()));
+        return Activation::Done(Err(ActivationFailure::plain("A remote Rex pane must identify its tab.".into())));
     }
     let Some(window_id) = window_id else {
         let shown = automate_session(app, &session.host, &session.session_id, AppAction::ShowVerified(&session.host_id))
@@ -1554,18 +1603,59 @@ pub(super) fn activate(
                 AppReply::Done => Ok(()),
                 AppReply::NeedsRemoteCheck => reveal_after_remote_check(session, app),
             });
-        return shown.map(|()| json!({})).map_err(ActivationFailure::plain);
+        return Activation::Done(shown.map(|()| json!({})).map_err(ActivationFailure::plain));
     };
-    let binary = rex::resolve_binary().map_err(ActivationFailure::none)?;
-    activate_tab(&binary, session, window_id, block_id, single_pane, label, app, context, catalog)
+    let binary = match rex::resolve_binary() {
+        Ok(binary) => binary,
+        Err(error) => return Activation::Done(Err(ActivationFailure::none(error))),
+    };
+    let Some(local) = native else {
+        return activate_tab_with(&binary, session, window_id, block_id, single_pane, label, app, context, catalog, None);
+    };
+    let mut home = |action: &str, args: Value, bound: Duration, fallback: Fallback| {
+        focus::home_action(local, context, action, args, bound, fallback)
+    };
+    activate_tab_with(&binary, session, window_id, block_id, single_pane, label, app, context, catalog, Some(&mut home))
 }
 
-/// Switch the Mac to an exact remote tab or pane, through this Mac's own client
-/// on the destination. The id comes from the cache, a running background
-/// lookup, or one inline lookup; every successful lookup is kept. A second
-/// `client.perform` is sent only when nothing can have been delivered (M-716).
-/// On the host's Enter connection (M-798) a tab or single-pane row replies once the Mac switched;
-/// focus follows on that connection, and a failure there is a notice.
+/// The second step of a resident picker's lookup (M-796): its Apple Event's
+/// `result`, then `take` over the resident home connection, which keeps the
+/// proof, and the commit, within the budget the Enter started with. With
+/// `row_gone` (the row left or changed since the first step) nothing is
+/// committed.
+pub(super) fn complete_identify(pending: Box<PendingIdentify>, result: &Value, row_gone: bool,
+                                context: &rex::RexContext, catalog: &mut RemoteCatalog, local: &LocalRex)
+                                -> Activation {
+    let mut home = |action: &str, args: Value, bound: Duration, fallback: Fallback| {
+        focus::home_action(local, context, action, args, bound, fallback)
+    };
+    complete_identify_with(pending, result, row_gone, catalog, &mut home)
+}
+
+fn complete_identify_with(pending: Box<PendingIdentify>, result: &Value, row_gone: bool, catalog: &mut RemoteCatalog,
+                          home: &mut Home) -> Activation {
+    let PendingIdentify { mut enter, purpose, token, staged, socket } = *pending;
+    let found = enter.collect(catalog, &token, result, socket, home);
+    enter.timing.lookup += staged.elapsed();
+    if row_gone {
+        let gone = || ActivationFailure::none("The selected target is no longer available; refresh the picker".into());
+        return Activation::Done(Err(match purpose {
+            // The first `client.perform` was delivered and answered `not_found`:
+            // only a fresh proof of another id shows it was stale (R3, 2.1(5)).
+            LookupFor::Retry { error } => match found {
+                Ok(id) if id != enter.client => gone(),
+                _ => ActivationFailure::unknown(format!("{}: {error}", enter.host())),
+            },
+            // Nothing was sent yet.
+            LookupFor::Inline | LookupFor::AttachMiss => gone(),
+        }));
+    }
+    let step = enter.after_lookup(catalog, purpose, found);
+    enter.drive(catalog, step, Some(home))
+}
+
+/// The process path, as before M-796. Tests drive the commit rules through it.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn activate_tab(
     binary: &Path,
@@ -1578,90 +1668,346 @@ fn activate_tab(
     context: &rex::RexContext,
     catalog: &mut RemoteCatalog,
 ) -> Result<Value, ActivationFailure> {
-    let budget = catalog.enter_budget;
-    let started = Instant::now();
-    let end = started + budget.total;
-    let lookups_until = end.checked_sub(budget.commit_min).unwrap_or(started);
-    let host = session.host.as_str();
-    let key = ClientKey::new(app, session, context);
+    match activate_tab_with(binary, session, window_id, block_id, single_pane, label, app, context, catalog, None) {
+        Activation::Done(result) => result,
+        Activation::Identify(_) => unreachable!("only the resident picker looks an id up in two steps"),
+    }
+}
+
+/// Switch the Mac to an exact remote tab or pane, through this Mac's own client
+/// on the destination. The id comes from the cache, a running background
+/// lookup, or one lookup in this Enter; every successful lookup is kept. A second
+/// `client.perform` is sent only when nothing can have been delivered (M-716).
+/// On the host's Enter connection (M-798) a tab or single-pane row replies once the Mac switched;
+/// focus follows on that connection, and a failure there is a notice.
+#[allow(clippy::too_many_arguments)]
+fn activate_tab_with(
+    binary: &Path,
+    session: &RemoteSessionInfo,
+    window_id: &str,
+    block_id: Option<&str>,
+    single_pane: bool,
+    label: &str,
+    app: &LocalApp,
+    context: &rex::RexContext,
+    catalog: &mut RemoteCatalog,
+    home: Option<&mut Home>,
+) -> Activation {
+    let mut enter = TabEnter::new(binary, session, window_id, block_id, single_pane, label, app, context,
+                               catalog.enter_budget);
+    if let Err(error) = app.check_process() {
+        return Activation::Done(Err(ActivationFailure::none(error)));
+    }
     let socket = socket_identity(session.tunnel.as_deref());
-    let lookup = ClientLookup { key: key.clone(), session_id: session.session_id.clone() };
-    let mut timing = EnterTiming::default();
-    app.check_process().map_err(ActivationFailure::none)?;
-    let inline = |catalog: &mut RemoteCatalog, timing: &mut EnterTiming| {
+    let found = catalog.clients.get(&enter.key, socket, &session.session_id, enter.lookups_until);
+    enter.timing.wait = enter.started.elapsed();
+    let step = match found {
+        Found::Cache(id) => enter.first_commit(catalog, id, Source::Cache, false),
+        Found::Joined(id) => enter.first_commit(catalog, id, Source::Joined, false),
+        // The attachment check runs in the commit (R9).
+        Found::Miss(Miss::NotAttached(id, source)) => enter.first_commit(catalog, id, source, true),
+        Found::Miss(_) => Step::Lookup(LookupFor::Inline),
+    };
+    enter.drive(catalog, step, home)
+}
+
+/// What an Enter needs a lookup for, and what follows it.
+enum LookupFor {
+    /// No usable id: the first commit follows.
+    Inline,
+    /// The attachment check failed and nothing was sent: one more commit follows.
+    AttachMiss,
+    /// `not_found` for a prepared id: only a different id is committed (R3).
+    Retry { error: String },
+}
+
+enum Step {
+    Done(Result<Value, ActivationFailure>),
+    Lookup(LookupFor),
+}
+
+/// One Enter on a remote tab or pane. It outlives a request only while the
+/// resident picker runs its lookup (M-796).
+struct TabEnter {
+    binary: PathBuf,
+    session: RemoteSessionInfo,
+    window_id: String,
+    block_id: Option<String>,
+    single_pane: bool,
+    /// The row's name for a notice; Rust keeps it, it never reaches Lua.
+    late: String,
+    app: LocalApp,
+    key: ClientKey,
+    lookup: ClientLookup,
+    budget: EnterBudget,
+    started: Instant,
+    end: Instant,
+    lookups_until: Instant,
+    timing: EnterTiming,
+    client: String,
+    source: Source,
+}
+
+/// A staged lookup: its token, when staging began, and the forward socket then.
+type Staged = (String, Instant, Option<(u64, u64)>);
+
+/// An Enter waiting for the resident picker's Apple Event (M-796).
+pub(super) struct PendingIdentify {
+    enter: TabEnter,
+    purpose: LookupFor,
+    token: String,
+    staged: Instant,
+    /// The forward socket when the lookup was staged: the proof belongs to the
+    /// app's connection through that forward.
+    socket: Option<(u64, u64)>,
+}
+
+impl PendingIdentify {
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn session(&self) -> &RemoteSessionInfo {
+        &self.enter.session
+    }
+
+    /// The `identify_remote` reply: which app to ask, and how long the Apple
+    /// Event may take within this Enter's budget.
+    pub fn reply(&self, id: u64) -> Value {
+        let left = self.enter.lookups_until.saturating_duration_since(Instant::now()).min(focus::EVENT);
+        json!({"id":id, "type":"identify_remote", "token":self.token, "pid":self.enter.app.pid,
+               "birth":self.enter.app.birth, "timeout_ms":u64::try_from(left.as_millis()).unwrap_or(u64::MAX)})
+    }
+}
+
+impl TabEnter {
+    #[allow(clippy::too_many_arguments)]
+    fn new(binary: &Path, session: &RemoteSessionInfo, window_id: &str, block_id: Option<&str>, single_pane: bool,
+           label: &str, app: &LocalApp, context: &rex::RexContext, budget: EnterBudget) -> Self {
+        let started = Instant::now();
+        let end = started + budget.total;
+        let key = ClientKey::new(app, session, context);
+        Self {
+            binary: binary.to_owned(),
+            session: session.clone(),
+            window_id: window_id.to_owned(),
+            block_id: block_id.map(str::to_owned),
+            single_pane,
+            late: format!("{label} on {}", session.host),
+            app: app.clone(),
+            lookup: ClientLookup { key: key.clone(), session_id: session.session_id.clone() },
+            key,
+            budget,
+            started,
+            end,
+            lookups_until: end.checked_sub(budget.commit_min).unwrap_or(started),
+            timing: EnterTiming::default(),
+            client: String::new(),
+            source: Source::Inline,
+        }
+    }
+
+    fn host(&self) -> &str {
+        &self.session.host
+    }
+
+    /// Runs the Enter until it ends, or until the resident picker must run its lookup.
+    fn drive(mut self, catalog: &mut RemoteCatalog, mut step: Step, mut home: Option<&mut Home>) -> Activation {
+        loop {
+            step = match step {
+                Step::Done(result) => return Activation::Done(result),
+                Step::Lookup(purpose) => match home.as_deref_mut() {
+                    Some(home) => match self.stage(home) {
+                        Ok((token, staged, socket)) => {
+                            return Activation::Identify(Box::new(PendingIdentify {
+                                enter: self, purpose, token, staged, socket,
+                            }));
+                        }
+                        Err(error) => self.after_lookup(catalog, purpose, Err(error)),
+                    },
+                    None => {
+                        let found = self.inline(catalog);
+                        self.after_lookup(catalog, purpose, found)
+                    }
+                },
+            };
+        }
+    }
+
+    /// The process path: the helper runs the lookup now, and keeps its id.
+    fn inline(&mut self, catalog: &mut RemoteCatalog) -> Result<String, String> {
         let started = Instant::now();
         // The forward as it is now: it can be replaced while Enter joins a job.
-        let socket = socket_identity(session.tunnel.as_deref());
-        let found = catalog.clients.inline(&lookup, socket, lookups_until);
-        timing.lookup += started.elapsed();
-        found.map_err(|error| format!("{host}: {error}"))
-    };
-    let found = catalog.clients.get(&key, socket, &session.session_id, lookups_until);
-    timing.wait = started.elapsed();
-    let (mut client, mut source, check) = match found {
-        Found::Cache(id) => (id, Source::Cache, false),
-        Found::Joined(id) => (id, Source::Joined, false),
-        Found::Miss(Miss::NotAttached(id, source)) => (id, source, true),
-        Found::Miss(_) => (inline(catalog, &mut timing).map_err(ActivationFailure::none)?, Source::Inline, false),
-    };
-    let args = |client: &str, check: bool| json!({
-        "host_id": session.host_id,
-        "session_id": session.session_id,
-        "window_id": window_id,
-        "block_id": block_id,
-        "single_pane": single_pane && block_id.is_some(),
-        "client_id": client,
-        "check_attached": check,
-    }).to_string();
-    // Rust keeps the row's name; it never reaches Lua.
-    let late = format!("{label} on {host}");
-    let mut commit = catalog.commit_within(binary, session, app, &args(&client, check), &late, end, &mut timing)?;
-    if commit.not_attached() {
-        // Nothing was sent. The lookup attaches the session through the app's own action.
-        client = inline(catalog, &mut timing).map_err(ActivationFailure::none)?;
-        source = Source::AttachMiss;
-        commit = catalog.commit_within(binary, session, app, &args(&client, false), &late, end, &mut timing)?;
+        let socket = socket_identity(self.session.tunnel.as_deref());
+        let found = catalog.clients.inline(&self.lookup, socket, self.lookups_until);
+        self.timing.lookup += started.elapsed();
+        found.map_err(|error| format!("{}: {error}", self.host()))
     }
-    catalog.apply_flags(&key, &session.session_id, &commit);
-    if commit.retryable() {
-        // The server says no connected client has this id, unless the app itself
-        // answered. Only a fresh proof showing another id tells them apart.
-        let left = end.saturating_duration_since(Instant::now());
-        if !source.prepared() || left < budget.commit_min + budget.retry_extra {
-            return Err(ActivationFailure::unknown(format!("{host}: {}", commit.error())));
+
+    /// The first step of a resident picker's lookup: stage the explicit action's
+    /// request on the home server. The token comes back with the picker's result;
+    /// the forward socket as it is now scopes the proof (as `inline` does).
+    fn stage(&mut self, home: &mut Home) -> Result<Staged, String> {
+        let started = Instant::now();
+        let socket = socket_identity(self.session.tunnel.as_deref());
+        let left = self.lookups_until.saturating_duration_since(started);
+        let staged = if left.is_zero() {
+            Err(focus::TOO_SLOW.to_owned())
+        } else {
+            focus::new_token().and_then(|token| {
+                match home(focus::IDENTIFY_ACTION, self.lookup.prepare_args(&token), focus::EXCHANGE.min(left),
+                           Fallback::Cli) {
+                    Exchange::Done(_) => Ok(token),
+                    Exchange::Failed(error) => Err(error),
+                    Exchange::Later => Err("The local Rex connection was busy.".into()),
+                }
+            })
+        };
+        match staged {
+            Ok(token) => Ok((token, started, socket)),
+            Err(error) => {
+                self.timing.lookup += started.elapsed();
+                Err(format!("{}: {error}", self.host()))
+            }
         }
-        let fresh = inline(catalog, &mut timing)
-            .map_err(|_| ActivationFailure::unknown(format!("{host}: {}", commit.error())))?;
-        if fresh == client {
-            return Err(ActivationFailure::unknown(format!("{host}: {}", commit.error())));
+    }
+
+    /// The second step: the picker's result, then `take`, which returns the
+    /// proof or the action's own failure. Every proven id is kept (R8), under the
+    /// forward it was staged through; if that forward was replaced meanwhile,
+    /// the app reconnected and the id is dropped (3.1).
+    fn collect(&mut self, catalog: &mut RemoteCatalog, token: &str, result: &Value, socket: Option<(u64, u64)>,
+               home: &mut Home) -> Result<String, String> {
+        let proof = self.app.check_process().and_then(|()| {
+            let left = self.lookups_until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(focus::TOO_SLOW.to_owned());
+            }
+            let taken = match home(focus::IDENTIFY_ACTION, self.lookup.take_args(token), focus::EXCHANGE.min(left),
+                                   Fallback::Cli) {
+                Exchange::Done(reply) => Ok(reply),
+                Exchange::Failed(error) => Err(error),
+                Exchange::Later => Err("The local Rex connection was busy.".to_owned()),
+            };
+            if result["identified"] == true {
+                return taken.and_then(|reply| focus::taken(&reply));
+            }
+            // A failed Apple Event: the action's own failure says more, when it ran.
+            let event = result["error"].as_str().unwrap_or("Rex did not identify the originating app's connection.");
+            match taken {
+                Ok(reply) if reply["result"]["error"].is_string() => Err(focus::taken(&reply).unwrap_err()),
+                _ => Err(event.to_owned()),
+            }
+        });
+        match proof {
+            Ok(id) if socket == socket_identity(self.session.tunnel.as_deref()) => {
+                catalog.clients.seed(&self.key, socket, &id, &self.session.session_id);
+                Ok(id)
+            }
+            Ok(_) => Err(format!("{}: {FORWARD_REPLACED}", self.host())),
+            Err(error) => Err(format!("{}: {error}", self.host())),
         }
-        if end.saturating_duration_since(Instant::now()) < budget.commit_min {
-            // The old id is proven stale, so nothing was delivered.
-            return Err(ActivationFailure::none(focus::TOO_SLOW.into()));
+    }
+
+    fn commit(&mut self, catalog: &mut RemoteCatalog, check: bool) -> Result<Commit, ActivationFailure> {
+        let args = json!({
+            "host_id": self.session.host_id,
+            "session_id": self.session.session_id,
+            "window_id": self.window_id,
+            "block_id": self.block_id,
+            "single_pane": self.single_pane && self.block_id.is_some(),
+            "client_id": self.client,
+            "check_attached": check,
+        }).to_string();
+        catalog.commit_within(&self.binary, &self.session, &self.app, &args, &self.late, self.end, &mut self.timing)
+    }
+
+    fn first_commit(&mut self, catalog: &mut RemoteCatalog, client: String, source: Source, check: bool) -> Step {
+        self.client = client;
+        self.source = source;
+        let commit = match self.commit(catalog, check) {
+            Ok(commit) => commit,
+            Err(failure) => return Step::Done(Err(failure)),
+        };
+        if commit.not_attached() {
+            // Nothing was sent. The lookup attaches the session through the app's own action.
+            return Step::Lookup(LookupFor::AttachMiss);
         }
-        client = fresh;
-        source = Source::Retry;
-        commit = catalog.commit_within(binary, session, app, &args(&client, false), &late, end, &mut timing)?;
-        catalog.apply_flags(&key, &session.session_id, &commit);
+        self.after_commit(catalog, commit, true)
     }
-    if !commit.success() && commit.outcome() != "switched" {
-        return Err(commit.failure(host));
+
+    fn after_commit(&mut self, catalog: &mut RemoteCatalog, commit: Commit, may_retry: bool) -> Step {
+        catalog.apply_flags(&self.key, &self.session.session_id, &commit);
+        if may_retry && commit.retryable() {
+            // The server says no connected client has this id, unless the app itself
+            // answered. Only a fresh proof showing another id tells them apart.
+            let left = self.end.saturating_duration_since(Instant::now());
+            if !self.source.prepared() || left < self.budget.commit_min + self.budget.retry_extra {
+                return Step::Done(Err(ActivationFailure::unknown(format!("{}: {}", self.host(), commit.error()))));
+            }
+            return Step::Lookup(LookupFor::Retry { error: commit.error().to_owned() });
+        }
+        self.finish(catalog, commit)
     }
-    if !commit.success() {
-        // The Mac switched; never replay it. Say so when the picker opens next.
-        catalog.push_notice(format!("{late}: {}", commit.error()));
+
+    fn after_lookup(&mut self, catalog: &mut RemoteCatalog, purpose: LookupFor, found: Result<String, String>) -> Step {
+        match purpose {
+            LookupFor::Inline => match found {
+                Ok(id) => self.first_commit(catalog, id, Source::Inline, false),
+                Err(error) => Step::Done(Err(ActivationFailure::none(error))),
+            },
+            LookupFor::AttachMiss => match found {
+                Ok(id) => {
+                    self.client = id;
+                    self.source = Source::AttachMiss;
+                    match self.commit(catalog, false) {
+                        Ok(commit) => self.after_commit(catalog, commit, true),
+                        Err(failure) => Step::Done(Err(failure)),
+                    }
+                }
+                Err(error) => Step::Done(Err(ActivationFailure::none(error))),
+            },
+            LookupFor::Retry { error } => {
+                let stale = || ActivationFailure::unknown(format!("{}: {error}", self.session.host));
+                let fresh = match found {
+                    Ok(fresh) if fresh != self.client => fresh,
+                    _ => return Step::Done(Err(stale())),
+                };
+                if self.end.saturating_duration_since(Instant::now()) < self.budget.commit_min {
+                    // The old id is proven stale, so nothing was delivered.
+                    return Step::Done(Err(ActivationFailure::none(focus::TOO_SLOW.into())));
+                }
+                self.client = fresh;
+                self.source = Source::Retry;
+                match self.commit(catalog, false) {
+                    Ok(commit) => self.after_commit(catalog, commit, false),
+                    Err(failure) => Step::Done(Err(failure)),
+                }
+            }
+        }
     }
-    Ok(json!({
-        "prepared_client_used": source.prepared(),
-        "client_source": source.name(),
-        "served_by_parked_connection": commit.parked,
-        "focus_pending": commit.focus_pending(),
-        "timing_ms": {
-            "wait": millis(timing.wait),
-            "lookup": millis(timing.lookup),
-            "check_and_perform": millis(timing.check_and_perform),
-        },
-    }))
+
+    fn finish(&mut self, catalog: &mut RemoteCatalog, commit: Commit) -> Step {
+        if !commit.success() && commit.outcome() != "switched" {
+            return Step::Done(Err(commit.failure(self.host())));
+        }
+        if !commit.success() {
+            // The Mac switched; never replay it. Say so when the picker opens next.
+            catalog.push_notice(format!("{}: {}", self.late, commit.error()));
+        }
+        let timing = &self.timing;
+        Step::Done(Ok(json!({
+            "prepared_client_used": self.source.prepared(),
+            "client_source": self.source.name(),
+            "served_by_parked_connection": commit.parked,
+            "focus_pending": commit.focus_pending(),
+            "timing_ms": {
+                "wait": millis(timing.wait),
+                "lookup": millis(timing.lookup),
+                "check_and_perform": millis(timing.check_and_perform),
+            },
+        })))
+    }
 }
 
 impl RemoteCatalog {
@@ -2712,6 +3058,13 @@ reply
                          &self.context, &mut self.catalog)
         }
 
+        /// The resident picker's route (M-796): a lookup is staged on the home
+        /// server through `home` and suspends the Enter.
+        fn enter_native(&mut self, home: &mut Home) -> Activation {
+            activate_tab_with(&self.rex, &self.session, "window:tab", None, false, "Build tab", &self.app,
+                              &self.context, &mut self.catalog, Some(home))
+        }
+
         fn commits(&self) -> Vec<Value> {
             std::fs::read_to_string(self.dir.join("commits")).unwrap_or_default().lines()
                 .map(|line| serde_json::from_str(line).unwrap()).collect()
@@ -3347,6 +3700,254 @@ reply
             catalog.notices.0.lock().unwrap().push_back(Notice { text: "stale".into(), at });
             assert_eq!(catalog.take_notice(), None);
         }
+    }
+
+    /// The home server's lookup action for the two-step tests: records each
+    /// exchange; `take` answers `taken` (the proof, or the action's own failure).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    struct Staging {
+        calls: Vec<(String, Value)>,
+        taken: Value,
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    impl Staging {
+        fn new(id: &str) -> Self {
+            Self { calls: Vec::new(), taken: json!({"result":{"client_id":id}}) }
+        }
+
+        fn exchange(&mut self, action: &str, args: Value) -> Exchange {
+            let take = args["phase"] == "take";
+            self.calls.push((action.to_owned(), args));
+            if take { Exchange::Done(self.taken.clone()) } else { Exchange::Done(json!({"client_actions":[]})) }
+        }
+
+        fn phases(&self) -> Vec<(String, String)> {
+            self.calls.iter().map(|(action, args)| (action.clone(), args["phase"].as_str().unwrap().to_owned())).collect()
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn identify(pending: Activation) -> Box<PendingIdentify> {
+        match pending {
+            Activation::Identify(pending) => pending,
+            Activation::Done(result) => panic!("expected the resident picker's lookup, got {result:?}"),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn done(activation: Activation) -> Result<Value, ActivationFailure> {
+        match activation {
+            Activation::Done(result) => result,
+            Activation::Identify(_) => panic!("a second lookup in one Enter"),
+        }
+    }
+
+    /// M-796: with the resident picker, an Enter that needs a lookup starts no
+    /// process. It stages the explicit action, replies `identify_remote`, and the
+    /// picker's result resumes it: `take`, seed, then the commit.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_resident_picker_runs_an_enter_time_lookup_in_two_steps() {
+        let mut enter = Enter::new("native-inline");
+        let mut staging = Staging::new("client:proven");
+        let mut home = |action: &str, args: Value, _: Duration, fallback: Fallback| {
+            assert_eq!(fallback, Fallback::Cli, "an Enter never defers its staging");
+            staging.exchange(action, args)
+        };
+        let pending = identify(enter.enter_native(&mut home));
+        let token = pending.token().to_owned();
+        let reply = pending.reply(9);
+        assert_eq!((&reply["type"], &reply["token"], &reply["pid"], &reply["birth"]),
+                   (&json!("identify_remote"), &json!(token), &json!(enter.app.pid), &json!(enter.app.birth)));
+        // The picker's Apple Event may take what is left before the commit minimum, at most 12 s.
+        let timeout = reply["timeout_ms"].as_u64().unwrap();
+        assert!(timeout > 11_000 && timeout <= 12_000, "{reply}");
+        assert_eq!(pending.session(), &enter.session);
+        // Nothing was committed and no lookup process ran.
+        assert!(enter.commits().is_empty() && enter.lookups().is_empty());
+        let activated = done(complete_identify_with(pending, &json!({"identified":true}), false, &mut enter.catalog, &mut home))
+            .unwrap();
+        assert_eq!((activated["client_source"].as_str(), activated["prepared_client_used"].as_bool()),
+                   (Some("inline"), Some(false)));
+        assert!(activated["timing_ms"]["lookup"].as_f64().unwrap() > 0.0, "{activated}");
+        let commits = enter.commits();
+        assert_eq!(commits.len(), 1);
+        assert_eq!((commits[0]["client_id"].as_str(), commits[0]["check_attached"].as_bool()),
+                   (Some("client:proven"), Some(false)));
+        assert_eq!(staging.phases(), [(focus::IDENTIFY_ACTION.to_owned(), "prepare".to_owned()),
+                                      (focus::IDENTIFY_ACTION.to_owned(), "take".to_owned())]);
+        assert_eq!((&staging.calls[0].1["token"], &staging.calls[1].1["token"]), (&json!(token), &json!(token)));
+        assert_eq!(staging.calls[0].1["session_id"], "session:a");
+        // The proof is kept: the next Enter uses it with no lookup.
+        let mut home = |_: &str, _: Value, _: Duration, _: Fallback| -> Exchange { panic!("a cached Enter staged a lookup") };
+        assert_eq!(done(enter.enter_native(&mut home)).unwrap()["client_source"], "cache");
+        assert!(enter.lookups().is_empty());
+        // A row gone since the first step commits nothing, and still keeps the proof.
+        let mut enter = Enter::new("native-gone");
+        let mut staging = Staging::new("client:kept");
+        let mut home = |action: &str, args: Value, _: Duration, _: Fallback| staging.exchange(action, args);
+        let pending = identify(enter.enter_native(&mut home));
+        let failure = done(complete_identify_with(pending, &json!({"identified":true}), true, &mut enter.catalog,
+                                                  &mut home)).unwrap_err();
+        assert_eq!(failure.outcome, Some("none"));
+        assert!(enter.commits().is_empty());
+        assert_eq!(enter.found(), Found::Cache("client:kept".into()));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_failed_two_step_lookup_commits_nothing_and_keeps_the_actions_own_message() {
+        let mut enter = Enter::new("native-failed");
+        // The Apple Event failed after the action ran: take returns the action's own failure.
+        let mut staging = Staging::new("unused");
+        staging.taken = json!({"result":{"error":"The Rex host changed. Refresh the picker."}});
+        let mut home = |action: &str, args: Value, _: Duration, _: Fallback| staging.exchange(action, args);
+        let pending = identify(enter.enter_native(&mut home));
+        let failure = done(complete_identify_with(pending, &json!({"error":"Rex automation failed (-10000)."}),
+                                                  false, &mut enter.catalog, &mut home)).unwrap_err();
+        assert_eq!((failure.message.as_str(), failure.outcome), ("build: The Rex host changed. Refresh the picker.", Some("none")));
+        // The action never ran (take fails): the Apple Event's own error.
+        let mut home = |_: &str, args: Value, _: Duration, _: Fallback| {
+            if args["phase"] == "take" { Exchange::Failed("The remote picker request changed. Reopen the picker.".into()) }
+            else { Exchange::Done(json!({"client_actions":[]})) }
+        };
+        let pending = identify(enter.enter_native(&mut home));
+        let failure = done(complete_identify_with(pending,
+            &json!({"error":"Allow Automation access to Rex in System Settings → Privacy & Security → Automation."}),
+            false, &mut enter.catalog, &mut home)).unwrap_err();
+        assert!(failure.message.starts_with("build: Allow Automation access"), "{}", failure.message);
+        assert_eq!(failure.outcome, Some("none"));
+        // A staging that fails ends the Enter before the picker is asked.
+        let mut home = |_: &str, _: Value, _: Duration, _: Fallback| Exchange::Failed("Rex CLI: no such action".into());
+        let failure = done(enter.enter_native(&mut home)).unwrap_err();
+        assert_eq!((failure.message.as_str(), failure.outcome), ("build: Rex CLI: no such action", Some("none")));
+        assert!(enter.commits().is_empty() && enter.lookups().is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn attachment_misses_and_stale_ids_go_through_the_same_two_steps() {
+        // A failed attachment check sent nothing: the lookup runs in the picker, then one commit.
+        let mut enter = Enter::new("native-attach");
+        let key = enter.key();
+        enter.catalog.clients.seed(&key, None, "client:old", "session:other");
+        enter.reply(1, json!({"error":"not attached", "not_attached":true, "outcome":"none"}));
+        let mut staging = Staging::new("client:old");
+        let mut home = |action: &str, args: Value, _: Duration, _: Fallback| staging.exchange(action, args);
+        let pending = identify(enter.enter_native(&mut home));
+        let activated = done(complete_identify_with(pending, &json!({"identified":true}), false, &mut enter.catalog, &mut home))
+            .unwrap();
+        assert_eq!(activated["client_source"], "attach_miss");
+        assert_eq!(enter.commits().iter().map(|c| c["check_attached"].as_bool().unwrap()).collect::<Vec<_>>(), [true, false]);
+
+        // `not_found` for a cached id: a fresh proof with another id, then one recommit.
+        let not_found = json!({"error":"Rex RPC code=not_found: no client", "code":"not_found",
+                               "stale_client":true, "outcome":"none"});
+        for (fresh, recommitted) in [("client:new", true), ("client:old", false)] {
+            let mut enter = Enter::new(if recommitted { "native-retry-new" } else { "native-retry-same" });
+            enter.cached("client:old");
+            enter.reply(1, not_found.clone());
+            let mut staging = Staging::new(fresh);
+            let mut home = |action: &str, args: Value, _: Duration, _: Fallback| staging.exchange(action, args);
+            let pending = identify(enter.enter_native(&mut home));
+            let result = done(complete_identify_with(pending, &json!({"identified":true}), false, &mut enter.catalog, &mut home));
+            let commits = enter.commits();
+            if recommitted {
+                assert_eq!(result.unwrap()["client_source"], "retry");
+                assert_eq!(commits.iter().map(|c| c["client_id"].as_str().unwrap()).collect::<Vec<_>>(),
+                           ["client:old", "client:new"]);
+            } else {
+                // The same id answered: the app itself said not_found, and nothing more is sent.
+                let failure = result.unwrap_err();
+                assert_eq!(failure.outcome, Some("unknown"));
+                assert_eq!(commits.len(), 1);
+            }
+            assert!(enter.lookups().is_empty());
+        }
+    }
+
+    /// A retry's first `client.perform` was delivered: a row gone by the second
+    /// step still says the switch may happen, unless the fresh proof shows the
+    /// old id was stale (R3, 2.1(5)). Nothing more is sent either way.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_retry_whose_row_is_gone_is_unknown_unless_the_old_id_is_proven_stale() {
+        let not_found = json!({"error":"Rex RPC code=not_found: no client", "code":"not_found",
+                               "stale_client":true, "outcome":"none"});
+        for (fresh, outcome) in [("client:old", "unknown"), ("client:new", "none")] {
+            let mut enter = Enter::new(&format!("native-retry-gone-{outcome}"));
+            enter.cached("client:old");
+            enter.reply(1, not_found.clone());
+            let mut staging = Staging::new(fresh);
+            let mut home = |action: &str, args: Value, _: Duration, _: Fallback| staging.exchange(action, args);
+            let pending = identify(enter.enter_native(&mut home));
+            let failure = done(complete_identify_with(pending, &json!({"identified":true}), true, &mut enter.catalog,
+                                                      &mut home)).unwrap_err();
+            assert_eq!(failure.outcome, Some(outcome), "{}", failure.message);
+            assert_eq!(enter.commits().len(), 1);
+            // The fresh proof is kept either way.
+            assert_eq!(enter.found(), Found::Cache(fresh.into()));
+        }
+    }
+
+    /// The forward replaced while the picker ran the lookup: the proof belongs to
+    /// the app's previous connection, so nothing is kept or committed, as on the
+    /// process path and for a background answer.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_forward_replaced_between_the_two_steps_keeps_and_commits_nothing() {
+        let mut enter = Enter::new("native-forward");
+        let forward = enter.dir.join("forward.sock");
+        std::fs::write(&forward, "").unwrap();
+        enter.session.tunnel = Some(forward.clone());
+        let mut staging = Staging::new("client:old-connection");
+        let mut home = |action: &str, args: Value, _: Duration, _: Fallback| staging.exchange(action, args);
+        let pending = identify(enter.enter_native(&mut home));
+        std::fs::write(enter.dir.join("spare"), "").unwrap();
+        std::fs::remove_file(&forward).unwrap();
+        std::fs::rename(enter.dir.join("spare"), &forward).unwrap();
+        let failure = done(complete_identify_with(pending, &json!({"identified":true}), false, &mut enter.catalog,
+                                                  &mut home)).unwrap_err();
+        assert_eq!((failure.message.as_str(), failure.outcome), (format!("build: {FORWARD_REPLACED}").as_str(), Some("none")));
+        assert!(enter.commits().is_empty());
+        let key = enter.key();
+        assert_eq!(enter.catalog.clients.get(&key, socket_identity(Some(&forward)), "session:a", Instant::now()),
+                   Found::Miss(Miss::NoEntry));
+        // An unchanged forward keeps the proof under it.
+        let pending = identify(enter.enter_native(&mut home));
+        assert!(done(complete_identify_with(pending, &json!({"identified":true}), false, &mut enter.catalog,
+                                            &mut home)).is_ok());
+        assert_eq!(enter.catalog.clients.get(&key, socket_identity(Some(&forward)), "session:a", Instant::now()),
+                   Found::Cache("client:old-connection".into()));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_second_step_keeps_the_enter_budget_it_started_with() {
+        let mut enter = Enter::new("native-budget");
+        enter.catalog.enter_budget = EnterBudget {
+            total: Duration::from_millis(400),
+            commit_min: Duration::from_millis(100),
+            commit_cap: Duration::from_millis(400),
+            retry_extra: Duration::from_millis(50),
+        };
+        let staging = std::cell::RefCell::new(Staging::new("client:late"));
+        let mut home = |action: &str, args: Value, _: Duration, _: Fallback| staging.borrow_mut().exchange(action, args);
+        let pending = identify(enter.enter_native(&mut home));
+        assert!(pending.reply(1)["timeout_ms"].as_u64().unwrap() <= 300);
+        // The picker answered after the lookups' share of the budget: no take, no commit.
+        thread::sleep(Duration::from_millis(320));
+        let failure = done(complete_identify_with(pending, &json!({"identified":true}), false, &mut enter.catalog, &mut home))
+            .unwrap_err();
+        assert_eq!((failure.message.as_str(), failure.outcome), (format!("build: {}", focus::TOO_SLOW).as_str(), Some("none")));
+        assert_eq!(staging.borrow().phases().len(), 1);
+        assert!(enter.commits().is_empty());
+        // Too little left to stage: the Enter ends before the picker is asked.
+        enter.catalog.enter_budget.total = Duration::from_millis(90);
+        let failure = done(enter.enter_native(&mut home)).unwrap_err();
+        assert_eq!(failure.outcome, Some("none"));
+        assert_eq!(staging.borrow().phases().len(), 1);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

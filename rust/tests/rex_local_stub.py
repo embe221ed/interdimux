@@ -23,6 +23,11 @@ Never contacts a server. Control files live in $IMUX_TEST_ROOT:
   call_stall   seconds a `call` sleeps before replying
   call_error   exists: a `call` returns this in-band error text
   call_not_run exists: a state `call` reports a failed precheck
+  actions      one line per lookup `client.action` a `call` served (M-796):
+               "<pid> <action> <phase> <token>"; `take` answers
+               "client:on-fast", or the action's own failure in take_error
+Environment: IMUX_TEST_APP_PID, when set, is the app client's peer pid, so
+the helper can identify the Rex app (remote switching needs it).
 """
 import json
 import os
@@ -84,6 +89,8 @@ def clients():
         return {"clients": []}
     app = {"client_id": "client:mac", "info": {"kind": "app", "platform": "macos"},
            "principal": {"kind": "peer", "transport": "unix"}}
+    if os.environ.get("IMUX_TEST_APP_PID"):
+        app["principal"]["pid"] = int(os.environ["IMUX_TEST_APP_PID"])
     if os.path.exists(path("two_apps")):
         return {"clients": [app, dict(app, client_id="client:second-mac")]}
     return {"clients": [app]}
@@ -155,6 +162,16 @@ def resident():
                 reply["error"] = text("call_error")
             elif request["kind"] == "state" and os.path.exists(path("call_not_run")):
                 reply["not_run"] = "instance_changed"
+            elif request["method"] == "client.action" and isinstance(request["params"].get("args"), dict) \
+                    and request["params"]["args"].get("phase"):
+                # The lookup action (integrations/rex_macos.lua): prepare keeps the
+                # request, take returns the proof or the action's own failure.
+                args = request["params"]["args"]
+                log("actions", f"{os.getpid()} {request['params']['action']} {args['phase']} {args['token']}")
+                reply["result"] = {"client_actions": []}
+                if args["phase"] == "take":
+                    error = text("take_error")
+                    reply["result"]["result"] = {"error": error} if error else {"client_id": "client:on-fast"}
             else:
                 reply["result"] = {"method": request["method"], "params": request["params"]}
         else:

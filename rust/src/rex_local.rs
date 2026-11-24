@@ -422,9 +422,10 @@ impl Failure {
     }
 }
 
-#[allow(dead_code)] // M-796 is the first caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CallKind {
+    /// No caller yet: M-796 only stages and takes, which change state.
+    #[allow(dead_code)]
     Read,
     State,
 }
@@ -643,7 +644,6 @@ impl LocalRex {
     /// the spare that replaces it starts only after that request's reply).
     /// `Read` callers may replay through the CLI on `NotRun` or `Unknown`;
     /// `State` callers only on `NotRun`.
-    #[allow(dead_code)] // M-796 is the first caller.
     pub(crate) fn call(
         &self,
         context: &RexContext,

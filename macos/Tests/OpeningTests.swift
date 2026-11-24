@@ -161,8 +161,9 @@ struct OpeningTests {
             }
         }
         try verify([host("local"), host()], succeeds: true)
-        try verify([host("local"), host()], succeeds: true, operation: .identifyRemoteClient)
-        try verify([host("local"), host()], succeeds: true, operation: .prepareRemoteClient)
+        // M-796: a client lookup sends `perform` alone (performLookup); dispatch sends it nothing.
+        try verify([host("local"), host()], succeeds: false, operation: .identifyRemoteClient)
+        try verify([host("local"), host()], succeeds: false, operation: .prepareRemoteClient)
         try verify([host()], id: "other/session:same", succeeds: false, operation: .prepareRemoteClient)
         try verify([host(connected: false)], succeeds: false, operation: .identifyRemoteClient)
         try verify([host()], id: "other/session:same", succeeds: false, operation: .identifyRemoteClient)
@@ -258,6 +259,80 @@ struct OpeningTests {
             try check(Automation.eventFailure(code, detail: nil).message.contains(hint),
                       "Missing recovery instructions for Apple Event error \(code)")
         }
+        try lookupEvents()
+    }
+
+    /// M-796: a client lookup is one `perform` carrying only the action name.
+    /// The background kind never prompts: one non-prompting check per app
+    /// process before any event, and nothing is sent on denial. The explicit
+    /// kind shows the panel (`beforePrompt`) before a prompting event.
+    private static func lookupEvents() throws {
+        typealias Automation = RemoteSessionAutomation
+        var log: [String] = []
+        var sent: [(AEEventClass, AEEventID, String?)] = []
+        // Unique per run: the permission cache is per process and kept for its life.
+        let birth = "macos:\(getpid()):\(UInt32.random(in: 1...UInt32.max))"
+        func lookup(_ operation: Automation.Operation, pid: pid_t, origin: Bool = true, status: OSStatus = noErr,
+                    failure: Error? = nil) -> [String: Any] {
+            Automation.performLookup(operation, pid: pid, birth: birth, timeout: 5, isOrigin: { _, _ in origin },
+                permission: { _, suite, event, ask in
+                    log.append("check \(suite == Automation.suite && event == Automation.performCommand ? "perform" : "other") ask=\(ask)")
+                    return status
+                },
+                beforePrompt: { log.append("prompt") },
+                send: { suite, event, direct in
+                    log.append("send")
+                    sent.append((suite, event, direct.stringValue))
+                    if let failure { throw failure }
+                    return nil
+                })
+        }
+        let identified = lookup(.prepareRemoteClient, pid: 9101)
+        try check(identified["identified"] as? Bool == true && log == ["check perform ask=false", "send"],
+                  "A background lookup did not check permission without a prompt before its one event: \(log)")
+        try check(sent.count == 1 && sent[0].0 == Automation.suite && sent[0].1 == Automation.performCommand
+                  && sent[0].2 == "interdimux_macos_prepare_remote_client",
+                  "A background lookup sent something other than perform with its action name: \(sent)")
+        // The check is kept for that app process: no second check, still no read.
+        log = []
+        _ = lookup(.prepareRemoteClient, pid: 9101)
+        try check(log == ["send"] && sent.allSatisfy { $0.1 == Automation.performCommand },
+                  "A background lookup repeated its permission check or read the host: \(log)")
+        // Denied or undecided: an error, and nothing is sent.
+        log = []
+        for status in [OSStatus(errAEEventNotPermitted), OSStatus(errAEEventWouldRequireUserConsent)] {
+            let denied = lookup(.prepareRemoteClient, pid: 9102, status: status)
+            try check(denied["error"] != nil && !log.contains("send") && !log.contains("prompt")
+                      && log.allSatisfy { !$0.contains("ask=true") },
+                      "A background lookup prompted or sent an event without permission: \(log)")
+        }
+        // Revoked since the check: checked again next time.
+        log = []
+        _ = lookup(.prepareRemoteClient, pid: 9101, failure: Automation.eventFailure(Int(errAEEventNotPermitted), detail: nil))
+        log = []
+        _ = lookup(.prepareRemoteClient, pid: 9101)
+        try check(log == ["check perform ask=false", "send"], "A revoked permission stayed cached: \(log)")
+        // The explicit kind follows an Enter: a consent it needs is announced first.
+        log = []
+        let explicit = lookup(.identifyRemoteClient, pid: 9103, status: OSStatus(errAEEventWouldRequireUserConsent))
+        try check(explicit["identified"] as? Bool == true && log == ["check perform ask=false", "prompt", "send"]
+                  && sent.last?.2 == "interdimux_macos_remote_client",
+                  "The explicit lookup sent a prompting event before showing the panel: \(log)")
+        log = []
+        _ = lookup(.identifyRemoteClient, pid: 9103)
+        try check(log == ["check perform ask=false", "send"], "A granted explicit lookup showed the consent state: \(log)")
+        // Another process with the pid, an unregistered lookup action, a Show.
+        log = []
+        let closed = lookup(.identifyRemoteClient, pid: 9104, origin: false)
+        try check((closed["error"] as? String)?.contains("closed") == true && log.isEmpty,
+                  "A lookup reached a process other than the origin Rex app: \(log)")
+        let unloaded = lookup(.identifyRemoteClient, pid: 9104, failure: Automation.Failure(Automation.missing))
+        try check((unloaded["error"] as? String)?.contains("Reload Configuration") == true,
+                  "An unloaded integration lost its recovery hint: \(unloaded)")
+        log = []
+        try check(lookup(.show, pid: 9104)["error"] != nil && log.isEmpty, "performLookup ran a Show")
+        try check(Automation.lookup(.prepareRemoteClient, request: ["pid": pid_t(0), "birth": birth]) {}["error"] != nil,
+                  "A lookup without an app process ran")
     }
 
     private static func run() throws {
@@ -273,6 +348,7 @@ struct OpeningTests {
         try remoteFocusPreparation()
         try hideAtEnter()
         try residentRemoteCatalog()
+        try nativeLookups()
         try remoteAutomation()
         try keyboardShortcuts()
         try treeKeyboardFocus()
@@ -2772,6 +2848,208 @@ struct OpeningTests {
         try screens.verify()
         withExtendedLifetime(pickers) {}
         print("Hide-at-Enter checks passed: hidden on the Enter turn, keys and key equivalents held, click-through, reply dismiss, visible create/directory and first remote Enter (normal level kept by its marker and loss of key, its late error shown), error restore and retry, no replay after unknown (kept across re-selection and the picker's own refresh and query; typing, another row, Cmd+R, reopen lift it), helper loss (unwritten activate retries; notice after leaving), bounded marker, M-569 hand-off, late error as next-open notice merged with the helper's, announcements, switch trace and privacy, Automation readiness wired through open(), no panel ordered in on a screen")
+    }
+
+    /// M-796: the resident picker runs client lookups the helper grants it,
+    /// off the main thread, with no new process, and answers each once.
+    private static func nativeLookups() throws {
+        var pickers: [PickerApplication] = []
+        defer { for picker in pickers { picker.panel.orderOut(nil); picker.panel.close() } }
+        var spoken: [String] = []
+        let calls = NSLock()
+        var lookups: [(RemoteSessionAutomation.Operation, [String: Any])] = []
+        func ran() -> [(RemoteSessionAutomation.Operation, [String: Any])] { calls.lock(); defer { calls.unlock() }; return lookups }
+        func makePicker() -> PickerApplication {
+            let picker = PickerApplication()
+            picker.setupPanel()
+            picker.panel.isReleasedWhenClosed = false
+            picker.panelIsKey = { true }
+            picker.announce = { spoken.append($0) }
+            picker.frontmostApplication = { nil }
+            picker.runLookup = { operation, request, _ in
+                calls.lock(); lookups.append((operation, request)); calls.unlock()
+                return ["identified": true]
+            }
+            pickers.append(picker)
+            return picker
+        }
+        func pump(_ what: String, until done: () -> Bool) throws {
+            let until = Date(timeIntervalSinceNow: 3)
+            while !done() && Date() < until { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.005)) }
+            try check(done(), "Timed out waiting for \(what)")
+        }
+        func sent(_ picker: PickerApplication, _ type: String) -> [[String: Any]] {
+            picker.backend.requests.filter { $0.type == type }.map(\.fields)
+        }
+        let remoteID = "remote:server:window:work"
+        let rows: [[String: Any]] = [
+            ["id": "session:a", "kind": "session", "title": "A", "current": true],
+            ["id": "session:b", "kind": "session", "title": "B"],
+            ["id": remoteID, "kind": "window", "title": "Remote tab", "host": "devbox", "host_id": "host:devbox",
+             "session_id": "session:remote", "window_id": "window:work"],
+        ]
+        func grant(_ token: String) -> [String: Any] { ["token": token, "pid": getpid(), "birth": "macos:1:2"] }
+        func results(_ picker: PickerApplication, id: Int? = nil, extra: [String: Any] = [:]) {
+            picker.receive(["id": id ?? picker.pending, "type": "results", "query": "", "rows": rows,
+                            "preferred_id": "session:b", "remote_pending": true].merging(extra) { $1 })
+        }
+
+        // Every open advertises native lookups; the opening's grant runs at once.
+        let picker = makePicker()
+        picker.open(context: ["client_id": "client:one", "session_id": "session:a"])
+        try check(sent(picker, "open").last?["native_lookup"] as? Bool == true, "open did not advertise native lookups")
+        results(picker, extra: ["native_lookup": grant("t1")])
+        try pump("the background lookup's answer") { !sent(picker, "native_lookup_done").isEmpty }
+        let first = sent(picker, "native_lookup_done")
+        try check(first.count == 1 && first[0]["token"] as? String == "t1"
+                  && (first[0]["result"] as? [String: Any])?["identified"] as? Bool == true,
+                  "The grant was not answered once with its own token: \(first)")
+        try check(ran().count == 1 && ran()[0].0 == .prepareRemoteClient && ran()[0].1["token"] as? String == "t1",
+                  "The grant did not run the background lookup")
+        // Its reply chains the next grant; the reply itself goes nowhere else.
+        func answer(_ extra: [String: Any] = [:]) throws {
+            guard let id = picker.nativeLookupReply else { throw TestFailure(description: "No native_lookup_done is pending") }
+            picker.receive(["id": id, "type": "native_lookup_done", "client_state": "ready", "lookup_ms": 12.5]
+                .merging(extra) { $1 })
+        }
+        let displayed = picker.displayedRequest
+        try answer(["native_lookup": grant("t2")])
+        try pump("the chained grant") { sent(picker, "native_lookup_done").count == 2 }
+        try check(sent(picker, "native_lookup_done")[1]["token"] as? String == "t2" && picker.displayedRequest == displayed,
+                  "A chained grant was not answered, or its reply was shown as results")
+        // A remote poll carries one too.
+        try answer()
+        if picker.remotePollRequest == nil {
+            guard let work = picker.remotePollWork else { throw TestFailure(description: "No remote poll was scheduled") }
+            work.perform()
+        }
+        guard let poll = picker.remotePollRequest else { throw TestFailure(description: "The remote poll was not sent") }
+        picker.receive(["id": poll, "type": "remote_update", "pending": true, "changed": false,
+                        "native_lookup": grant("t3")])
+        try pump("the poll's grant") { sent(picker, "native_lookup_done").contains { $0["token"] as? String == "t3" } }
+        try answer()
+        // A query reply, or a reply nobody asked for, never runs one.
+        let before = ran().count
+        picker.content.search.stringValue = "re"
+        picker.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: picker.content.search))
+        results(picker, extra: ["native_lookup": grant("t4")])
+        picker.receive(["id": 9999, "type": "remote_update", "pending": false, "changed": false,
+                        "native_lookup": grant("t5")])
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+        try check(ran().count == before, "A grant on a query or unrequested reply ran a lookup")
+        // A second grant while one runs is ignored: the helper grants one at a time.
+        let slow = DispatchSemaphore(value: 0)
+        picker.runLookup = { operation, request, _ in
+            calls.lock(); lookups.append((operation, request)); calls.unlock()
+            slow.wait()
+            return ["error": "Background Automation unavailable"]
+        }
+        func started(_ token: String) -> Bool { ran().contains { $0.1["token"] as? String == token } }
+        picker.open(context: ["client_id": "client:one", "session_id": "session:a"])
+        results(picker, extra: ["native_lookup": grant("t6")])
+        // The lookup records itself on its own queue: wait for it, then name the one that must not run.
+        try pump("the t6 lookup to start") { started("t6") }
+        picker.open(context: ["client_id": "client:one", "session_id": "session:a"])
+        results(picker, extra: ["native_lookup": grant("t7")])
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+        try check(!started("t7"), "A second grant ran while one was out")
+        slow.signal()
+        try pump("the slow lookup's answer") { sent(picker, "native_lookup_done").contains { $0["token"] as? String == "t6" } }
+        try check(!started("t7") && !sent(picker, "native_lookup_done").contains { $0["token"] as? String == "t7" },
+                  "An ignored grant was run or answered")
+        // A wrongly run t7 would wait here forever.
+        slow.signal()
+
+        // Enter on a remote tab: the helper asks this picker for the lookup, which
+        // runs off the main thread, then the helper commits. A first consent shows
+        // the hidden panel before the prompting event.
+        let enter = makePicker()
+        enter.panel.orderOut(nil)
+        enter.open(context: ["client_id": "client:one", "session_id": "session:a"])
+        results(enter)
+        try orderInOffscreen(enter.panel, opaque: true)
+        enter.originApplication = NSRunningApplication.current
+        enter.automationReady = (pid: getpid(), birth: RemoteSessionAutomation.processBirth(getpid()) ?? "")
+        guard let index = enter.items.firstIndex(where: { $0.id == remoteID }) else {
+            throw TestFailure(description: "Missing remote row")
+        }
+        enter.content.table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        var alphaAtSend: CGFloat = -1
+        var order: [String] = []
+        enter.runLookup = { operation, request, beforePrompt in
+            RemoteSessionAutomation.performLookup(operation, pid: request["pid"] as? pid_t ?? 0,
+                birth: request["birth"] as? String ?? "", timeout: 1, isOrigin: { _, _ in true },
+                permission: { _, _, _, ask in ask ? noErr : OSStatus(errAEEventWouldRequireUserConsent) },
+                beforePrompt: { order.append("prompt"); beforePrompt() },
+                send: { _, _, _ in
+                    order.append("send")
+                    DispatchQueue.main.sync { alphaAtSend = enter.panel.alphaValue }
+                    return nil
+                })
+        }
+        enter.accept()
+        guard let activation = enter.activation else { throw TestFailure(description: "Missing activation") }
+        try check(enter.panel.alphaValue == 0 && enter.panel.holdsKeys, "A remote Enter with Automation granted did not hide")
+        let request: [String: Any] = ["id": activation, "type": "identify_remote", "token": "enter-token",
+                                      "pid": getpid(), "birth": "macos:1:2", "timeout_ms": 1000]
+        enter.receive(request)
+        enter.receive(request)
+        try check(enter.panel.alphaValue == 0 && enter.activation == activation,
+                  "identify_remote ended the hidden switch before its lookup")
+        try pump("the completed lookup") { !sent(enter, "complete_remote_identify").isEmpty }
+        let completions = sent(enter, "complete_remote_identify")
+        try check(completions.count == 1 && completions[0]["activation_id"] as? Int == activation
+                  && completions[0]["token"] as? String == "enter-token"
+                  && (completions[0]["result"] as? [String: Any])?["identified"] as? Bool == true,
+                  "The lookup was not completed once, with its activation and token: \(completions)")
+        try check(order == ["prompt", "send"] && alphaAtSend == 1,
+                  "The consent prompt could appear behind the invisible panel: \(order), alpha \(alphaAtSend)")
+        try check(enter.content.status.stringValue == "Allow Automation for Rex to switch remote tabs…"
+                  && spoken.last == "Allow Automation for Rex to switch remote tabs…" && !enter.switchHidden,
+                  "The consent state was not shown and announced")
+        // The completion is now the activation; its reply ends the switch.
+        let completion = enter.backend.requests.lastIndex { $0.type == "complete_remote_identify" }.map { $0 + 1 }
+        guard let completion, enter.activation == completion else {
+            throw TestFailure(description: "The completion did not take over the activation")
+        }
+        enter.receive(["id": completion, "type": "activated", "client_source": "inline"])
+        try check(enter.activation == nil && enter.switchTarget == nil, "The completed switch did not end")
+
+        // A superseded Enter: its lookup finishes after that switch ended and the
+        // user chose another row. Nothing completes it, and the newer Enter stays.
+        let held = DispatchSemaphore(value: 0)
+        enter.runLookup = { operation, request, _ in
+            calls.lock(); lookups.append((operation, request)); calls.unlock()
+            held.wait()
+            return ["identified": true]
+        }
+        enter.open(context: ["client_id": "client:one", "session_id": "session:a"])
+        results(enter)
+        try orderInOffscreen(enter.panel, opaque: true)
+        guard let again = enter.items.firstIndex(where: { $0.id == remoteID }),
+              let local = enter.items.firstIndex(where: { $0.id == "session:b" }) else {
+            throw TestFailure(description: "Missing rows on reopening")
+        }
+        enter.content.table.selectRowIndexes(IndexSet(integer: again), byExtendingSelection: false)
+        enter.accept()
+        guard let superseded = enter.activation else { throw TestFailure(description: "Missing activation") }
+        enter.receive(["id": superseded, "type": "identify_remote", "token": "late-token", "pid": getpid(),
+                       "birth": "macos:1:2", "timeout_ms": 1000])
+        try pump("the superseded lookup to start") { started("late-token") }
+        let completed = sent(enter, "complete_remote_identify").count
+        enter.showError("The search helper stopped.")
+        try check(enter.activation == nil, "The ended switch kept its activation")
+        enter.content.table.selectRowIndexes(IndexSet(integer: local), byExtendingSelection: false)
+        enter.accept()
+        guard let newer = enter.activation, newer != superseded else {
+            throw TestFailure(description: "The local Enter did not start")
+        }
+        held.signal()
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.1))
+        try check(sent(enter, "complete_remote_identify").count == completed && enter.activation == newer
+                  && enter.nativeIdentifyRequest == nil,
+                  "A superseded Enter's lookup completed, or replaced the newer Enter")
+        print("Native lookup checks passed: grants run once off the main thread, chained and one at a time; Enter-time lookups complete once, after showing a consent, and never for a superseded Enter")
     }
 
     private static func remoteFocusPreparation() throws {

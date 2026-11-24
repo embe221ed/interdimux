@@ -58,6 +58,15 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     private var displayedSearch: PickerSearchIdentity?
     private var activation: Int?
     private var nativeRevealRequest: Int?
+    // M-796: the activation that may answer `identify_remote`, the background
+    // grant this picker is running (one at a time, per helper connection), and
+    // that grant's `native_lookup_done` request.
+    private var nativeIdentifyRequest: Int?
+    private var nativeLookup: (token: String, connection: Int)?
+    private var nativeLookupReply: Int?
+    // The client lookup's Apple Event; the offscreen harness replaces it.
+    var runLookup: (RemoteSessionAutomation.Operation, [String: Any], @escaping () -> Void) -> [String: Any]
+        = RemoteSessionAutomation.lookup
     private var actionRequest: Int?
     private var presentingDialog = false
     private var queryDeferred = false
@@ -503,7 +512,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         var startupError: String?
         do {
             try backend.start()
-            pending = backend.send("open", fields: ["context": context, "native_catalog": true])
+            pending = backend.send("open", fields: ["context": context, "native_catalog": true, "native_lookup": true])
             trace.sent(request: pending, sentNS: backend.lastSentNS)
             nativeCatalogOrigin = pending
             openingRequest = pending
@@ -746,6 +755,18 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             }
             return
         }
+        // M-796: the helper grants one background client lookup at a time, on
+        // an opening, a remote poll, or the reply to the previous grant.
+        let lookupReply = nativeLookupReply == id
+        if let grant = message["native_lookup"] as? [String: Any],
+           lookupReply || type == "remote_update" && id == remotePollRequest
+               || type == "results" && (id == openingRequest || loading && id == pending) {
+            receiveNativeLookupGrant(grant)
+        }
+        if lookupReply {
+            nativeLookupReply = nil
+            return
+        }
         // Only a response to a request we own may ask us to read the Rex app.
         let isCatalogOpening = type == "results" && id == nativeCatalogOrigin
             && (id == openingRequest || loading && id == pending)
@@ -833,7 +854,31 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
                 }
                 return
             }
+            if type == "identify_remote" {
+                // M-796: this Enter's client lookup runs here, then the helper commits.
+                // The panel stays as accept() left it.
+                guard nativeIdentifyRequest == id, let token = message["token"] as? String, !token.isEmpty else { return }
+                nativeIdentifyRequest = nil
+                let lookup = runLookup
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    let result = lookup(.identifyRemoteClient, message) { [weak self] in
+                        let show = { self?.showForConsent() }
+                        if Thread.isMainThread { show() } else { DispatchQueue.main.sync(execute: show) }
+                    }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.activation == id else { return }
+                        let next = self.backend.send("complete_remote_identify",
+                                                     fields: ["activation_id": id, "token": token, "result": result])
+                        self.activation = next
+                        self.nativeIdentifyRequest = next
+                        // The commit follows this request: unsent, nothing reached Rex.
+                        if self.switchRequest != nil { self.switchRequest = next }
+                    }
+                }
+                return
+            }
             nativeRevealRequest = nil
+            nativeIdentifyRequest = nil
             self.activation = nil
             let target = switchTarget
             let hidden = switchHidden
@@ -1135,6 +1180,44 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
                   self.backend.connection == connection, self.backend.isRunning, self.projectSearchVisible else { return }
             self.nativeCatalogReply = self.backend.send("native_catalog", fields: ["token": token, "catalog": hosts])
         }
+    }
+
+    /// A background client lookup the helper granted (M-796). It sends one
+    /// `perform` after a cached, non-prompting permission check, off the main
+    /// thread, and answers with `native_lookup_done`.
+    private func receiveNativeLookupGrant(_ grant: [String: Any]) {
+        guard backend.isRunning, let token = grant["token"] as? String, !token.isEmpty,
+              let pid = grant["pid"] as? pid_t, pid > 0, let birth = grant["birth"] as? String, !birth.isEmpty
+        else { return }
+        let connection = backend.connection
+        if let running = nativeLookup, running.connection == connection { return }
+        nativeLookup = (token, connection)
+        let lookup = runLookup
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let result = lookup(.prepareRemoteClient, grant, {})
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.nativeLookup?.token == token else { return }
+                self.nativeLookup = nil
+                guard self.backend.connection == connection, self.backend.isRunning else { return }
+                self.nativeLookupReply = self.backend.send("native_lookup_done", fields: ["token": token, "result": result])
+            }
+        }
+    }
+
+    /// The explicit lookup would bring up a first Automation consent (M-796):
+    /// show a hidden switch's panel again first, so the prompt never sits
+    /// behind an invisible panel that drops keys.
+    private func showForConsent() {
+        guard switchTarget != nil, activation != nil else { return }
+        if switchHidden {
+            restorePanelInput()
+            panel.level = .normal
+            switchHidden = false
+        }
+        let text = "Allow Automation for Rex to switch remote tabs…"
+        content.status.stringValue = text
+        content.status.textColor = Palette.secondary
+        announce(text)
     }
 
     private func abandonNativeCatalog() {
@@ -1659,7 +1742,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             let running = backend.isRunning
             try backend.start()
             abandonNativeCatalog()
-            pending = backend.send(running ? "refresh" : "open", fields: running ? [:] : ["context": context, "native_catalog": true])
+            pending = backend.send(running ? "refresh" : "open",
+                                   fields: running ? [:] : ["context": context, "native_catalog": true, "native_lookup": true])
             nativeCatalogOrigin = pending
         } catch { showError(error.localizedDescription) }
     }
@@ -1735,6 +1819,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         activation = backend.send("activate", fields: fields)
         if switching { switchRequest = activation }
         nativeRevealRequest = resident ? activation : nil
+        // A remote tab or pane may need its client lookup run here (M-796).
+        nativeIdentifyRequest = item.host != nil && !resident ? activation : nil
     }
 
     /// Enter on a session, tab or pane. Local rows always hide; remote rows only
@@ -1843,6 +1929,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         let hidden = switchHidden
         activation = nil
         nativeRevealRequest = nil
+        nativeIdentifyRequest = nil
         let wasKey = panelIsKey()
         let handedOff = endSwitch()
         switchTrace.finish(outcome: delivered ? "lost" : "none", panelKey: wasKey, handedOff: handedOff)
