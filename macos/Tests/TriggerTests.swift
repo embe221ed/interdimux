@@ -253,6 +253,10 @@ struct TriggerTests {
         // M-809: the config-load prewarm is a host of its own on both transports.
         // The old parser rejected it, so an older picker ignores it.
         for transport in [PickerTrigger.Transport.appleEvent, .socket] {
+            let names = #"["dev & build","東京"]"#
+            let withHosts = PickerTrigger.parse(urls[0] + "&app_servers=" + luaEncode(names) + telemetry, transport: transport)
+            try check(withHosts?.context["app_servers"] == names && withHosts?.telemetry.origin == "key",
+                      "The app's server labels must reach the helper intact on both transports")
             let prewarm = PickerTrigger.parse("interdimux-picker://prewarm", transport: transport)
             try check(previousParse("interdimux-picker://prewarm") == nil && prewarm?.host == .prewarm
                       && prewarm?.context == [:] && prewarm?.telemetry == PickerTriggerTelemetry() && prewarm?.transport == transport,

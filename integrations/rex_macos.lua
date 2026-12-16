@@ -139,6 +139,16 @@ function M.setup(options)
     -- picker through `imux macos-poke`, which runs the same `open` itself
     -- when nothing listens. `direct_trigger = false` keeps Launch Services.
     local direct = options.direct_trigger ~= false and readable(app .. "/Contents/Resources/socket-trigger")
+    -- rex.server only knows labels supplied by the calling app. Pass those
+    -- names as a hint for choosing between CLI aliases of the same host.
+    -- Leave room for telemetry under the picker's 16 KiB trigger limit.
+    if not (arguments and arguments.client_id) and rex.servers then
+      local ok, field = pcall(function()
+        local names = rex.servers()
+        return "&app_servers=" .. encode(#names == 0 and "[]" or rex.json.encode(names))
+      end)
+      if ok and #url + #field <= 16 * 1024 - 128 then url = url .. field end
+    end
     -- Telemetry goes last, after the context keys: origin, press, lua_ms.
     -- Older pickers ignore these keys. Nothing runs after the start below.
     presses = presses + 1
@@ -173,7 +183,7 @@ function M.setup(options)
   -- The app has a different client ID on each server. The helper names the
   -- destination, then a PID-targeted Apple Event asks this Mac's own connection
   -- to identify itself there while the originating tab is still displayed.
-  local function register_lookup(name, title)
+  local function register_lookup(name, title, background)
     -- A late response for a highlighted row must not replace an explicit
     -- selection's request on this Mac, even when both lookups overlap.
     local requests = {}
@@ -198,12 +208,19 @@ function M.setup(options)
       end
 
       local request = requests[ctx.client_id]
-      if not request then error("Reopen the picker from the Rex app.", 0) end
+      if not request then
+        if background then return end -- A reload can discard a pending preparation.
+        error("Reopen the picker from the Rex app.", 0)
+      end
       request.remote_client, request.error = nil, nil
       -- The picker's Apple Event no longer reads the host and session first
       -- (M-796), so this action's own failure is kept for `take`, once.
+      local available, server = pcall(rex.server, request.host)
+      if not available then
+        request.error = "Connect this Rex app to " .. request.host .. ", then reopen the picker."
+        return
+      end
       local ok, failure = pcall(function()
-        local server = rex.server(request.host)
         local status, status_error = server.call("server.status", {})
         if not status then error(status_error, 0) end
         if status.host_id ~= request.host_id then error("The Rex host changed. Refresh the picker.", 0) end
@@ -216,7 +233,9 @@ function M.setup(options)
       end)
       if not ok then
         request.error = tostring(failure)
-        error(failure, 0)
+        -- Rex shows raised errors even for speculative Apple Events. The
+        -- helper collects a failed preparation through take and can retry on Enter.
+        if not background then error(failure, 0) end
       end
     end
     rex.action {
@@ -226,7 +245,7 @@ function M.setup(options)
     }
   end
   register_lookup("interdimux_macos_remote_client", "Identify Remote Picker Connection")
-  register_lookup("interdimux_macos_prepare_remote_client", "Prepare Remote Picker Connection")
+  register_lookup("interdimux_macos_prepare_remote_client", "Prepare Remote Picker Connection", true)
   rex.bind(options.key or "ctrl+b>f", "interdimux_macos")
   rex.bind(options.dashboard_key or "ctrl+b>g", "interdimux_macos_dashboard")
 

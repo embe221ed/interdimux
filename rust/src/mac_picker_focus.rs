@@ -583,9 +583,10 @@ impl ClientIds {
         }
     }
 
-    /// At open, once the app is known: keep only this app's, home client's and
-    /// home server's entries. With no app, every keyed entry stays.
-    pub fn retain(&mut self, app: Option<&LocalApp>, local_client: &str, local_server: &str) {
+    /// Keep proofs and pending lookups only for this app's current connections.
+    /// With no app, every keyed entry stays.
+    pub fn retain(&mut self, app: Option<&LocalApp>, local_client: &str, local_server: &str,
+                  app_servers: Option<&HashSet<String>>) {
         self.generation += 1;
         // Each opening spends the resident connection and starts its spare after
         // the reply, so a staging's wait for it counts from this opening.
@@ -596,7 +597,8 @@ impl ClientIds {
         }
         let Some(app) = app else { return };
         self.entries.retain(|key, entry| {
-            let keep = key.app == *app && key.local_client == local_client && key.local_server == local_server;
+            let keep = key.app == *app && key.local_client == local_client && key.local_server == local_server
+                && app_servers.map_or(true, |names| names.contains(&key.host));
             if !keep {
                 entry.state.cancel();
             }
@@ -850,7 +852,7 @@ mod tests {
         // Repeated prefill with an unchanged key, at the same and at later opens.
         for _ in 0..3 {
             assert!(!ids.ensure(lookup(&build, "session:b"), None));
-            ids.retain(Some(&mac), "client:mac", "home");
+            ids.retain(Some(&mac), "client:mac", "home", None);
         }
         assert_eq!(counting.runs(), 1);
         assert_eq!(ids.get(&build, None, "session:a", later()), Found::Cache("client:build".into()));
@@ -862,7 +864,7 @@ mod tests {
         // A changed app process: its open drops the old app's entries.
         let replaced = app(2);
         let moved = key(&replaced, "build", None);
-        ids.retain(Some(&replaced), "client:mac", "home");
+        ids.retain(Some(&replaced), "client:mac", "home", None);
         assert_eq!(ids.get(&build, None, "session:a", later()), Found::Miss(Miss::NoEntry));
         assert!(ids.ensure(lookup(&moved, "session:a"), None));
         assert_eq!(counting.settle(&mut ids, &moved), "ready");
@@ -946,7 +948,7 @@ mod tests {
         assert!(!ids.ensure(lookup(&build, "session:a"), None));
         assert_eq!(ids.get(&build, None, "session:a", later()), Found::Miss(Miss::Failed));
         assert_eq!(counting.runs(), 1);
-        ids.retain(Some(&mac), "client:mac", "home");
+        ids.retain(Some(&mac), "client:mac", "home", None);
         assert!(ids.ensure(lookup(&build, "session:a"), None));
         ids.drain();
         assert_eq!(counting.settle(&mut ids, &build), "failed");
@@ -967,7 +969,7 @@ mod tests {
         while counting.runs() == 0 {
             thread::sleep(Duration::from_millis(2));
         }
-        ids.retain(Some(&mac), "client:mac", "home");
+        ids.retain(Some(&mac), "client:mac", "home", None);
         let deadline = Instant::now() + Duration::from_secs(3);
         while pending(&ids) {
             assert!(Instant::now() < deadline, "the failed job never settled");
@@ -978,7 +980,7 @@ mod tests {
         // That open's prefill retries it once.
         assert!(ids.ensure(lookup(&build, "session:a"), None));
         // The same holds when an Enter's join or the benchmark's wait settles it.
-        ids.retain(Some(&mac), "client:mac", "home");
+        ids.retain(Some(&mac), "client:mac", "home", None);
         assert_eq!(counting.settle(&mut ids, &build), "failed");
         assert!(ids.ensure(lookup(&build, "session:a"), None));
         assert_eq!(counting.settle(&mut ids, &build), "failed");
@@ -1098,9 +1100,9 @@ mod tests {
         assert_eq!(ids.get(&mine, None, "session:a", later()),
                    Found::Miss(Miss::NotAttached("client:new".into(), Source::Cache)));
         // Without an app nothing is dropped; another home client drops this app's entry.
-        ids.retain(None, "client:other", "home");
+        ids.retain(None, "client:other", "home", None);
         assert_eq!(ids.get(&mine, None, "session:c", later()), Found::Cache("client:new".into()));
-        ids.retain(Some(&one), "client:other", "home");
+        ids.retain(Some(&one), "client:other", "home", None);
         assert_eq!(ids.get(&mine, None, "session:c", later()), Found::Miss(Miss::NoEntry));
         assert_eq!(counting.runs(), 0);
         // Without the bundled picker nothing runs in the background.
@@ -1253,7 +1255,7 @@ mod tests {
         assert_eq!(grant(&mut ids, &mut home), None);
         thread::sleep(Duration::from_millis(80));
         // The next open: no new lookup is queued, and its reply never starts a CLI.
-        ids.retain(Some(&mac), "client:mac", "home");
+        ids.retain(Some(&mac), "client:mac", "home", None);
         assert!(!ids.ensure(lookup(&build, "session:a"), None));
         assert_eq!(grant_on(&mut ids, &mut home, true), None);
         assert_eq!(home.calls.last().unwrap().2, Fallback::Never);
@@ -1267,7 +1269,7 @@ mod tests {
         assert_eq!(done(&mut ids, &mut home, first["token"].as_str().unwrap(), json!({"identified":true})).0, "ready");
         // An open reply whose connection does run the call (a debug policy that
         // keeps the child for several collections) grants at once.
-        ids.retain(Some(&mac), "client:mac", "home");
+        ids.retain(Some(&mac), "client:mac", "home", None);
         let other = key(&mac, "other", None);
         assert!(ids.ensure(lookup(&other, "session:b"), None));
         home.later = false;
@@ -1294,7 +1296,7 @@ mod tests {
         // The abandoned grant's late answer is ignored, and nothing retries before the next open.
         assert_eq!(done(&mut ids, &mut home, &token, json!({"identified":true})), ("ignored", None));
         assert!(!ids.ensure(lookup(&build, "session:a"), None));
-        ids.retain(Some(&mac), "client:mac", "home");
+        ids.retain(Some(&mac), "client:mac", "home", None);
         assert!(ids.ensure(lookup(&build, "session:a"), None));
         // A denied Apple Event fails the key without a take.
         let token = grant(&mut ids, &mut home).unwrap()["token"].as_str().unwrap().to_owned();
@@ -1304,13 +1306,13 @@ mod tests {
         assert_eq!(home.calls.len(), calls);
         assert_eq!(ids.get(&build, None, "session:a", later()), Found::Miss(Miss::Failed));
         // The action's own failure, returned by take, fails it too.
-        ids.retain(Some(&mac), "client:mac", "home");
+        ids.retain(Some(&mac), "client:mac", "home", None);
         assert!(ids.ensure(lookup(&build, "session:a"), None));
         let token = grant(&mut ids, &mut home).unwrap()["token"].as_str().unwrap().to_owned();
         home.take = Some(json!({"result":{"error":"The Rex host changed. Refresh the picker."}}));
         assert_eq!(done(&mut ids, &mut home, &token, json!({"identified":true})).0, "failed");
         // A staging failure fails the key at once.
-        ids.retain(Some(&mac), "client:mac", "home");
+        ids.retain(Some(&mac), "client:mac", "home", None);
         assert!(ids.ensure(lookup(&build, "session:a"), None));
         home.fail = Some("Rex CLI: no such action".into());
         assert_eq!(grant(&mut ids, &mut home), None);

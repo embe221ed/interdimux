@@ -280,6 +280,9 @@ pub(super) struct RemoteCatalog {
     /// The CLI and the app the Enter connections were last kept for.
     enter_owner: Option<(PathBuf, LocalApp)>,
     clients: ClientIds,
+    /// Labels available to the app action that opened the picker. CLI opens
+    /// and older integrations have no hint; an empty list means no connections.
+    app_servers: Option<HashSet<String>>,
     /// The refresh generation in which each host label's inventory last answered.
     confirmed: HashMap<String, u64>,
     refresh_generation: u64,
@@ -391,9 +394,10 @@ impl RemoteCatalog {
         routes
     }
 
-    /// At open, once the app is known. Ids of other apps or home clients go.
-    pub fn retain_clients(&mut self, app: Option<&LocalApp>, context: &rex::RexContext) {
-        self.clients.retain(app, &context.client_id, &focus::home_server(context));
+    /// Replace the previous opening's hints, including when a CLI launch omits them.
+    pub fn set_app_context(&mut self, app: Option<&LocalApp>, context: &rex::RexContext, servers: Option<&str>) {
+        self.app_servers = servers.and_then(|names| serde_json::from_str(names).ok());
+        self.clients.retain(app, &context.client_id, &focus::home_server(context), self.app_servers.as_ref());
     }
 
     /// One background lookup per host whose inventory answered in the current
@@ -404,7 +408,9 @@ impl RemoteCatalog {
     pub fn prefill_clients(&mut self, app: &LocalApp, context: &rex::RexContext, origin: Option<&str>,
                            recent: &[&str]) {
         for (host, rows) in &self.sessions {
-            if self.confirmed.get(&host.label) != Some(&self.refresh_generation) {
+            if self.confirmed.get(&host.label) != Some(&self.refresh_generation)
+                || self.app_servers.as_ref().is_some_and(|names| !names.contains(&host.label))
+            {
                 continue;
             }
             let live: Vec<_> = rows.iter().filter(|row| !row.stale && !row.info.host_id.is_empty()).collect();
@@ -677,7 +683,13 @@ impl RemoteCatalog {
     }
 
     pub fn sessions(&self) -> impl Iterator<Item = &RemoteSession> {
-        let all = self.sessions.values().flatten();
+        // Multiple CLI labels can return the same physical session. Prefer a
+        // label the Mac actually supplied, without hiding CLI-only sessions or
+        // letting a cached alias displace a live row.
+        let group = |listed| self.sessions.iter().filter(move |(host, _)| {
+            self.app_servers.as_ref().is_some_and(|names| names.contains(&host.label)) == listed
+        }).flat_map(|(_, rows)| rows);
+        let all = group(true).chain(group(false));
         let mut seen = HashSet::new();
         all.clone()
             .filter(|row| !row.stale)
@@ -3999,6 +4011,49 @@ reply
         let failure = enter.enter().unwrap_err();
         assert_eq!(failure.outcome, Some("unknown"));
         assert_eq!((enter.commits().len(), enter.lookups().len()), (1, 0), "{}", failure.message);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn app_labels_choose_the_live_alias_and_limit_background_lookups() {
+        let mut enter = Enter::new("app-labels");
+        let (app, context) = (enter.app.clone(), enter.context.clone());
+        let list = host_list(&json!({"hosts":[{"label":"build"}, {"label":"build-app"}, {"label":"other"}]}), None).unwrap();
+        let [cli, connected, other] = &list.hosts[..] else { unreachable!() };
+        let inventory = |host: &Host, id: &str| Update::Sessions(host.clone(), Some(read_sessions(
+            host, &json!({"host_id":id, "sessions":[{"session_id":"session:a"}]}), None).unwrap()));
+        // Even when the CLI alias answers first, only request a lookup for
+        // the name in this Mac's action. An unrelated host keeps its own row.
+        let catalog = &mut enter.catalog;
+        catalog.set_app_context(Some(&app), &context, Some(r#"["build-app"]"#));
+        catalog.apply(inventory(cli, "host:build"));
+        catalog.apply(inventory(other, "host:other"));
+        catalog.prefill_clients(&app, &context, None, &[]);
+        catalog.apply(inventory(connected, "host:build"));
+        let labels = |catalog: &RemoteCatalog| catalog.sessions().map(|s| s.info.host.clone()).collect::<Vec<_>>();
+        assert_eq!(labels(catalog), ["build-app", "other"]);
+        let key = |host: &Host| ClientKey { host: host.label.clone(), ..ClientKey::new(&app, &enter.session, &context) };
+        enter.ids.lock().unwrap().push_back("client:on-build".into());
+        catalog.prefill_clients(&app, &context, None, &[]);
+        let until = Instant::now() + Duration::from_secs(3);
+        assert_eq!(catalog.clients.wait(&key(cli), until).0, "none");
+        assert_eq!(catalog.clients.wait(&key(connected), until).0, "ready");
+        assert_eq!(enter.lookups.lock().unwrap().len(), 1);
+        // An explicitly empty list suppresses preparation, while older
+        // triggers without the hint keep their ordinary CLI behavior.
+        catalog.set_app_context(Some(&app), &context, Some("[]"));
+        catalog.prefill_clients(&app, &context, None, &[]);
+        assert_eq!(catalog.clients.wait(&key(cli), until).0, "none");
+        assert_eq!(catalog.clients.wait(&key(connected), until).0, "none");
+        assert_eq!(labels(catalog), ["build", "other"]);
+        catalog.set_app_context(Some(&app), &context, Some(r#"["build-app"]"#));
+        catalog.apply(Update::Sessions(connected.clone(), None));
+        assert_eq!(labels(catalog), ["build", "other"]);
+        catalog.apply(inventory(connected, "host:build"));
+        for absent in [None, Some("invalid")] {
+            catalog.set_app_context(Some(&app), &context, absent);
+            assert_eq!(labels(catalog), ["build", "other"]);
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -84,7 +84,7 @@ struct PickerTrigger: Equatable {
 
     /// Both the Apple Event string and the socket line, without its newline.
     static let limit = 16 * 1024
-    static let contextKeys: Set<String> = ["client_id", "session_id", "window_id", "block_id",
+    static let contextKeys: Set<String> = ["client_id", "session_id", "window_id", "block_id", "app_servers",
                                            "origin_server", "origin_session_id", "origin_window_id", "origin_block_id"]
 
     var host: Host

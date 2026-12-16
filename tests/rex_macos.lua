@@ -221,6 +221,27 @@ integration.setup(config)
 actions.interdimux_macos.run(remote_key)
 assert(local_list_calls == 1, "reloading the configuration must clear the verified caller")
 
+-- Only the app's own request knows which CLI host labels its actions can use.
+rex.servers = function() return { "dev & build", "東京" } end
+rex.json.encode = function(names)
+  assert(names[1] == "dev & build" and names[2] == "東京")
+  return '["dev & build","東京"]'
+end
+actions.interdimux_macos.run(remote_key)
+assert(strip_telemetry(trigger_url(started)):find("&app_servers=%5B%22dev%20%26%20build%22%2C%22%E6%9D%B1%E4%BA%AC%22%5D", 1, true))
+rex.json.encode = function() return string.rep("a", 16 * 1024) end
+actions.interdimux_macos.run(remote_key)
+assert(not trigger_url(started):find("app_servers", 1, true), "long server lists must not break the trigger")
+rex.servers = function() return {} end
+actions.interdimux_macos_dashboard.run { origin = "palette", client_id = "app", session_id = "session", block_id = "origin-pane" }
+assert(strip_telemetry(trigger_url(started)):find("&app_servers=%5B%5D", 1, true))
+actions.interdimux_macos.run(remote_key, { client_id = "app" })
+assert(not trigger_url(started):find("app_servers", 1, true), "an override cannot supply the app's servers")
+rex.servers = function() error("unavailable") end
+actions.interdimux_macos.run(remote_key)
+assert(not trigger_url(started):find("app_servers", 1, true), "optional host hints must not prevent opening")
+rex.servers, rex.json.encode = nil, nil
+
 -- Trigger telemetry for the picker's open trace (M-802).
 local real_clock = os.clock
 local function launch_with(origin, action)
@@ -488,6 +509,28 @@ assert(not pcall(take, "mac-a", "highlight"))
 assert(not pcall(take, "mac-a", "enter", background))
 assert(take("mac-a", "enter").client_id == "client:on-other-build")
 assert(take("mac-a", "highlight", background).client_id == "client:on-build")
+
+-- The host can disconnect between the trigger and the app's Apple Event.
+-- Rex displays any raised action error in the app, even for background work.
+local connected = rex.server
+rex.server = function(host)
+  error('rex.server: no server named "' .. host .. '": the request being handled did not list one')
+end
+prepare("mac-a", "gone", background)
+background({ client_id = "mac-a" })
+local gone = take("mac-a", "gone", background)
+assert(not gone.client_id and gone.error:find("Connect", 1, true) and gone.error:find(target_host, 1, true))
+assert(not pcall(take, "mac-a", "gone", background))
+background({ client_id = "mac-a" }) -- An event with no pending request is harmless.
+prepare("mac-a", "retry")
+identify({ client_id = "mac-a" })
+assert(take("mac-a", "retry").error == gone.error, "Enter must get the recovery message through take")
+rex.server = connected
+prepare("mac-a", "lost", background)
+attach_error = "disconnected"
+background({ client_id = "mac-a" })
+assert(take("mac-a", "lost", background).error == "disconnected")
+attach_error = nil
 
 prepare("mac-a", "changed")
 physical_host, calls = "replacement", {}

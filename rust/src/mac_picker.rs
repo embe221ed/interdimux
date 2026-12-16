@@ -600,7 +600,8 @@ impl Picker {
                 clients.iter().find(|client| client["client_id"] == context.client_id)
             }).and_then(remote::LocalApp::from_client);
             // Client ids survive reopening, but only for this app and home client.
-            self.remote_catalog.retain_clients(self.local_app.as_ref(), &context);
+            self.remote_catalog.set_app_context(self.local_app.as_ref(), &context,
+                                                request["context"]["app_servers"].as_str());
             // Only the bundled helper of a resident picker grants it lookups; a
             // standalone helper keeps the process path.
             self.native_lookup = self.remote_catalog
