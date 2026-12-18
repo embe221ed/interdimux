@@ -54,6 +54,45 @@ fn index_rows(matcher: &mut Nucleo<usize>, rows: &[Candidate], offset: usize) {
 }
 
 impl Picker {
+    /// Validate the new local snapshot and history on every open. When both
+    /// equal the previous rows, keep their tree, IDs and matcher columns. The
+    /// remote catalog has its own lifecycle and must still be reconciled.
+    pub(super) fn replace_open(
+        &mut self,
+        mut local: Vec<Candidate>,
+        remote: Vec<Candidate>,
+        recent: Vec<crate::projects::Directory>,
+    ) -> Result<(), String> {
+        let live = self.local_len - self.directory_count;
+        if !recent.is_empty()
+            && super::directories::same_recents(&self.rows[live..self.local_len], &recent)
+        {
+            local = RowSet::prepare(local)?.rows;
+            // Switching sessions changes the current markers, not the
+            // matching columns. Ignore just those flags on live rows.
+            if local.len() == live
+                && local.iter().zip(&self.rows).all(|(new, old)| {
+                    if new.current == old.current {
+                        return new == old;
+                    }
+                    let mut previous = old.clone();
+                    previous.current = new.current;
+                    *new == previous
+                })
+            {
+                self.rows[..live].swap_with_slice(&mut local);
+                return self.replace_remote_rows(remote);
+            }
+        }
+        let mut projects = super::directories::candidates(recent);
+        for row in &mut projects {
+            row.main_recent = true;
+        }
+        local.extend(projects);
+        local.extend(remote);
+        self.replace(local)
+    }
+
     pub(super) fn replace(&mut self, rows: Vec<Candidate>) -> Result<(), String> {
         let (mut local, remote) = if rows.iter().any(|row| row.remote_session.is_some()) {
             rows.into_iter()
@@ -279,7 +318,62 @@ pub(super) fn rank_matches(
 
 #[cfg(test)]
 mod tests {
-    use super::merge;
+    use super::super::{empty_context, remote};
+    use super::{merge, Candidate, Picker};
+    use crate::projects::Directory;
+    use std::sync::Arc;
+
+    #[test]
+    fn reopen_reuses_unchanged_columns_but_reconciles_hosts_and_fresh_local_metadata() {
+        let mut picker = Picker::new(None, empty_context());
+        let mut local = vec![Candidate {
+            id: "s".into(),
+            kind: "session".into(),
+            search: "original".into(),
+            ..Candidate::default()
+        }];
+        let recent = vec![Directory {
+            path: "/projects/example".into(),
+            label: "example".into(),
+            project: None,
+            existing_session: None,
+        }];
+        let host = vec![Candidate {
+            id: "remote:h:s".into(),
+            kind: "session".into(),
+            remote_session: Some(Arc::new(remote::RemoteSessionInfo {
+                host: "host".into(),
+                host_id: "h".into(),
+                session_id: "s".into(),
+                label: "remote".into(),
+                tunnel: None,
+            })),
+            ..Candidate::default()
+        }];
+        picker
+            .replace_open(local.clone(), host, recent.clone())
+            .unwrap();
+        let original = picker.matcher.injector();
+        local[0].current = true;
+        picker
+            .replace_open(local.clone(), vec![], recent.clone())
+            .unwrap();
+        assert!(picker.rows[0].current);
+        assert!(std::ptr::eq(
+            original.get(1).unwrap().data,
+            picker.matcher.injector().get(1).unwrap().data
+        ));
+        assert!(!picker.by_id.contains_key("remote:h:s"));
+        assert_eq!(picker.hierarchy.preorder, [0, 1]);
+
+        local[0].search = "renamed".into();
+        picker.replace_open(local, vec![], recent).unwrap();
+        assert!(!std::ptr::eq(
+            original.get(0).unwrap().data,
+            picker.matcher.injector().get(0).unwrap().data
+        ));
+        assert_eq!(picker.rows[0].search, "renamed");
+    }
 
     #[test]
     fn one_remote_hit_among_many_projects_needs_only_logarithmic_rescoring() {

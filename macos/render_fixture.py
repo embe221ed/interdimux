@@ -17,7 +17,7 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="interdimux-render-fixture-") as directory:
         binary = Path(directory) / "render-fixture"
-        sources = ["Backend.swift", "TreeLayout.swift", "PickerView.swift", "PickerPreviewView.swift"]
+        sources = ["Backend.swift", "TreeLayout.swift", "PickerNavigation.swift", "PickerView.swift", "PickerPreviewView.swift"]
         subprocess.run([
             "xcrun", "swiftc", *[str(root / "Sources" / source) for source in sources],
             str(root / "Tests/RenderFixture.swift"), "-framework", "AppKit", "-o", str(binary)

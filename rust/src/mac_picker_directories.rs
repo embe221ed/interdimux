@@ -103,6 +103,29 @@ impl Browser {
     }
 }
 
+fn cached_detail(existing: bool) -> &'static str {
+    if existing {
+        "Existing session"
+    } else {
+        "Local directory"
+    }
+}
+
+/// Cached directories have no scanned project type. The path, label and
+/// session association determine all of their display and search fields.
+pub(super) fn same_recents(rows: &[Candidate], entries: &[Directory]) -> bool {
+    rows.len() == entries.len()
+        && rows.iter().zip(entries).all(|(row, entry)| {
+            entry.project.is_none()
+                && row.main_recent
+                && row.directory_visible
+                && row.path == entry.path
+                && row.title == entry.label
+                && row.current == entry.existing_session.is_some()
+                && row.detail == cached_detail(row.current)
+        })
+}
+
 pub(super) fn candidates(entries: Vec<Directory>) -> Vec<Candidate> {
     entries
         .into_iter()
@@ -119,8 +142,7 @@ pub(super) fn candidates(entries: Vec<Directory>) -> Vec<Candidate> {
             let detail = match (directory.project, directory.existing_session.is_some()) {
                 (Some(project), true) => format!("{project} · existing session"),
                 (Some(project), false) => project.into(),
-                (None, true) => "Existing session".into(),
-                (None, false) => "Local directory".into(),
+                (None, existing) => cached_detail(existing).into(),
             };
             Candidate {
                 id,

@@ -3,6 +3,7 @@ import AppKit
 private final class FixtureRows: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     let items: [PickerItem]
     let tree: [PickerTreePosition]
+    weak var picker: PickerView?
 
     init(_ items: [PickerItem]) {
         self.items = items
@@ -16,6 +17,7 @@ private final class FixtureRows: NSObject, NSTableViewDataSource, NSTableViewDel
         let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? PickerCell ?? PickerCell()
         cell.identifier = identifier
         cell.configure(items[row], tree: tree[row], separatesGroup: row > 0 && tree[row].depth == 0)
+        picker?.applyShortcut(to: cell, row: row)
         return cell
     }
 }
@@ -70,16 +72,18 @@ struct RenderFixture {
             let (background, foreground, accent) = scenario.light ? lightPalette : darkPalette
             Palette.apply(background: background, foreground: foreground, accent: accent)
             let content = PickerView(frame: frame)
+            rows.picker = content
             window.contentView = content
             content.table.dataSource = rows
             content.table.delegate = rows
             content.empty.isHidden = !scenario.empty
             content.emptyTitle.stringValue = "No matching projects"
-            content.emptyDetail.stringValue = "Try Search deeper, browse another folder, or open a folder with ⌘O."
+            content.emptyDetail.stringValue = "Try Deep search or open another folder with ⌘O."
             content.search.stringValue = scenario.empty ? "not-a-real-project" : ""
             content.clear.isHidden = !scenario.empty
             content.count.stringValue = "\(rows.items.count) \(scenario.projects ? "projects" : "places")"
-            content.status.stringValue = scenario.projects ? "↵ open session · ⌘→ browse folder · ⌃F search deeper" : "⌘R Refresh"
+            content.status.stringValue = scenario.empty ? "⌘O Open folder · ⌃F Deep search"
+                : scenario.projects ? "↵ open session · ⌘→ browse folder · ⌃F search deeper" : "⌘R Refresh"
             for (index, scope) in content.scopes.enumerated() { scope.chosen = index == (scenario.projects ? 5 : 0) }
             let attentionCount = items.filter(\.attention).count
             if attentionCount > 0 { content.scopes[4].title = "Attention \(attentionCount)" }
@@ -88,6 +92,7 @@ struct RenderFixture {
             content.setPreviewVisible(scenario.preview)
             let selected = min(2, max(0, rows.items.count - 1))
             if let item = rows.items.indices.contains(selected) ? rows.items[selected] : nil {
+                content.setSelectionHint(kind: item.kind)
                 let text = scenario.projects ? """
                 \(item.path)
 
@@ -122,6 +127,12 @@ struct RenderFixture {
             content.table.reloadData()
             if !rows.items.isEmpty { content.table.selectRowIndexes(IndexSet(integer: selected), byExtendingSelection: false) }
             content.layoutSubtreeIfNeeded()
+            let viewport = content.table.visibleRect
+            content.rowShortcuts = PickerNavigation.shortcuts(in: rows.items.indices) { row in
+                let item = rows.items[row]
+                let frame = content.table.rect(ofRow: row)
+                return !item.contextOnly && item.kind != "create" && frame.minY >= viewport.minY && frame.maxY <= viewport.maxY
+            }
             window.displayIfNeeded()
             guard let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds) else {
                 throw NSError(domain: "RenderFixture", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not create view bitmap"])

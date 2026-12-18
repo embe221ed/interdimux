@@ -20,11 +20,15 @@ struct PickerSettings {
     /// M-807: write a `row_fade` record of inserted rows' alpha after each
     /// update that grew the list (`RowFadeProbe`). Independent of `Trace`.
     var rowFadeProbe: () -> Bool = { false }
+    var optionRowShortcuts: () -> Bool = { false }
+    var controlKAlwaysMoves: () -> Bool = { false }
 
     static var standard: PickerSettings {
         PickerSettings(traceEnabled: { UserDefaults.standard.bool(forKey: "Trace") },
                        rowInsertFade: { UserDefaults.standard.bool(forKey: "RowInsertFade") },
-                       rowFadeProbe: { UserDefaults.standard.bool(forKey: "RowFadeProbe") })
+                       rowFadeProbe: { UserDefaults.standard.bool(forKey: "RowFadeProbe") },
+                       optionRowShortcuts: { UserDefaults.standard.bool(forKey: "OptionRowShortcuts") },
+                       controlKAlwaysMoves: { UserDefaults.standard.bool(forKey: "ControlKAlwaysMoves") })
     }
 
     /// Benchmark, capture and fixture runs never trace.

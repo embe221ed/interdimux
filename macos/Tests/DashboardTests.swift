@@ -81,6 +81,12 @@ struct DashboardTests {
         try check(view.selectedActionID == "switch", "Hardware Up must select the previous dashboard card")
         key("n", code: 45, modifiers: .control)
         try check(view.selectedActionID == "attention", "Control-N must navigate without opening New session")
+        let beforeMovement = choices.count
+        key("k", code: 40, modifiers: .control)
+        try check(view.selectedActionID == "switch", "Control-K must move up")
+        key("j", code: 38, modifiers: .control)
+        try check(view.selectedActionID == "attention" && choices.count == beforeMovement,
+                  "Control-J must move down without invoking a dashboard action")
         key("\r", code: 36)
         try check(choices.last == "attention", "Return should open the selected action")
         key("\t", code: 48, modifiers: .shift)

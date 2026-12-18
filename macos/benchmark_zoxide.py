@@ -146,16 +146,28 @@ exec /bin/cat "$IMUX_BENCHMARK_ROOT/zoxide-output"
         self.directory.cleanup()
 
 
-def measured_queries(case, queries, count):
+def measured_queries(case, queries, count, *, classes=None):
     samples, service = [], []
+    grouped = {name: ([], []) for name in classes or ()}
     for index in range(count + 10):
-        response, elapsed = case.protocol.request("query", **query_fields(queries[index % len(queries)]))
+        position = index % len(queries)
+        response, elapsed = case.protocol.request("query", **query_fields(queries[position]))
         if response["matched"] == 0:
             raise RuntimeError("A synthetic cached query unexpectedly missed")
         if index >= 10:
             samples.append(elapsed)
             service.append(response["elapsed_ms"])
-    return {"round_trip": summary(samples), "helper": summary(service), "samples_ms": samples}
+            if classes:
+                trips, times = grouped[classes[position]]
+                trips.append(elapsed)
+                times.append(response["elapsed_ms"])
+    result = {"round_trip": summary(samples), "helper": summary(service), "samples_ms": samples}
+    if grouped:
+        result["by_query_class"] = {
+            name: {"round_trip": summary(trips), "helper": summary(times), "samples_ms": trips}
+            for name, (trips, times) in grouped.items()
+        }
+    return result
 
 
 def successful_round(helper, size, query_count, poll_ms):
@@ -181,7 +193,8 @@ def successful_round(helper, size, query_count, poll_ms):
         if response["matched"] != 1 or case.calls("zoxide") != 1:
             raise RuntimeError("Full low-ranked synthetic inventory was not cached exactly once")
         after = measured_queries(case, CACHED_QUERIES, query_count)
-        projects = measured_queries(case, [target, f"zxdprj{size - 1:05}", "zoxide-project"], query_count)
+        projects = measured_queries(case, [target, f"zxdprj{size - 1:05}", "zoxide-project"], query_count,
+                                    classes=["exact", "fuzzy", "all_projects"])
         if case.calls("zoxide") != 1 or case.calls("rex") != 1:
             raise RuntimeError("Cached queries unexpectedly repeated external work")
         reopened, reopen_ms = case.protocol.request("open", context=CONTEXT)
@@ -311,6 +324,9 @@ def main():
             print(json.dumps({"entries": size,
                               "cached_hit_before_ms": [r["cached_hit_before_inventory"]["round_trip"] for r in rounds],
                               "cached_hit_after_ms": [r["cached_hit_after_inventory"]["round_trip"] for r in rounds],
+                              "inventory_search_ms": [{name: stats["round_trip"] for name, stats in
+                                                       r["inventory_search"]["by_query_class"].items()} for r in rounds],
+                              "reopen_ms": [r["reopen_with_cached_inventory_ms"] for r in rounds],
                               "load_to_match_ms": [r["load_to_first_match_ms"] for r in rounds]}), flush=True)
         report["corpora"].append({"inventory_entries": size, "rounds": rounds})
     if not args.remote_publication:

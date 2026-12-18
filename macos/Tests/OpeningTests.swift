@@ -351,6 +351,7 @@ struct OpeningTests {
         try nativeLookups()
         try remoteAutomation()
         try keyboardShortcuts()
+        try quickNavigation()
         try treeKeyboardFocus()
         try visibleResultMetadata()
         try dashboardHandoffs()
@@ -2040,9 +2041,105 @@ struct OpeningTests {
                         "directories_base": "/example", "rows": [directory]])
         try check(press(123, .maskCommand) && picker.backend.requests.last?.fields["parent"] as? Bool == true,
                   "Command-Left with hardware arrow flags must browse the parent")
-        picker.receive(["id": picker.pending, "type": "results", "scope": "directory", "directories_loaded": true, "rows": []])
+        picker.receive(["id": picker.pending, "type": "results", "scope": "directory", "directories_loaded": true,
+                        "directories_base": "/", "rows": []])
+        picker.setActionBusy(true)
+        picker.setActionBusy(false)
+        let atRoot = picker.backend.requests.count
+        try check(!picker.content.directoryUp.isEnabled && press(123, .maskCommand)
+                  && picker.backend.requests.count == atRoot && !picker.content.status.stringValue.contains("↵"),
+                  "An empty filesystem root has neither a parent folder nor a selection to open")
+        var parentEnabled: Bool?
+        picker.popUpActions = { menu, _ in parentEnabled = menu.item(withTitle: "Parent folder")?.isEnabled }
+        picker.showActions()
+        try check(parentEnabled == false, "The Actions menu must also disable Parent at root")
         try check(press(19, [.maskCommand, .maskAlphaShift]) && picker.scope == "session",
                   "Caps Lock must leave Command-2 scope navigation available")
+    }
+
+    private static func quickNavigation() throws {
+        let picker = PickerApplication()
+        picker.setupPanel()
+        picker.panel.isReleasedWhenClosed = false
+        defer { picker.panel.close() }
+        let view = picker.content
+        let table = view.table
+        let origin = ["client_id": "client:one", "session_id": "session:a"]
+        func key(_ text: String, _ flags: NSEvent.ModifierFlags = .control, repeated: Bool = false) -> Bool {
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                windowNumber: picker.panel.windowNumber, context: nil, characters: text,
+                charactersIgnoringModifiers: text, isARepeat: repeated, keyCode: 0)!
+            return picker.shortcut(event)
+        }
+        func results(_ rows: [[String: Any]]) {
+            picker.receive(["id": picker.pending, "type": "results", "query": view.search.stringValue, "rows": rows])
+            view.layoutSubtreeIfNeeded()
+        }
+        func badge(_ index: Int) -> String? {
+            (table.view(atColumn: 0, row: index, makeIfNecessary: true) as? PickerCell)?.rowShortcut
+        }
+        let rows: [[String: Any]] = (0..<38).map { i in
+            ["id": "window:\(i)", "kind": "window", "title": "Tab \(i)", "context_only": i == 1]
+        }
+        picker.open(context: origin)
+        results(rows)
+        try check(view.rowShortcuts.count == 9 && badge(0) == "⌃1" && badge(1) == nil && badge(2) == "⌃2",
+                  "Badges must skip contextual parents and number the first nine choices")
+        try check(key("j") && table.selectedRow == 2 && key("k") && table.selectedRow == 0,
+                  "Control-J and Control-K should use ordinary navigation")
+        picker.focusSearch()
+        view.search.stringValue = "tab"
+        picker.query()
+        let before = picker.backend.requests.count
+        try check(!key("k") && key("2") && !key("2", .option) && picker.backend.requests.count == before,
+                  "Leave editing keys alone and never jump to the last query's result")
+        results(rows)
+        try check(!key("k") && key("j") && table.selectedRow == 2, "Control-K belongs to the field while editing")
+        picker.settings.controlKAlwaysMoves = { true }
+        try check(key("k") && table.selectedRow == 0, "Control-K can opt into unconditional navigation")
+        picker.settings.controlKAlwaysMoves = { false }
+        guard let editor = view.search.currentEditor() as? NSTextView else {
+            throw TestFailure(description: "Missing search editor")
+        }
+        editor.setMarkedText("あ", selectedRange: NSRange(location: 1, length: 0),
+                             replacementRange: NSRange(location: NSNotFound, length: 0))
+        try check(editor.hasMarkedText() && !key("j") && !key("k") && !key("1"),
+                  "IME composition owns navigation and digit input")
+        editor.unmarkText()
+        view.search.stringValue = "tab"
+        picker.query()
+        results(rows)
+        try check(picker.panel.makeFirstResponder(table) && key("j") && key("k") && table.selectedRow == 0,
+                  "List focus permits Control-K with a nonempty search")
+        table.scrollRowToVisible(36)
+        view.layoutSubtreeIfNeeded()
+        guard let first = view.rowShortcuts.first(where: { $0.value == 1 })?.key else {
+            throw TestFailure(description: "Missing row badges after scroll")
+        }
+        try check(first > 0 && badge(first) == "⌃1" && key("1", repeated: true) && picker.activation == nil,
+                  "Scrolling must renumber the visible cells, and a held key must not activate one")
+        try check(key("1") && picker.backend.requests.last?.type == "activate"
+                  && picker.backend.requests.last?.fields["target_id"] as? String == "window:\(first)",
+                  "Control-1 should open exactly the visible numbered row")
+        picker.receive(["id": picker.activation!, "type": "activated"])
+        picker.settings.optionRowShortcuts = { true }
+        picker.open(context: origin)
+        results([["id": "create:x", "kind": "create", "title": "Create x"]])
+        try check(view.rowShortcuts.isEmpty && !key("1", .option) && picker.activation == nil,
+                  "Unassigned Option digits must remain available for typing, never create a session")
+        view.search.stringValue = "l:missing"
+        picker.query()
+        picker.receive(["id": picker.pending, "type": "results", "query": "l:missing",
+                        "local_only": true, "remote_pending": true, "rows": []])
+        try check(view.emptyDetail.stringValue == picker.noMatchingHint && !picker.canUpdateRemoteSessions,
+                  "A local-only search must not poll or tell the user to wait for remote hosts")
+        view.search.stringValue = "r:build"
+        picker.query()
+        results([["id": "remote", "kind": "session", "title": "Build", "host": "build"]])
+        try check(picker.canUpdateRemoteSessions && !key("1") && badge(0) == "⌥1" && key("1", .option)
+                  && picker.backend.requests.last?.fields["target_id"] as? String == "remote"
+                  && picker.backend.requests.last?.fields["native_reveal"] as? Bool == true,
+                  "Option shortcuts must follow Enter's normal remote routing")
     }
 
     private static func visibleResultMetadata() throws {
@@ -3652,5 +3749,18 @@ struct OpeningTests {
         picker.open(context: origin)
         try check(!picker.content.directoryUp.isEnabled && !picker.content.directoryDeep.chosen,
                   "Reopening must clear the previous directory controls")
+
+        picker.open(context: origin, dashboard: true)
+        deliver()
+        try check(picker.ensureDashboard().choose(key: "s"), "Dashboard should offer Switch")
+        picker.content.search.stringValue = "older-project"
+        picker.query()
+        deliver(needed: true)
+        let beforeSwitch = loads()
+        picker.projectSearchWork?.perform()
+        try check(loads() == beforeSwitch + 1, "Dashboard Switch skipped saved projects on a miss")
+        deliver(rows: [["id": directoryID, "kind": "directory", "title": "Older project", "path": "/fixture/older-project"]])
+        try check(picker.selectedItem?.id == directoryID,
+                  "Dashboard Switch failed to select the matching saved project")
     }
 }

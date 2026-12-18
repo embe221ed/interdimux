@@ -293,8 +293,14 @@ else
   ERRORS+="$(printf '%s\n' "$tiny_out" | sed 's/^/      /')"$'\n'
 fi
 
-# no rendered row is wider than the popup — a wrap is what ate the border
-too_wide=$(printf '%s\n' "$tiny_out" | awk '{ n=0; for (i=1; i<=length($0); i++) n++ } n > 52 { print NR }')
+# This fixture uses single-cell glyphs. BSD awk counts the UTF-8 border
+# bytes separately, so count characters in the test shell instead.
+too_wide=""
+row_number=0
+while IFS= read -r row; do
+  row_number=$((row_number + 1))
+  if [ "${#row}" -gt 52 ]; then too_wide+=" $row_number"; fi
+done <<< "$tiny_out"
 if [ -z "$too_wide" ]; then
   report "no dialog row is wider than the popup" pass
 else
@@ -395,7 +401,7 @@ for _i in $(seq 1 "$nrow"); do
   tmux -L "$ms" kill-server 2>/dev/null || true
 done
 uniq_w=$(printf '%s\n' $widths | sort -u | tr '\n' ' ')
-if [ "$nrow" -ge 4 ] && [ "$(printf '%s\n' $widths | sort -u | wc -l)" = 1 ]; then
+if [ "$nrow" -ge 4 ] && [ "$(printf '%s\n' $widths | sort -u | wc -l)" -eq 1 ]; then
   report "a CJK dialog title keeps every row the same cell width ($uniq_w)" pass
 else
   report "a CJK dialog title keeps every row the same cell width" fail

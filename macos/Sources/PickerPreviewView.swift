@@ -29,6 +29,7 @@ enum PickerGeometry {
         let path: NSRect
         let kind: NSRect
         let current: NSRect
+        let shortcut: NSRect
     }
 
     static func rowFrames(width: CGFloat, depth: Int, project: Bool = false) -> RowFrames {
@@ -39,15 +40,18 @@ enum PickerGeometry {
         // Projects form a flat list, so they can use the tree's indentation
         // allowance for parent paths that distinguish identical folder names.
         let deepestTextLeft: CGFloat = project ? 51 : 34 + 2 * 22 + 17
-        let gap: CGFloat = width < 600 ? 12 : 18
-        let metadata: CGFloat = 83
+        let titleGap: CGFloat = width < 600 ? 12 : 18
+        let pathGap: CGFloat = width < 600 ? 6 : 12
+        // Keep the indicator, kind and keycap aligned even as the first nine
+        // visible rows change. The title and path keep their existing space.
+        let metadata: CGFloat = 89
         // Preserve useful identity space with an open preview. Paths retain
         // their suffix; at unusually small widths omit the path column before
         // consuming the identity with an ellipsis-only path.
-        var pathWidth = max(0, min(340, width * 0.32, right - metadata - gap * 2 - deepestTextLeft - 150))
+        var pathWidth = max(0, min(340, width * 0.32, right - metadata - titleGap - pathGap - deepestTextLeft - 150))
         if pathWidth < 96 { pathWidth = 0 }
-        let pathLeft = right - metadata - gap - pathWidth
-        let textWidth = max(0, pathLeft - gap - textLeft)
+        let pathLeft = right - metadata - pathGap - pathWidth
+        let textWidth = max(0, pathLeft - titleGap - textLeft)
         func bounded(_ rect: NSRect) -> NSRect {
             let clipped = rect.intersection(NSRect(x: 0, y: 0, width: width, height: 38))
             return clipped.isNull ? .zero : clipped
@@ -56,8 +60,9 @@ enum PickerGeometry {
             symbol: bounded(NSRect(x: center - 8, y: 11, width: 16, height: 16)),
             title: bounded(NSRect(x: textLeft, y: 10, width: textWidth, height: 18)),
             path: bounded(NSRect(x: max(0, pathLeft), y: 11, width: pathWidth, height: 16)),
-            kind: bounded(NSRect(x: right - 62, y: 12, width: 62, height: 14)),
-            current: bounded(NSRect(x: right - 71, y: 17, width: 4, height: 4))
+            kind: bounded(NSRect(x: right - 81, y: 12, width: 51, height: 14)),
+            current: bounded(NSRect(x: right - metadata, y: 17, width: 4, height: 4)),
+            shortcut: bounded(NSRect(x: right - 24, y: 10, width: 24, height: 18))
         )
     }
 }

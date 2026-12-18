@@ -31,14 +31,18 @@ class LauncherTests(unittest.TestCase):
         output, errors = io.StringIO(), io.StringIO()
         def reply(command, **options):
             if command[-2:] == ["whoami", "--json"]:
-                pairs = {
-                    ("session:mine", "block:mine"): "window:mine",
-                    ("session:other", "block:other"): "window:other",
-                    ("session:mine", "block:tab2"): "window:tab2",
+                # The full pane ID determines its live location, even when
+                # the inherited session still names the source of a transfer.
+                locations = {
+                    "block:mine": ("session:mine", "window:mine"),
+                    "block:other": ("session:other", "window:other"),
+                    "block:tab2": ("session:mine", "window:tab2"),
+                    "block:detached": ("session:mine", None),
                 }
                 sid, bid = (options["env"].get(key) for key in ("REX_SESSION", "REX_BLOCK"))
-                return json.dumps({"endpoint": endpoint, "session_id": sid, "block_id": bid,
-                                   "window_id": pairs.get((sid, bid))})
+                session, window = locations.get(bid, (sid, None))
+                return json.dumps({"endpoint": endpoint, "session_id": session,
+                                   "block_id": bid if bid in locations else None, "window_id": window})
             return json.dumps({"clients": clients if clients is not None else [app()]})
 
         with patch.object(sys, "argv", ["open.sh", str(self.macos), *args]), \
@@ -168,6 +172,49 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(len(queries), 1)
         self.assertNotIn("REX_SERVER", queries[0].kwargs["env"])
         self.assertFalse(calls)
+
+    def test_block_alone_resolves_live_origin_on_the_default_server(self):
+        for arguments, env in (
+                ([], {"REX_BLOCK": "block:mine"}),
+                (["--dashboard"], {"REX_BLOCK": "block:mine", "REX_SERVER": "unix:///default.sock"}),
+                (["--block", "block:mine"], {})):
+            with self.subTest(arguments=arguments):
+                status, out, _, queries, calls = self.launch([*arguments, "--print-url"], env=env)
+                self.assertEqual(status, 0)
+                self.assertEqual(parse_qs(urlsplit(out.strip()).query), {
+                    "client_id": ["client:local"], "session_id": ["session:mine"],
+                    "window_id": ["window:mine"], "block_id": ["block:mine"]})
+                self.assertEqual(len(queries), 2)
+                self.assertEqual(queries[0].kwargs["env"], {"REX_BLOCK": "block:mine"})
+                self.assertEqual(queries[1].kwargs["env"], {})
+                self.assertFalse(calls)
+
+    def test_transferred_block_replaces_only_inherited_ids(self):
+        env = {"REX_SESSION": "session:mine", "REX_WINDOW": "window:mine", "REX_BLOCK": "block:other"}
+        for arguments in ([], ["--block", "block:other"]):
+            with self.subTest(arguments=arguments):
+                status, out, _, queries, _ = self.launch([*arguments, "--print-url"], env=env)
+                self.assertEqual(status, 0)
+                self.assertEqual(parse_qs(urlsplit(out.strip()).query), {
+                    "client_id": ["client:local"], "session_id": ["session:other"],
+                    "window_id": ["window:other"], "block_id": ["block:other"]})
+                self.assertNotIn("REX_WINDOW", queries[0].kwargs["env"])
+        status, out, _, _, _ = self.launch(["--session", "session:mine", "--print-url"], env=env)
+        self.assertEqual(status, 0)
+        self.assertEqual(parse_qs(urlsplit(out.strip()).query), {
+            "client_id": ["client:local"], "session_id": ["session:mine"]})
+        for arguments in (["--session", "session:mine"], ["--window", "window:mine"]):
+            status, _, error, _, calls = self.launch([*arguments, "--block", "block:other"], env=env)
+            self.assertEqual(status, 2)
+            self.assertIn("requested pane", error)
+            self.assertFalse(calls)
+
+    def test_missing_or_detached_inherited_pane_drops_stale_origin(self):
+        for block in ("block:gone", "block:detached"):
+            env = {"REX_SESSION": "session:mine", "REX_WINDOW": "window:mine", "REX_BLOCK": block}
+            status, out, _, _, _ = self.launch(["--print-url"], env=env)
+            self.assertEqual(status, 0)
+            self.assertEqual(parse_qs(urlsplit(out.strip()).query), {"client_id": ["client:local"]})
 
     def test_explicit_origin_resolves_its_own_window(self):
         env = {"REX_SESSION": "session:mine", "REX_BLOCK": "block:mine", "REX_WINDOW": "window:mine"}

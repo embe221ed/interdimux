@@ -449,12 +449,24 @@ pub(crate) fn record_use(path: &str) {
 /// Warm history suggestions for the ordinary one-list picker. This function
 /// performs no directory scans, candidate stats, canonicalization or processes.
 pub(crate) fn cached_directories(snapshot: &Snapshot) -> Vec<Directory> {
+    cached_directories_with_inventory(snapshot, &[])
+}
+
+/// A reopened native picker may also have an inventory from its last search.
+/// Deduplicate it against fresh history before building labels and session links.
+pub(crate) fn cached_directories_with_inventory(
+    snapshot: &Snapshot,
+    inventory: &[String],
+) -> Vec<Directory> {
     if crate::env_text("INTERDIMUX_SHOW_DIRS") == "off" {
         return Vec::new();
     }
     cached_with(
         snapshot,
-        recent_text(&recent_file()).unwrap_or_default().split('\n'),
+        recent_text(&recent_file())
+            .unwrap_or_default()
+            .split('\n')
+            .chain(inventory.iter().map(String::as_str)),
         usize::MAX,
     )
 }

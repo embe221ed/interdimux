@@ -171,6 +171,24 @@ final class PickerRow: NSTableRowView {
     }
 }
 
+private enum ShortcutKeycap {
+    private static let attributes: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 10, weight: .medium),
+        .foregroundColor: Palette.secondary
+    ]
+
+    static func draw(_ shortcut: String, in rect: NSRect, enabled: Bool = true) {
+        Palette.text.withAlphaComponent(0.075).setFill()
+        NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).fill()
+        var attrs = attributes
+        if !enabled { attrs[.foregroundColor] = Palette.secondary.withAlphaComponent(0.4) }
+        let text = shortcut as NSString
+        let size = text.size(withAttributes: attrs)
+        text.draw(at: NSPoint(x: floor(rect.midX - size.width / 2), y: floor(rect.midY - size.height / 2)),
+                  withAttributes: attrs)
+    }
+}
+
 final class PickerCell: NSTableCellView, NSViewToolTipOwner {
     private static let images: [String: NSImage] = {
         var images: [String: NSImage] = [:]
@@ -208,6 +226,7 @@ final class PickerCell: NSTableCellView, NSViewToolTipOwner {
     let path = PickerCell.textCell(size: 10.5, color: Palette.faint)
     let kind = PickerCell.textCell(size: 10.5, color: Palette.faint)
     private(set) var isCurrent = false
+    private(set) var rowShortcut: String?
     private(set) var textFrames = PickerGeometry.rowFrames(width: 0, depth: 0)
     private var configuredItem: PickerItem?
     private var toolTipRect = NSRect.zero
@@ -258,6 +277,18 @@ final class PickerCell: NSTableCellView, NSViewToolTipOwner {
             Palette.accent.withAlphaComponent(0.8).setFill()
             NSBezierPath(ovalIn: textFrames.current).fill()
         }
+        if let rowShortcut, textFrames.shortcut.width == 24 {
+            ShortcutKeycap.draw(rowShortcut, in: textFrames.shortcut)
+        }
+    }
+
+    // Scrolling can renumber an unchanged row. Invalidate only its drawing,
+    // keeping the tree geometry and attributed title intact.
+    fileprivate func setRowShortcut(_ value: String?) {
+        let shortcut = configuredItem?.contextOnly == false ? value : nil
+        guard shortcut != rowShortcut else { return }
+        rowShortcut = shortcut
+        needsDisplay = true
     }
 
     private func drawBranches() {
@@ -292,6 +323,7 @@ final class PickerCell: NSTableCellView, NSViewToolTipOwner {
             needsLayout = true
         }
         configuredItem = item
+        if item.contextOnly { setRowShortcut(nil) }
         self.tree = tree
         self.separatesGroup = separatesGroup
         if previous?.kind != item.kind {
@@ -343,6 +375,11 @@ final class PickerCell: NSTableCellView, NSViewToolTipOwner {
 
     // Native hover and accessibility callbacks can read the current reused
     // cell directly instead of building two descriptions on every keystroke.
+    override func accessibilityHelp() -> String? {
+        guard let rowShortcut else { return super.accessibilityHelp() }
+        return "Press \(rowShortcut.hasPrefix("⌥") ? "Option" : "Control") \(rowShortcut.suffix(1)) to choose this result."
+    }
+
     override func accessibilityLabel() -> String? {
         guard let item = configuredItem else { return super.accessibilityLabel() }
         let identity = item.rowTitle
@@ -356,7 +393,7 @@ final class PickerCell: NSTableCellView, NSViewToolTipOwner {
         guard let item = configuredItem else { return "" }
         let identity = item.rowTitle
         let context = item.hostLabel ?? item.subtitle
-        return [identity, identity == item.title ? "" : item.title, context, item.detail, item.path, item.agentState ?? ""]
+        return [identity, identity == item.title ? "" : item.title, context, item.detail, item.path, item.agentState ?? "", rowShortcut ?? ""]
             .filter { !$0.isEmpty }.joined(separator: "\n")
     }
 }
@@ -394,15 +431,7 @@ final class ScopeButton: NSButton {
         }
         if let shortcut {
             let key = NSRect(x: left + ceil(size.width) + 6, y: midY - 8, width: 26, height: 16)
-            Palette.text.withAlphaComponent(0.075).setFill()
-            NSBezierPath(roundedRect: key, xRadius: 4, yRadius: 4).fill()
-            let keyAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 10, weight: .medium),
-                .foregroundColor: Palette.secondary.withAlphaComponent(isEnabled ? 1 : 0.4)
-            ]
-            let keySize = (shortcut as NSString).size(withAttributes: keyAttrs)
-            (shortcut as NSString).draw(at: NSPoint(x: floor(key.midX - keySize.width / 2),
-                                                    y: floor(key.midY - keySize.height / 2)), withAttributes: keyAttrs)
+            ShortcutKeycap.draw(shortcut, in: key, enabled: isEnabled)
         }
     }
 }
@@ -411,6 +440,19 @@ final class PickerView: NSView {
     let search = NSTextField()
     let table = PickerTable()
     let scroll = NSScrollView()
+    var onVisibleRowsChanged: (() -> Void)?
+    var rowShortcuts: [Int: Int] = [:] {
+        didSet {
+            for row in oldValue.keys where rowShortcuts[row] == nil { refreshShortcut(at: row) }
+            for (row, digit) in rowShortcuts where oldValue[row] != digit { refreshShortcut(at: row) }
+        }
+    }
+    var shortcutModifier: NSEvent.ModifierFlags = .control {
+        didSet {
+            guard oldValue != shortcutModifier else { return }
+            for row in rowShortcuts.keys { refreshShortcut(at: row) }
+        }
+    }
     let count = label("", size: 10, color: Palette.faint)
     let status = label("Connecting to Rex…", size: 11, color: Palette.secondary)
     let emptyTitle = label("Loading your workspace", size: 17, weight: .medium)
@@ -422,7 +464,9 @@ final class PickerView: NSView {
     let dashboardButton = NSButton()
     private let glass = icon("magnifyingglass", size: 20, color: Palette.secondary)
     private var dashboardRoute: String?
-    private let shortcuts = label("↑↓ Navigate     ↩ Switch", size: 11, color: Palette.secondary)
+    private var selectionKind: String?
+    private var swapping = false
+    private let shortcuts = label("", size: 11, color: Palette.secondary)
     let previewButton = ScopeButton(title: "Preview", target: nil, action: nil)
     let searchField = NSPopUpButton(frame: .zero, pullsDown: false)
     let directoryUp = NSButton()
@@ -431,6 +475,7 @@ final class PickerView: NSView {
     private let directoryPath = label("Recent projects", size: 10.5, color: Palette.secondary)
     private let directoryBar = NSView()
     private let resultsArea = NSView()
+    private let listArea = NSView()
     private let preview = PickerPreviewView(frame: .zero)
     private var separatorViews: [NSView] = []
     private var directoryHeight: NSLayoutConstraint!
@@ -446,7 +491,7 @@ final class PickerView: NSView {
         // A solid themed surface avoids a full-window backdrop dependency.
         layer?.backgroundColor = Palette.background.cgColor
 
-        for view in [glass, search, clear, searchField, count, directoryBar, resultsArea, status, empty] {
+        for view in [glass, search, clear, searchField, count, directoryBar, resultsArea, status] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
@@ -457,8 +502,6 @@ final class PickerView: NSView {
         search.focusRingType = .none
         search.cell?.isScrollable = true
         search.cell?.wraps = false
-        search.setAccessibilityHelp("Press Tab to focus the results.")
-        search.toolTip = "Press Tab to focus the results. Use Left and Right to move between parents and children."
         clear.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "Clear search")
         clear.isBordered = false
         clear.contentTintColor = Palette.faint
@@ -540,7 +583,15 @@ final class PickerView: NSView {
         scroll.hasVerticalScroller = true
         scroll.scrollerStyle = .overlay
         scroll.automaticallyAdjustsContentInsets = false
-        resultsArea.addSubview(scroll)
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(visibleRowsChanged(_:)),
+            name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+        // The split is sized manually. Keep the empty message inside the
+        // list so its constraints never use the scroll view's initial frame.
+        resultsArea.addSubview(listArea)
+        listArea.addSubview(scroll)
+        empty.translatesAutoresizingMaskIntoConstraints = false
+        listArea.addSubview(empty)
         resultsArea.addSubview(preview)
         preview.isHidden = true
         preview.onCancel = { [weak self] in self?.table.onCancel?() }
@@ -601,7 +652,7 @@ final class PickerView: NSView {
             shortcuts.trailingAnchor.constraint(equalTo: previewButton.leadingAnchor, constant: -12), shortcuts.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -15),
             previewButton.trailingAnchor.constraint(equalTo: actions.leadingAnchor, constant: -6), previewButton.centerYAnchor.constraint(equalTo: shortcuts.centerYAnchor), previewButton.widthAnchor.constraint(equalToConstant: 92), previewButton.heightAnchor.constraint(equalToConstant: 28),
             actions.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -17), actions.centerYAnchor.constraint(equalTo: shortcuts.centerYAnchor), actions.widthAnchor.constraint(equalToConstant: 90), actions.heightAnchor.constraint(equalToConstant: 28),
-            empty.centerXAnchor.constraint(equalTo: scroll.centerXAnchor), empty.centerYAnchor.constraint(equalTo: scroll.centerYAnchor), empty.widthAnchor.constraint(lessThanOrEqualTo: scroll.widthAnchor, constant: -64)
+            empty.centerXAnchor.constraint(equalTo: listArea.centerXAnchor), empty.centerYAnchor.constraint(equalTo: listArea.centerYAnchor), empty.widthAnchor.constraint(lessThanOrEqualTo: listArea.widthAnchor, constant: -64)
         ])
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         count.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -624,11 +675,16 @@ final class PickerView: NSView {
     override func layout() {
         super.layout()
         let frames = PickerGeometry.contentFrames(in: resultsArea.bounds, preview: previewVisible)
-        scroll.frame = frames.list
+        let previousSize = scroll.contentSize
+        listArea.frame = frames.list
+        scroll.frame = listArea.bounds
         preview.frame = frames.preview
         if table.frame.width != scroll.contentSize.width {
             table.setFrameSize(NSSize(width: scroll.contentSize.width, height: table.frame.height))
         }
+        // The first results can arrive before AppKit has sized the clip view.
+        // Resizing it in place does not always post a scroll notification.
+        if scroll.contentSize != previousSize { onVisibleRowsChanged?() }
     }
 
     func setPreviewVisible(_ visible: Bool) {
@@ -651,6 +707,11 @@ final class PickerView: NSView {
     }
 
     private func updateSearchContext() {
+        let help = directoryBar.isHidden
+            ? "Start with r: for remote targets, l: for local targets, or h:NAME for one host. Press Tab for results, then use Left and Right to move through the tree."
+            : "Press Tab for results. Press Command and Right Arrow to browse the selected folder."
+        search.setAccessibilityHelp(help)
+        search.toolTip = help
         let prompt: String
         if let dashboardRoute {
             prompt = dashboardRoute + " · Search targets…"
@@ -667,9 +728,39 @@ final class PickerView: NSView {
         updateShortcutHints(resultsFocused: window?.firstResponder === table)
     }
 
+    @objc private func visibleRowsChanged(_ notification: Notification) {
+        onVisibleRowsChanged?()
+    }
+
+    func applyShortcut(to cell: PickerCell, row: Int) {
+        cell.setRowShortcut(rowShortcuts[row].map { (shortcutModifier == .option ? "⌥" : "⌃") + String($0) })
+    }
+
+    private func refreshShortcut(at row: Int) {
+        guard row >= 0, row < table.numberOfRows,
+              let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? PickerCell else { return }
+        applyShortcut(to: cell, row: row)
+    }
+
+    func setSelectionHint(kind: String?, swapping: Bool = false) {
+        selectionKind = kind
+        self.swapping = swapping
+        updateShortcutHints(resultsFocused: window?.firstResponder === table)
+    }
+
     private func updateShortcutHints(resultsFocused: Bool) {
-        let hint = resultsFocused && scopes.first?.chosen == true ? "←→ Tree     ↩ Switch" : "↑↓ Navigate     ↩ Switch"
-        shortcuts.stringValue = directoryBar.isHidden && dashboardRoute == nil ? hint : ""
+        let hint: String
+        if !directoryBar.isHidden || selectionKind == nil {
+            hint = ""
+        } else if selectionKind == "create" {
+            hint = "↩ Create"
+        } else {
+            let navigation = resultsFocused && scopes.first?.chosen == true && selectionKind != "directory"
+                ? "←→ Tree" : "↑↓ Navigate"
+            let action = swapping ? "Swap" : selectionKind == "directory" ? "Open project" : "Switch"
+            hint = navigation + "     ↩ " + action
+        }
+        if shortcuts.stringValue != hint { shortcuts.stringValue = hint }
     }
 
     func showPreview(title: String, detail: String, text: String, loading: Bool = false) {

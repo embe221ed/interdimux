@@ -70,6 +70,59 @@ impl SearchField {
     }
 }
 
+// Keep the typed query intact for the UI. Only the part after a leading host
+// selector goes to the matcher, independent of the selected search field.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostFilter<'a> {
+    Any,
+    Local,
+    Remote(&'a str), // A bare r: or h: accepts every remote label.
+}
+
+impl<'a> HostFilter<'a> {
+    fn parse(query: &'a str, scope: &str) -> (Self, &'a str) {
+        let literal = (Self::Any, query);
+        if scope == "directory" {
+            return literal;
+        }
+        let start = query.trim_start();
+        let Some(prefix @ ("l:" | "r:" | "h:")) = start.get(..2) else {
+            return literal;
+        };
+        let rest = &start[2..];
+        // A drive path such as r:\src is a normal search.
+        if rest.starts_with(['/', '\\']) {
+            return literal;
+        }
+        match prefix {
+            "l:" => (Self::Local, rest.trim_start()),
+            "r:" => (Self::Remote(""), rest.trim_start()),
+            _ => {
+                let (name, query) = match rest.chars().next() {
+                    Some(quote @ ('"' | '\'')) => {
+                        let quoted = &rest[1..];
+                        quoted.split_once(quote).unwrap_or((quoted, ""))
+                    }
+                    _ => rest.split_once(char::is_whitespace).unwrap_or((rest, "")),
+                };
+                (Self::Remote(name), query.trim_start())
+            }
+        }
+    }
+
+    fn matches(self, row: &Candidate) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Local => row.remote_session.is_none(),
+            Self::Remote(name) => row.remote_session.as_ref().is_some_and(|session| {
+                name.is_empty() || session.host.eq_ignore_ascii_case(name)
+                    || (!name.is_ascii() && session.host.chars().flat_map(char::to_lowercase)
+                        .eq(name.chars().flat_map(char::to_lowercase)))
+            }),
+        }
+    }
+}
+
 const MAX_ROWS: usize = 100;
 const MAX_REQUEST: usize = 64 * 1024;
 const MAX_QUERY: usize = 4096;
@@ -92,7 +145,7 @@ if not result then error(err, 0) end
 return result, identity
 "#;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Candidate {
     id: String,
     parent_id: Option<String>,
@@ -608,18 +661,18 @@ impl Picker {
                 .set_native_lookup(self.include_remote && request["native_lookup"] == true);
             self.local_host_id = host_id;
             self.refresh_remote_catalog(false);
-            let mut rows = snapshot_rows_timed(&snapshot, &mut self.open_timing_ms);
-            rows.extend(self.remote_rows());
+            let rows = snapshot_rows_timed(&snapshot, &mut self.open_timing_ms);
+            let remote = self.remote_rows();
             let projects_started = Instant::now();
-            let mut recent =
-                directories::candidates(crate::projects::cached_directories(&snapshot));
-            for row in &mut recent {
-                row.main_recent = true;
-            }
-            rows.extend(recent);
+            // Fold a completed inventory into this opening's index. A worker
+            // still in flight will be picked up by update_lazy_projects().
+            self.lazy_projects.poll();
+            let inventory = self.lazy_projects.paths.as_deref().unwrap_or_default();
+            let recent = crate::projects::cached_directories_with_inventory(&snapshot, inventory);
             self.open_timing_ms["projects"] = json!(millis(projects_started));
             let index_started = Instant::now();
-            self.replace(rows)?;
+            self.replace_open(rows, remote, recent)?;
+            self.projects_indexed = self.lazy_projects.paths.is_some();
             self.open_timing_ms["index"] = json!(millis(index_started));
             self.preferred_session_id = previous_session(&snapshot);
             self.snapshot = Some(snapshot);
@@ -878,59 +931,64 @@ impl Picker {
     fn results(&mut self, id: u64, started: Instant) -> Result<Value, String> {
         self.update_lazy_projects()?;
         self.pending_create = None;
+        let (host, query) = HostFilter::parse(&self.query, &self.scope);
+        let remote_only = matches!(host, HostFilter::Remote(_));
         // Scope-only changes and repeated queries reuse the completed match.
         // Plain ASCII fuzzy input can narrow prior results. Syntax can change
         // earlier atoms (foo$ -> foo$b, or a trailing escape), so byte-prefix
         // growth alone cannot justify excluding previous nonmatches.
-        if self.query != self.matcher_query || self.search_field != self.matcher_field {
-            if self.search_field != self.matcher_field {
-                self.matcher.pattern.reparse(
-                    self.matcher_field.column(),
-                    "",
-                    CaseMatching::Smart,
-                    Normalization::Smart,
-                    false,
+        if query != self.matcher_query || self.search_field != self.matcher_field {
+            let append = self.search_field == self.matcher_field
+                && query.starts_with(&self.matcher_query)
+                && query.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/' | b':')
+                });
+            // A filtered query may leave one index unticked. Let each pattern
+            // remember independently whether its next tick needs a full rescore.
+            for matcher in std::iter::once(&mut self.matcher).chain(self.remote_matcher.as_mut()) {
+                if self.search_field != self.matcher_field {
+                    matcher.pattern.reparse(
+                        self.matcher_field.column(), "", CaseMatching::Smart, Normalization::Smart, false,
+                    );
+                }
+                matcher.pattern.reparse(
+                    self.search_field.column(), query, CaseMatching::Smart, Normalization::Smart, append,
                 );
             }
-            self.matcher.pattern.reparse(
-                self.search_field.column(),
-                &self.query,
-                CaseMatching::Smart,
-                Normalization::Smart,
-                self.search_field == self.matcher_field
-                    && self.query.starts_with(&self.matcher_query)
-                    && self.query.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric()
-                            || matches!(byte, b'-' | b'_' | b'.' | b'/' | b':')
-                    }),
-            );
-            if let Some(remote) = self.remote_matcher.as_mut() {
-                remote.pattern.clone_from(&self.matcher.pattern);
-            }
-            self.matcher_query.clone_from(&self.query);
+            query.clone_into(&mut self.matcher_query);
             self.matcher_field = self.search_field;
         }
         let empty_query = self.matcher.pattern.is_empty();
         let in_scope = |row: &Candidate| {
-            row.in_scope(&self.scope)
+            host.matches(row) && row.in_scope(&self.scope)
                 && (self.action_filter.is_empty() || row.operations.contains(&self.action_filter.as_str()))
         };
         let (ranked, total) = if empty_query {
             // The catalog already defines the blank picker's order. First paint
             // doesn't need to wake the fuzzy workers or wait for their snapshots.
+            // Browsed children and explicit deep results are not suggestions,
+            // even when a path is also present in recent history.
+            let browsing = self.scope == "directory"
+                && (self.directories.base.is_some() || self.directories.deep);
             let mut suggestions = crate::projects::suggestion_limit();
             let visible: Vec<_> = self.rows.iter().enumerate().filter_map(|(i, row)| {
-                if row.main_recent {
+                if !in_scope(row) { return None; }
+                if !browsing && row.main_recent {
                     if suggestions == 0 { return None; }
                     suggestions -= 1;
                 }
-                in_scope(row).then_some(i)
+                Some(i)
             }).collect();
             let total = visible.len();
             (visible, total)
         } else {
             let deadline = Instant::now() + Duration::from_secs(5);
-            for matcher in std::iter::once(&mut self.matcher).chain(self.remote_matcher.as_mut()) {
+            let (mut first, mut second) = match host {
+                HostFilter::Any => (Some(&mut self.matcher), self.remote_matcher.as_mut()),
+                HostFilter::Local => (Some(&mut self.matcher), None),
+                HostFilter::Remote(_) => (self.remote_matcher.as_mut(), None),
+            };
+            for matcher in first.iter_mut().chain(second.iter_mut()) {
                 while matcher.tick(5).running {
                     if Instant::now() > deadline {
                         return Err("Matching timed out; shorten the query".into());
@@ -938,11 +996,11 @@ impl Picker {
                 }
             }
             let total = self.rows.iter().filter(|row| in_scope(row)).count();
-            let ranked = index::rank_matches(
-                &self.matcher, self.remote_matcher.as_ref(), &self.rows, &mut self.ranking_matcher,
+            let ranked = first.map_or_else(Vec::new, |matcher| index::rank_matches(
+                matcher, second.as_deref(), &self.rows, &mut self.ranking_matcher,
                 self.scope == "all" && matches!(self.search_field, SearchField::All | SearchField::Name),
                 self.search_field.column(), in_scope,
-            );
+            ));
             (ranked, total)
         };
         let mut ranks = vec![usize::MAX; self.rows.len()];
@@ -952,11 +1010,11 @@ impl Picker {
         let matched = ranked.len();
         // Only a typed miss asks the frontend to start optional enrichment.
         // Opening and cached hits never spawn zoxide, probe paths, or scan roots.
-        let project_miss = self.fixture.is_none() && self.snapshot.is_some()
+        let project_miss = !remote_only && self.fixture.is_none() && self.snapshot.is_some()
             && matched == 0 && !empty_query && self.scope == "all"
             && self.action_filter.is_empty()
             && matches!(self.search_field, SearchField::All | SearchField::Name | SearchField::Path)
-            && creation_label(&self.query).is_some()
+            && creation_label(query).is_some()
             && crate::env_text("INTERDIMUX_USE_ZOXIDE") != "off"
             && crate::env_text("INTERDIMUX_SHOW_DIRS") != "off";
         let projects_needed = project_miss && self.lazy_projects.paths.is_none()
@@ -971,7 +1029,7 @@ impl Picker {
         };
         let mut included = vec![false; self.rows.len()];
         let mut remaining = MAX_ROWS;
-        let session_scope = empty_query
+        let session_scope = empty_query && host == HostFilter::Any
             && matches!(self.scope.as_str(), "all" | "session")
             && self.action_filter.is_empty();
         let (visited_session, previous_pending) = if session_scope { self.previous_visit() } else { (None, false) };
@@ -1059,7 +1117,7 @@ impl Picker {
             rows.push(self.rows[index].value(context_only));
             stack.extend(siblings(&self.hierarchy.children[index]));
         }
-        if matched == 0
+        if matched == 0 && host == HostFilter::Any
             && !projects_needed && !projects_loading
             && self.allow_create
             && self.scope == "all"
@@ -1093,6 +1151,7 @@ impl Picker {
             "matched":matched,"shown_matches":shown_matches,"preferred_id":preferred_id,
             "attention_count":self.attention_count,
             "query":self.query,"scope":self.scope,"search_field":self.search_field.label(),
+            "local_only":host == HostFilter::Local,
             "action_filter":self.action_filter,
             "directories_base":self.directories.base,"directories_loaded":self.directories.loaded,
             "directories_deep":self.directories.deep,
@@ -2523,6 +2582,94 @@ mod tests {
                 assert_eq!(renamed["rows"][0]["id"], "remote:h:s");
                 assert_eq!(renamed["rows"][0]["stale"], true);
             }
+        }
+    }
+
+    #[test]
+    fn mac_picker_host_filters_preserve_the_query_and_scope_matches_before_ranking() {
+        let fixture = Fixture::new(json!([
+            {"id":"local","kind":"session","title":"Needle"},
+            {"id":"project","kind":"directory","title":"r:project","path":"/r:project"}
+        ]));
+        let mut picker = fixture.picker();
+        picker.open(&json!({})).unwrap();
+        let mut rows = Vec::new();
+        for (host, id) in [("Build Mac", "a"), ("Build", "b"), ("Łódź", "c")] {
+            let session = remote::RemoteSession {
+                info: remote::RemoteSessionInfo {
+                    host: host.into(), host_id: id.into(), session_id: "s".into(),
+                    label: "Needle".into(), tunnel: None,
+                },
+                windows: vec![remote::RemoteWindow {
+                    window_id: "w".into(), label: "Editor".into(), active: true,
+                    panes: vec![remote::RemotePane {
+                        block_id: "b".into(), title: "Build log".into(), label: "Shell".into(),
+                        cwd: "/src/demo".into(), focused: true, is_terminal: true, runtime: None,
+                    }],
+                }],
+                stale: false, layout_stale: false,
+            };
+            append_remote_rows(&mut rows, &session, None);
+        }
+        picker.replace_remote_rows(rows).unwrap();
+        picker.include_remote = true;
+        let mut context = empty_context();
+        context.session_id = "local".into();
+        picker.context = Some(context);
+        picker.observe_visit("", SessionVisit::Row("remote:b:s".into()));
+        picker.observe_visit("", SessionVisit::Row("local".into()));
+        let remote = ["remote:a:s", "remote:b:s", "remote:c:s"];
+        for (text, expected) in [
+            ("r:", &remote[..]), ("h:", &remote[..]), ("l:", &["local"][..]),
+            ("h:BUILD", &["remote:b:s"][..]), ("h:łÓDŹ", &["remote:c:s"][..]),
+            ("h:\"build mac\" needle", &["remote:a:s"][..]), ("h:'Build Mac'", &["remote:a:s"][..]),
+            ("r:absent", &[][..]), ("l: n", &["local"][..]), ("r:ne", &remote[..]),
+            ("l:nee", &["local"][..]), ("r: needle", &remote[..]),
+        ] {
+            let result = query(&mut picker, text, "session");
+            let mut ids = result_ids(&result);
+            ids.sort_unstable();
+            assert_eq!(ids, expected, "{text}");
+            assert_eq!(result["query"], text);
+            assert_eq!(result["local_only"], text.starts_with("l:"));
+            assert!(result["previous_session_id"].is_null());
+        }
+        let pane = picker.request(&json!({"id":3,"type":"query","query":"h:\"Build Mac\" demo",
+                                           "search_field":"path","scope":"pane"}));
+        assert_eq!(pane["query"], "h:\"Build Mac\" demo");
+        assert_eq!(pane["total"], 1);
+        assert_eq!(pane["matched"], 1);
+        assert_eq!(result_ids(&pane), ["remote:a:s", "remote:a:s:w:b"]);
+        assert_eq!(pane["rows"][0]["context_only"], true);
+        assert_eq!(pane["preferred_id"], "remote:a:s:w:b");
+        assert_eq!(query(&mut picker, "r:Needle", "pane")["matched"], 0, "path field stays active");
+        assert_eq!(result_ids(&query(&mut picker, "r:project", "directory")), ["project"]);
+        assert_eq!(query(&mut picker, "r:project", "all")["matched"], 0);
+    }
+
+    #[test]
+    fn mac_picker_host_filters_never_create_or_start_remote_project_lookups() {
+        let mut picker = Picker::new(None, empty_context());
+        picker.opened = true;
+        let created = query(&mut picker, "new project", "all");
+        assert_eq!(created["can_create"], true);
+        for text in ["l: new", "r:", "h:", "h:\"Build", "h:unknown", "r: new"] {
+            let result = query(&mut picker, text, "all");
+            assert_eq!(result["can_create"], false, "{text}");
+            assert!(picker.pending_create.is_none());
+            assert!(result_ids(&result).is_empty());
+        }
+        picker.snapshot = Some(Snapshot::default());
+        for text in ["r: nohit", "h:unknown nohit"] {
+            let result = picker.request(&json!({"id":3,"type":"load_projects","query":text}));
+            assert_eq!(result["projects_needed"], false);
+            assert_eq!(result["projects_loading"], false);
+            assert!(picker.lazy_projects.worker.is_none());
+        }
+        for text in ["http://host", "main:1", "log h:build", "'r:literal", "r:/src", "l:\\src", "🍎:dev"] {
+            let (host, plain) = HostFilter::parse(text, "all");
+            assert!(host == HostFilter::Any);
+            assert_eq!(plain, text);
         }
     }
 

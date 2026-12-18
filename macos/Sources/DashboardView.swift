@@ -384,7 +384,10 @@ final class DashboardView: NSView {
         let modifiers = event.pickerModifiers
         let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
         if modifiers.contains(.command) || modifiers.contains(.option) { super.keyDown(with: event); return }
-        if modifiers == .control && (key == "n" || key == "p") { moveSelection(key == "n" ? 1 : -1); return }
+        if modifiers == .control, let direction = PickerNavigation.controlMovement(key) {
+            moveSelection(direction)
+            return
+        }
         guard modifiers.isEmpty || modifiers == .shift else { super.keyDown(with: event); return }
         switch event.keyCode {
         case 53: onCancel?()

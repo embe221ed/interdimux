@@ -294,6 +294,28 @@ fn await_project_loading(helper: &mut Helper, id: &mut u64, query: &str) -> Valu
 }
 
 #[test]
+fn browsing_a_folder_does_not_hide_recent_children_past_the_suggestion_limit() {
+    let (mut helper, paths) = Helper::new();
+    let opened = helper.exchange(open_request(1));
+    let suggestions = directory_rows(&opened);
+    assert_eq!(suggestions.len(), 15);
+    helper.exchange(json!({"id":2,"type":"directories","base_id":suggestions[0]["id"]}));
+    let parent = helper.exchange(json!({"id":3,"type":"directories","parent":true}));
+    let deeper = helper.exchange(json!({"id":4,"type":"directories","deep":true}));
+    for result in [&parent, &deeper] {
+        let rows = directory_rows(result);
+        for path in &paths {
+            assert!(rows.iter().any(|row| row["path"] == path.to_str().unwrap()),
+                    "Missing child {path:?} in {result}");
+        }
+    }
+    let all = helper.exchange(project_query(5, "query", ""));
+    assert_eq!(directory_rows(&all).len(), 15);
+    let recents = helper.exchange(json!({"id":6,"type":"directories","cached":true,"reset":true}));
+    assert_eq!(directory_rows(&recents).len(), 15);
+}
+
+#[test]
 fn native_zoxide_search_loads_the_full_inventory_only_after_a_cached_miss() {
     let (mut helper, _) = Helper::with_zoxide("success");
     let opened = helper.exchange(open_request(1));
@@ -403,6 +425,25 @@ fn native_zoxide_search_loads_the_full_inventory_only_after_a_cached_miss() {
         fs::read_to_string(helper.root.join("calls")).unwrap(),
         "snapshot\nsnapshot\n"
     );
+
+    // History and the live session can change while the inventory stays
+    // cached. Promote an overlapping entry without duplicating it or keeping
+    // the old session association. No directory probes are needed.
+    let history = helper.root.join("data/interdimux/recent_dirs");
+    let previous = fs::read_to_string(&history).unwrap();
+    fs::write(&history, format!("{}/\n{previous}", low_path.display())).unwrap();
+    let snapshot = helper.root.join("snapshot.json");
+    let mut workspace: Value = serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
+    workspace["session_paths"] = json!({"session:origin":low_path});
+    fs::write(&snapshot, workspace.to_string()).unwrap();
+    let promoted = helper.exchange(open_request(id + 1));
+    let first = directory_rows(&promoted)[0];
+    assert_eq!(first["id"], low_id);
+    assert_eq!(first["current"], true);
+    let unique = helper.exchange(project_query(id + 2, "query", "^zoxide-project-39$"));
+    assert_eq!(directory_rows(&unique).len(), 1);
+    assert_eq!(unique["dashboard"]["projects"], 65);
+    assert_eq!(helper.zoxide_calls(), 1);
 }
 
 #[test]

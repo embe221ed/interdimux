@@ -75,7 +75,7 @@ struct PickerGeometryTests {
             for depth in 0...2 {
                 let row = PickerGeometry.rowFrames(width: width, depth: depth)
                 let bounds = NSRect(x: 0, y: 0, width: width, height: 38)
-                for rect in [row.symbol, row.title, row.path, row.kind, row.current] {
+                for rect in [row.symbol, row.title, row.path, row.kind, row.current, row.shortcut] {
                     try check(contains(bounds, rect), "Row field exceeds viewport at \(width), depth \(depth): \(rect)")
                 }
                 try check(row.path.width <= 340, "Path column exceeds its maximum")
@@ -85,6 +85,8 @@ struct PickerGeometryTests {
                     try check(row.title.maxX <= row.path.minX, "Title overlaps the path")
                     try check(row.path.maxX < row.current.minX && row.current.maxX < row.kind.minX,
                               "Path, current marker and type columns overlap")
+                    try check(row.kind.maxX < row.shortcut.minX && row.shortcut.width == 24,
+                              "Shortcut keycaps must fit beside the result type")
                 }
             }
         }
@@ -100,8 +102,8 @@ struct PickerGeometryTests {
         for width: CGFloat in [392, 440, 680, 1080] {
             let root = PickerGeometry.rowFrames(width: width, depth: 0)
             let pane = PickerGeometry.rowFrames(width: width, depth: 2)
-            try check(root.path == pane.path && root.kind == pane.kind,
-                      "Tree rows should retain aligned path and type columns at \(width) pt")
+            try check(root.path == pane.path && root.kind == pane.kind && root.shortcut == pane.shortcut,
+                      "Tree rows should retain aligned path, type and shortcut columns at \(width) pt")
         }
         print("Picker geometry checks passed: screen margins, preview split, bounded columns, tree identity space")
     }

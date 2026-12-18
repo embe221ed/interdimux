@@ -74,6 +74,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     private var projectSearchGeneration: UInt64 = 0
     private var projectSearchVisible = false
     private var remotePending = false
+    private var localOnly = false
     private var nativeCatalogOrigin: Int?
     private var nativeCatalogToken: UInt64?
     private var nativeCatalogReply: Int?
@@ -115,8 +116,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     var isRexApplication: (NSRunningApplication) -> Bool = PickerApplication.isRex
     private let remoteEmptyHint = "Checking remote hosts…"
     private let noMatchingHint = "Try another query or choose All fields."
-    private let createHint = "↵ create session · keep typing to search"
-    private let remoteCreateHint = "↵ create session · checking remote hosts…"
+    private let createHint = "Keep typing to search"
+    private let remoteCreateHint = "Checking remote hosts…"
     private var menuChoice: String?
     private var swapSource: PickerItem?
     private var loading = false
@@ -263,6 +264,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         content.table.delegate = self
         content.table.target = self
         content.table.doubleAction = #selector(acceptClickedRow)
+        content.onVisibleRowsChanged = { [weak self] in self?.updateRowShortcuts() }
         content.table.onAccept = { [weak self] in self?.accept() }
         content.table.onCancel = { [weak self] in self?.dismiss() }
         content.table.onNavigate = { [weak self] delta in self?.move(delta) }
@@ -492,6 +494,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         hasOpened = true
         queryDeferred = false
         dashboardVisible = showDashboard
+        content.shortcutModifier = settings.optionRowShortcuts() ? .option : .control
         dashboardOrigin = false
         targetRoute = nil
         deferredDashboardAction = nil
@@ -571,6 +574,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             }
         }
         openingRefresh = true
+        updateSelectionHint()
+        updateRowShortcuts()
         content.count.stringValue = items.isEmpty ? "" : "\(openingTotal) \(openingTotal == 1 ? "place" : "places")"
         content.empty.isHidden = !items.isEmpty
         content.emptyTitle.stringValue = "Loading your workspace"
@@ -977,6 +982,9 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         }
         applyingResults = false
         displayedSearch = search
+        localOnly = message["local_only"] as? Bool == true
+        updateSelectionHint()
+        updateRowShortcuts()
         let matched = (message["matched"] as? NSNumber)?.intValue ?? items.count
         let total = (message["total"] as? NSNumber)?.intValue ?? items.count
         let shown = (message["shown_matches"] as? NSNumber)?.intValue ?? items.count
@@ -1007,7 +1015,9 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         }
         var count = resultQuery.isEmpty ? "\(matched) \(resultNoun)\(matched == 1 ? "" : "s")" : "\(matched) of \(total)"
         var status = matched > shown ? "Top \(shown) matches · keep typing to narrow" : "⌘R Refresh"
-        if scope == "directory" { status = "↵ open session · ⌘→ browse folder · ⌃F search deeper" }
+        if scope == "directory" {
+            status = items.isEmpty ? "⌘O Open folder · ⌃F Deep search" : "↵ open session · ⌘→ browse folder · ⌃F search deeper"
+        }
         let checkingRemote = remotePending && showsRemoteRows && resultAction.isEmpty && swapSource == nil
         if items.contains(where: { $0.kind == "create" }) {
             count = "New session"
@@ -1032,7 +1042,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         content.empty.isHidden = !items.isEmpty
         if items.isEmpty {
             content.emptyTitle.stringValue = scope == "attention" && attention == 0 ? "No agents need attention" : "No matching \(resultNoun)s"
-            content.emptyDetail.stringValue = scope == "attention" ? "Only agents waiting for your approval or input appear here. ⌘R refreshes their status." : scope == "directory" ? "Try Search deeper, browse another folder, or open a folder with ⌘O." : checkingRemote ? remoteEmptyHint : noMatchingHint
+            content.emptyDetail.stringValue = scope == "attention" ? "Only agents waiting for your approval or input appear here. ⌘R refreshes their status." : scope == "directory" ? "Try Deep search or open another folder with ⌘O." : checkingRemote ? remoteEmptyHint : noMatchingHint
         }
         trace.rowsApplied(reply: id, changed: rowsChanged)
         let preparedAt = ProcessInfo.processInfo.systemUptime
@@ -1109,7 +1119,9 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         }
     }
 
-    private var showsRemoteRows: Bool { scope == "all" || scope == "session" || scope == "window" || scope == "pane" }
+    private var showsRemoteRows: Bool {
+        !localOnly && (scope == "all" || scope == "session" || scope == "window" || scope == "pane")
+    }
 
     private var canUpdateRemoteSessions: Bool {
         // Only poll while the ordinary result is actionable. The remote round
@@ -1251,7 +1263,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         guard needed || searching,
               projectSearchVisible, !dashboardVisible, !loading,
               activation == nil, actionRequest == nil, dashboardRequest == nil,
-              swapSource == nil, targetRoute == nil,
+              swapSource == nil, targetRoute?.operation == nil,
               search.scope == "all", search.actionFilter.isEmpty,
               ["all", "name", "path"].contains(search.field),
               !search.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -1267,7 +1279,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             guard let self, self.projectSearchGeneration == generation,
                   self.projectSearchVisible, !self.dashboardVisible, !self.loading,
                   self.activation == nil, self.actionRequest == nil, self.dashboardRequest == nil,
-                  !self.presentingDialog, self.swapSource == nil, self.targetRoute == nil,
+                  !self.presentingDialog, self.swapSource == nil, self.targetRoute?.operation == nil,
                   self.pending == requestID, self.displayedRequest == requestID else { return }
             let current = PickerSearchIdentity(query: self.content.search.stringValue, scope: self.scope, field: self.searchField,
                 actionFilter: self.targetRoute?.operation ?? "", directoryBase: self.scope == "directory" ? self.directoryBase : nil,
@@ -1435,7 +1447,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     @objc func browseRecent() { loadDirectories(["reset": true], clearQuery: true) }
-    @objc func browseParent() { if directoryBase != nil { loadDirectories(["parent": true], clearQuery: true) } }
+    private var canBrowseParent: Bool { directoryBase != nil && directoryBase != "/" }
+    @objc func browseParent() { if canBrowseParent { loadDirectories(["parent": true], clearQuery: true) } }
     @objc func searchDeeper() { loadDirectories(["deep": true]) }
 
     func browseSelectedDirectory() {
@@ -1472,12 +1485,60 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         return items[row]
     }
 
+    private func updateSelectionHint() {
+        let row = content.table.selectedRow
+        let kind = items.indices.contains(row) && !items[row].contextOnly ? items[row].kind : nil
+        // Management routes explain their own Enter action in the status text.
+        content.setSelectionHint(kind: targetRoute?.operation == nil ? kind : nil, swapping: swapSource != nil)
+    }
+
+    private func updateRowShortcuts() {
+        guard !applyingResults else { return }
+        let table = content.table
+        let viewport = table.visibleRect
+        let visible = table.rows(in: viewport)
+        guard !dashboardVisible, swapSource == nil, targetRoute?.operation == nil,
+              visible.length > 0, visible.location < items.count else {
+            content.rowShortcuts = [:]
+            return
+        }
+        let end = min(NSMaxRange(visible), items.count)
+        content.rowShortcuts = PickerNavigation.shortcuts(in: visible.location..<end) { row in
+            let item = self.items[row]
+            guard !item.contextOnly, item.kind != "create" else { return false }
+            let frame = table.rect(ofRow: row)
+            return frame.minY >= viewport.minY && frame.maxY <= viewport.maxY
+        }
+    }
+
+    /// Use the same row map as the painted badges. Never dispatch an earlier
+    /// query's target or turn a digit into a create, swap or editing action.
+    private func jumpToRow(_ row: Int) {
+        guard actionRequest == nil, activation == nil, dashboardRequest == nil,
+              !applyingResults, swapSource == nil, targetRoute?.operation == nil,
+              items.indices.contains(row), !items[row].contextOnly, items[row].kind != "create" else { return }
+        if loading {
+            guard openingRefresh, targetRoute == nil, content.search.stringValue.isEmpty,
+                  scope == "all", searchField == "all" else { return }
+        } else {
+            guard displayedRequest == pending, displayedSearch == activeSearch else { return }
+        }
+        recordSelection(row)
+        content.table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        accept()
+    }
+
     func shortcut(_ event: NSEvent) -> Bool {
         if dashboardVisible { return false }
         guard !presentingDialog,
               (content.search.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return false }
         let modifiers = event.pickerModifiers
         let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        if modifiers == content.shortcutModifier, let digit = Int(key),
+           let row = content.rowShortcuts.first(where: { $0.value == digit })?.key {
+            if !event.isARepeat { jumpToRow(row) }
+            return true
+        }
         if modifiers == [.command, .shift], key == "n" { performAction("create-session"); return true }
         if modifiers == .command, event.keyCode == 51 { performAction("close"); return true }
         if modifiers == .command {
@@ -1485,8 +1546,12 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             if event.keyCode == 123, scope == "directory" { browseParent(); return true }
         }
         if modifiers == .control {
-            if key == "n" { move(1); return true }
-            if key == "p" { move(-1); return true }
+            let editing = key == "k" && !content.search.stringValue.isEmpty
+                && panel.firstResponder !== content.table && !settings.controlKAlwaysMoves()
+            if let direction = PickerNavigation.controlMovement(key, editingQuery: editing) {
+                move(direction)
+                return true
+            }
             let actions = ["e": "rename", "x": "close", "z": "zoom", "s": "swap", "t": "send", "o": "project", "/": "preview"]
             if let operation = actions[key] { performAction(operation); return true }
             if key == "g" { showActions(); return true }
@@ -1558,7 +1623,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             add("Recent projects", "directories", "6", enabled: !loading)
             if scope == "directory" {
                 add("Browse selected folder", "browse-directory", enabled: selected?.kind == "directory")
-                add("Parent folder", "parent-directory", enabled: directoryBase != nil && !loading)
+                add("Parent folder", "parent-directory", enabled: canBrowseParent && !loading)
                 add("Search deeper", "deep-directories", "f", .control, enabled: !loading)
             }
             add("Find or create session…", "create-session", "n", [.command, .shift], enabled: !loading)
@@ -1699,7 +1764,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         content.searchField.isEnabled = !busy
         content.previewButton.isEnabled = !busy
         content.directoryHome.isEnabled = !busy
-        content.directoryUp.isEnabled = !busy && directoryBase != nil
+        content.directoryUp.isEnabled = !busy && canBrowseParent
         content.directoryDeep.isEnabled = !busy
         for button in content.scopes { button.isEnabled = !busy }
         if !busy && panel != nil && panel.isVisible && !presentingDialog {
@@ -2094,6 +2159,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             replayBlockedID = nil
         }
         recordSelection(row)
+        if !applyingResults { updateSelectionHint() }
         updatePreviewSelection()
     }
 
@@ -2130,6 +2196,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             cells[row] = cell
         }
         cell.configure(items[row], tree: tree[row], separatesGroup: row > 0 && tree[row].depth == 0)
+        content.applyShortcut(to: cell, row: row)
         return cell
     }
 

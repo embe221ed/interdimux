@@ -46,8 +46,8 @@ def bundle(macos, parser, build_missing):
 def main():
     macos = Path(sys.argv[1])
     parser = argparse.ArgumentParser(description="Open the experimental native Interdimux picker on this Mac.")
-    for name in ("client", "session"):
-        parser.add_argument("--" + name, default=os.environ.get("REX_" + name.upper()))
+    parser.add_argument("--client", default=os.environ.get("REX_CLIENT"))
+    parser.add_argument("--session")
     parser.add_argument("--window")
     parser.add_argument("--block")
     parser.add_argument("--dashboard", action="store_true", help="open the native dashboard instead of the picker")
@@ -56,12 +56,16 @@ def main():
     args = parser.parse_args(sys.argv[2:])
     # A window and pane from the invoking terminal are a pair in its session.
     # Switching either explicitly can move the origin to a different tab.
-    if args.session == os.environ.get("REX_SESSION"):
+    requested_session, requested_window, requested_block = args.session, args.window, args.block
+    inherited_session = os.environ.get("REX_SESSION")
+    if args.session is None:
+        args.session = inherited_session
+    if args.session == inherited_session:
         inherited_window, inherited_block = os.environ.get("REX_WINDOW"), os.environ.get("REX_BLOCK")
-        if args.window is None and (args.block is None or args.block == inherited_block):
-            args.window = inherited_window
         if args.block is None and (args.window is None or args.window == inherited_window):
             args.block = inherited_block
+        if not args.block and args.window is None:
+            args.window = inherited_window
     if sys.platform != "darwin":
         parser.error("the native picker requires macOS 13 or later")
     if args.check_build:
@@ -86,19 +90,33 @@ def main():
     command = [rex, "--autostart=false", "--color=never", "--timeout=5s"]
     local_env = {k: v for k, v in os.environ.items()
                  if k not in ("REX_SERVER", "REX_SESSION", "REX_WINDOW", "REX_BLOCK", "REX_CLIENT")}
-    if inherited_server or (args.session and args.block and not args.window):
+    # Current Rex terminals export only REX_BLOCK. Older terminals can keep
+    # stale session/window IDs when a tab moves, but the pane ID moves with it.
+    resolve_origin = args.block and not (requested_session and requested_window and requested_block)
+    if inherited_server or resolve_origin:
         # Local Rex panes export their socket too. Ask the default server
         # where it is rather than connecting to an inherited custom socket.
         location_env = local_env.copy()
-        if args.session and args.block and not args.window:
-            location_env.update(REX_SESSION=args.session, REX_BLOCK=args.block)
+        if resolve_origin:
+            location_env["REX_BLOCK"] = args.block
+            if args.session:
+                location_env["REX_SESSION"] = args.session
         location = json.loads(subprocess.check_output(command + ["whoami", "--json"],
                                                       text=True, timeout=10, env=location_env))
         if inherited_server and inherited_server != location.get("endpoint"):
             parser.error("custom REX_SERVER launch is unsupported; use the local default Rex server")
-        if (not args.window and args.session and args.block
-                and args.session == location.get("session_id") and args.block == location.get("block_id")):
-            args.window = location.get("window_id")
+        if resolve_origin:
+            session, window = location.get("session_id"), location.get("window_id")
+            if (location.get("block_id") == args.block and session and window
+                    and (not requested_session or requested_session == session)
+                    and (not requested_window or requested_window == window)):
+                args.session, args.window = session, window
+            elif requested_block:
+                parser.error("cannot locate the requested pane in the specified Rex context")
+            else:
+                # A closed or detached inherited pane cannot establish an
+                # origin. Keep only the IDs the caller explicitly requested.
+                args.session, args.window, args.block = requested_session, requested_window, None
     listed = json.loads(subprocess.check_output(command + ["api", "call", "client.list", '{"kinds":["app"]}'],
                                                 text=True, timeout=10, env=local_env))
     clients = []

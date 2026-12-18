@@ -1458,23 +1458,23 @@ mod tests {
     /// check alone (tests/mac_picker.rs) would make it one-shot.
     #[test]
     fn the_janitor_replaces_an_old_spare() {
-        // Headroom: the new spare must still be younger than max_age when
-        // the collection below reaches it, even on a loaded host.
-        let max_age = Duration::from_millis(2000);
+        // A slow Python startup must not exhaust the replacement's lifetime.
+        // Age only the first spare, leaving the janitor a real interval to
+        // wait so the lower bound below still catches premature replacement.
+        let max_age = Duration::from_secs(30);
         let stub = Stub::new(Policy { max_age, ..Policy::default() });
-        // Pid and spawn time are read together from the slot, on the
-        // helper's own clock. The stub's log is no guide: on a loaded host
-        // its Python can start more slowly than max_age, so by the time it
-        // logs, the janitor may already have replaced that child.
+        stub.start_ready_child();
+        let (old, old_born) = {
+            let mut state = lock(&stub.local.inner.state);
+            let Slot::Child(child) = &mut state.slot else { panic!("no initial spare") };
+            child.born = monotonic_ns().saturating_sub(nanos(max_age - Duration::from_millis(500)));
+            (child.line.pid(), child.born)
+        };
+        stub.local.inner.unpark_janitor();
         let slot = || match &lock(&stub.local.inner.state).slot {
             Slot::Child(child) => Some((child.line.pid(), child.born)),
             _ => None,
         };
-        let (result, connection) = stub.local.collect_native(&context(), oneshot);
-        assert!(result.is_ok());
-        assert_eq!(connection.fallback, Some("first_open"));
-        stub.local.after_reply();
-        let (old, old_born) = slot().expect("after_reply started no spare");
         let deadline = Instant::now() + Duration::from_secs(10);
         let (next, next_born) = loop {
             match slot() {
@@ -1503,7 +1503,9 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(slot().map(|(pid, _)| pid), Some(next), "replaced again before the collection");
-        let (_, connection) = stub.local.collect_native(&context(), || panic!("served one-shot"));
+        let (result, connection) = stub.local.collect_native(&context(), oneshot);
+        assert_eq!(connection.fallback, None);
+        assert!(result.is_ok());
         assert_eq!((connection.kind, connection.uses), ("spare", Some(1)));
         assert_eq!(served_pids(&stub), [next]);
     }

@@ -1,6 +1,26 @@
 import Foundation
 
 enum PickerNavigation {
+    static func controlMovement(_ key: String, editingQuery: Bool = false) -> Int? {
+        switch key {
+        case "j", "n": return 1
+        case "p": return -1
+        case "k" where !editingQuery: return -1
+        default: return nil
+        }
+    }
+
+    /// Only number rows fully in view. A clipped ancestor or a sliver of a
+    /// scrolled-off row must not take the first shortcut.
+    static func shortcuts(in visible: Range<Int>, isSelectable: (Int) -> Bool) -> [Int: Int] {
+        var result: [Int: Int] = [:]
+        for row in visible where isSelectable(row) {
+            result[row] = result.count + 1
+            if result.count == 9 { break }
+        }
+        return result
+    }
+
     /// A bounded walk also handles an empty list or a list containing only
     /// contextual ancestors. Missing selection starts at the appropriate end.
     static func nextIndex(current: Int, count: Int, direction: Int,
