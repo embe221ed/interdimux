@@ -192,11 +192,12 @@ return function(request, context, preview_view)
     else call("session.destroy", { session_id = target.session_id }) end
     return {}
   elseif operation == "zoom" then
-    local p = pane(target)
+    local p, _, _, window = pane(target)
     select(p)
     local zoom = options.zoom
     if zoom == nil and context.hosted then
-      zoom = not (p.session_id == context.session_id and p.block_id == context.origin_zoomed_block_id)
+      zoom = not (p.block_id == window.tiled_zoomed_block_id or p.block_id == window.zoomed_block_id
+        or (p.session_id == context.session_id and p.block_id == context.origin_zoomed_block_id))
     end
     call("session.zoom_block", { session_id = p.session_id, block_id = p.block_id, zoom = zoom })
     return { target = p }

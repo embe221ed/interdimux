@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) const SNAPSHOT_SCRIPT: &str = include_str!("rex_snapshot.lua");
 pub(crate) const HISTORY_SCRIPT: &str = include_str!("rex_history.lua");
-const ACTIVATE_SCRIPT: &str = include_str!("rex_activate.lua");
+pub(crate) const ACTIVATE_SCRIPT: &str = include_str!("rex_activate.lua");
 const OPERATIONS_SCRIPT: &str = include_str!("../../integrations/rex_operations.lua");
 const PREVIEW_CALL: &str = r#"local attached, err = rex.call("session.attach", {session_id=request.target.session_id})
 if not attached then error(err, 0) end
@@ -298,9 +298,14 @@ pub(crate) fn activate(context: &RexContext, target: &Target) -> Result<(), Stri
         );
     }
     args["history_origin_session"] = json!(context.session_id);
-    let session_id = args["session_id"].as_str().unwrap();
-    run_script(context, &activation_script(), Some(session_id), &args)?;
-    Ok(())
+    activate_once(context, &args).map(drop)
+}
+
+pub(crate) fn activate_once(context: &RexContext, args: &Value) -> Result<Vec<u8>, String> {
+    // Checked picker jumps attach inside Lua. A deleted session must produce
+    // an explicit pre-dispatch failure, not a CLI-level lost acknowledgement.
+    let session_id = if args["check_client"] == true { None } else { args["session_id"].as_str() };
+    run_script(context, &activation_script(), session_id, args)
 }
 
 pub(crate) fn restore(context: &RexContext) -> Result<(), String> {
@@ -324,7 +329,7 @@ pub(crate) fn report_error(context: &RexContext, message: &str) -> Result<(), St
 }
 
 fn activation_script() -> String {
-    format!("local activate = (function()\n{ACTIVATE_SCRIPT}\nend)()\nlocal result=activate(rex.args)\nif not rex.args.restore then\nlocal history=(function()\n{HISTORY_SCRIPT}\nend)()\nhistory.remember(rex.args.session_id,nil,rex.args.history_origin_session)\nend\nreturn result\n")
+    format!("local activate = (function()\n{ACTIVATE_SCRIPT}\nend)()\nlocal result=activate(rex.args)\nif not rex.args.restore and (not result or result.selected) then\nlocal history=(function()\n{HISTORY_SCRIPT}\nend)()\nhistory.remember(rex.args.session_id,nil,rex.args.history_origin_session)\nend\nreturn result\n")
 }
 
 fn write_result(path: &Path, result: &Value) -> Result<(), String> {
@@ -367,13 +372,16 @@ fn restoration_args(context: &RexContext) -> Result<Value, String> {
         },
     )?;
     args["restore"] = json!(true);
+    if let Some(id) = &context.picker_block_id {
+        args["picker_block_id"] = json!(id);
+    }
     if let Some(id) = &context.origin_zoomed_block_id {
         args["origin_zoomed_block_id"] = json!(id);
     }
     Ok(args)
 }
 
-fn activation_args(context: &RexContext, target: &Target) -> Result<Value, String> {
+pub(crate) fn activation_args(context: &RexContext, target: &Target) -> Result<Value, String> {
     match target {
         Target::Rex {
             session_id,
@@ -967,6 +975,7 @@ fn normalize_snapshot(data: &Value, context: &RexContext) -> Result<Snapshot, St
                 pane_count: blocks.len(),
                 pid: 0,
                 zoomed: window["zoomed_block_id"].as_str().is_some()
+                    || window["tiled_zoomed_block_id"].as_str().is_some()
                     || (session_id == context.session_id
                         && context.origin_zoomed_block_id.as_deref().is_some_and(|id| {
                             blocks
@@ -1248,6 +1257,19 @@ mod tests {
             result.windows[1].zoomed,
             "Saved zoom follows its pane to the new window"
         );
+    }
+
+    #[test]
+    fn tiled_zoom_is_visible_under_a_focused_float_without_legacy_saved_zoom() {
+        let mut ctx = context();
+        ctx.origin_zoomed_block_id = None;
+        let mut data = json!({"version":1,"sessions":[{"session_id":"session:a"}],
+            "views":{"session:a":{"windows":[{"window_id":"window:a","tiled_zoomed_block_id":"block:origin",
+                "focused_block_id":"block:float","layers":[{"blocks":[{"block_id":"block:origin"}]},
+                {"blocks":[{"block_id":"block:float"}]}]}]}}});
+        assert!(normalize_snapshot(&data, &ctx).unwrap().windows[0].zoomed);
+        data["views"]["session:a"]["windows"][0]["tiled_zoomed_block_id"] = Value::Null;
+        assert!(!normalize_snapshot(&data, &ctx).unwrap().windows[0].zoomed);
     }
 
     #[test]

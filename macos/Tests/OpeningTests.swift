@@ -352,6 +352,7 @@ struct OpeningTests {
         try remoteAutomation()
         try keyboardShortcuts()
         try quickNavigation()
+        try rapidReturn()
         try treeKeyboardFocus()
         try visibleResultMetadata()
         try dashboardHandoffs()
@@ -940,7 +941,7 @@ struct OpeningTests {
                   "A failed prewarm showed an error")
         failed.handle(pressed)
         try check(failed.items.isEmpty && failed.content.table.numberOfRows == 0 && failed.loading && !failed.content.empty.isHidden
-                  && failed.content.emptyTitle.stringValue == "Loading your workspace" && failed.backend.stops == 0
+                  && failed.content.emptyTitle.stringValue == "Opening workspace…" && failed.backend.stops == 0
                   && opens(failed).count == 2, "After a failed prewarm the next open must behave as a first open")
         failed.receive(results(failed.pending))
         trace = records(failed, 2)
@@ -2057,6 +2058,94 @@ struct OpeningTests {
                   "Caps Lock must leave Command-2 scope navigation available")
     }
 
+    private static func rapidReturn() throws {
+        let picker = PickerApplication()
+        picker.setupPanel()
+        picker.panel.isReleasedWhenClosed = false
+        defer { picker.panel.close() }
+        let view = picker.content
+        let context = ["client_id": "client:rapid", "session_id": "session:home"]
+        func edit(_ text: String) {
+            view.search.stringValue = text
+            picker.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: view.search))
+        }
+        func results(_ query: String, kind: String = "window", id: Int? = nil, stale: Bool = false, matched: Int = 1) {
+            let rows: [[String: Any]] = [
+                ["id": "session:parent", "title": "Session", "kind": "session", "context_only": true, "host": "Build Mac"],
+                ["id": "chosen", "title": "Latest", "kind": kind, "parent_id": "session:parent", "stale": stale, "host": "Build Mac"]
+            ]
+            picker.receive(["id": id ?? picker.pending, "type": "results", "query": query,
+                            "scope": picker.scope, "rows": rows, "preferred_id": "chosen", "remote_hosts": ["Build Mac"],
+                            "shown_matches": 1, "matched": matched])
+        }
+        func activations() -> [String] {
+            picker.backend.requests.compactMap { $0.type == "activate" ? $0.fields["target_id"] as? String : nil }
+        }
+        picker.open(context: context)
+        results("")
+        picker.open(context: context)
+        try check(picker.openingFrameHadRows, "Expected cached opening")
+        edit("latest")
+        picker.accept()
+        results("")
+        try check(activations().isEmpty && picker.backend.requests.last?.fields["query"] as? String == "latest",
+                  "Return must wait for results of the text typed during opening")
+        results("latest")
+        try check(activations() == ["chosen"], "Fast Return should switch once to the fresh preferred tab")
+        picker.receive(["id": picker.activation!, "type": "activated"])
+
+        picker.open(context: context)
+        results("")
+        edit("test")
+        let older = picker.pending
+        edit("tests")
+        picker.accept()
+        results("test", id: older)
+        try check(activations().count == 1, "An older result cannot consume a queued Return")
+        results("tests")
+        try check(activations() == ["chosen", "chosen"], "The latest pending search must honor Return")
+        picker.receive(["id": picker.activation!, "type": "activated"])
+
+        for reason in ["edit", "scope", "field", "focus", "navigation", "expired", "create", "directory", "stale", "swap", "action"] {
+            picker.open(context: context)
+            edit("test")
+            if reason == "swap" { picker.swapSource = picker.items.last }
+            if reason == "action" { picker.targetRoute = .rename }
+            picker.accept()
+            if ["action", "swap"].contains(reason) {
+                try check(picker.pendingReturn == nil, "A management Return cannot be deferred")
+            }
+            picker.swapSource = nil
+            picker.targetRoute = nil
+            switch reason {
+            case "edit": edit("edited")
+            case "scope": picker.changeScope(view.scopes[2])
+            case "field": picker.changeSearchField()
+            case "navigation": picker.move(1)
+            case "focus": picker.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: picker.panel))
+            case "expired": picker.pendingReturn = .init(request: picker.pending, search: picker.activeSearch, deadline: 0)
+            default: break
+            }
+            results("")
+            results(view.search.stringValue, kind: ["create", "directory"].contains(reason) ? reason : "window",
+                    stale: reason == "stale")
+            try check(activations().count == 2 && picker.pendingReturn == nil, "Unexpected deferred activation after \(reason)")
+        }
+        picker.open(context: context)
+        results("")
+        edit("r: cargo")
+        results("r: cargo", matched: 120)
+        try check(view.status.stringValue == "Build Mac   ›   Session   ›   Latest" && view.count.stringValue == "1 of 120 matches",
+                  "Truncating results lost the host, parent or result count")
+        view.hostButtons.last?.performClick(nil)
+        try check(view.search.stringValue == "h:\"Build Mac\" cargo" && view.hostButtons.last?.chosen == true,
+                  "Clicking a named host must replace the prefix while keeping the search")
+        view.hostButtons[0].performClick(nil)
+        try check(view.search.stringValue == "cargo" && picker.backend.requests.last?.fields["query"] as? String == "cargo",
+                  "All hosts should remove just the host selector")
+        print("Rapid Return and host selectors passed")
+    }
+
     private static func quickNavigation() throws {
         let picker = PickerApplication()
         picker.setupPanel()
@@ -2083,6 +2172,29 @@ struct OpeningTests {
         }
         picker.open(context: origin)
         results(rows)
+        func cycle(_ backwards: Bool) -> Bool {
+            let flags: NSEvent.ModifierFlags = backwards ? [.shift, .control] : .control
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                windowNumber: picker.panel.windowNumber, context: nil, characters: "\t",
+                charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48)!
+            return picker.panel.performKeyEquivalent(with: event)
+        }
+        let mixed: [[String: Any]] = [
+            ["id": "root", "kind": "session"], ["id": "tab", "kind": "window"],
+            ["id": "pane", "kind": "pane"], ["id": "cached", "kind": "window", "host": "lab", "stale": true],
+            ["id": "context", "kind": "window", "context_only": true],
+            ["id": "remote", "kind": "window", "host": "build"], ["id": "project", "kind": "directory"]
+        ]
+        picker.query()
+        results(mixed)
+        let beforeCycle = picker.backend.requests.count
+        try check(cycle(false) && table.selectedRow == 1 && cycle(false) && table.selectedRow == 5
+                  && cycle(false) && table.selectedRow == 1 && cycle(true) && table.selectedRow == 5
+                  && picker.backend.requests.count == beforeCycle,
+                  "Control-Tab should wrap through live local and remote tabs without issuing queries")
+        picker.query()
+        try check(cycle(false) && table.selectedRow == 5, "Tab cycling should never navigate old results")
+        results(rows)
         try check(view.rowShortcuts.count == 9 && badge(0) == "⌃1" && badge(1) == nil && badge(2) == "⌃2",
                   "Badges must skip contextual parents and number the first nine choices")
         try check(key("j") && table.selectedRow == 2 && key("k") && table.selectedRow == 0,
@@ -2105,6 +2217,9 @@ struct OpeningTests {
                              replacementRange: NSRange(location: NSNotFound, length: 0))
         try check(editor.hasMarkedText() && !key("j") && !key("k") && !key("1"),
                   "IME composition owns navigation and digit input")
+        picker.query()
+        picker.accept()
+        try check(picker.pendingReturn == nil && picker.activation == nil, "IME composition owns Return")
         editor.unmarkText()
         view.search.stringValue = "tab"
         picker.query()

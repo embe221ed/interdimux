@@ -19,6 +19,7 @@ Never contacts a server. Control files live in $IMUX_TEST_ROOT:
   oneshot      exists: print the capability marker, like a legacy CLI
   exit_empty   exists: the server reports exit_empty
   no_app       exists: client.list has no app client
+  local_tab    exists: include a tab with two panes for activation tests
   two_apps     exists: client.list has two local macOS app clients
   call_stall   seconds a `call` sleeps before replying
   call_error   exists: a `call` returns this in-band error text
@@ -97,10 +98,14 @@ def clients():
 
 
 def snapshot():
+    windows = []
+    if os.path.exists(path("local_tab")):
+        windows.append({"window_id": "window:tab", "label": "Editor", "layers": [
+            {"blocks": [{"block_id": "block:left"}, {"block_id": "block:right"}]}]})
     return {"version": 1, "host_id": "local", "local_host_id": "local",
             "instance_id": text("instance", "instance:1"),
             "sessions": [{"session_id": "session:local", "label": "Local workspace"}],
-            "views": {"session:local": {"windows": []}}}
+            "views": {"session:local": {"windows": windows}}}
 
 
 def resident():
@@ -154,6 +159,12 @@ def resident():
             if request["op"] == "collect_native":
                 reply["clients"] = clients()
             reply["snapshot"] = snapshot()
+        elif request["op"] == "activate":
+            assert request["last"]
+            if os.path.exists(path("call_not_run")):
+                reply["not_run"] = "instance_changed"
+            else:
+                reply["selected"] = True
         elif request["op"] == "call":
             stall = text("call_stall")
             if stall:
@@ -196,6 +207,15 @@ def main():
         source = sys.stdin.read()
         if "return {clients=clients,snapshot=" in source:
             emit({"clients": clients(), "snapshot": snapshot()})
+        elif "client.perform" in source:
+            args = json.loads(argv[argv.index("--args") + 1])
+            assert args["check_client"] and "--session" not in argv
+            if os.path.exists(path("no_app")):
+                emit({"failure": "client disconnected", "outcome": "none"})
+            elif text("mode") == "eof":
+                return 0
+            else:
+                emit({"selected": True})
         else:
             emit(snapshot())
         return 0

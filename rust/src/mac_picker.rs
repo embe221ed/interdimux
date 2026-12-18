@@ -486,6 +486,8 @@ struct Picker {
     directories: directories::Browser,
     matcher: Nucleo<usize>,
     remote_matcher: Option<Nucleo<usize>>,
+    // Independent of the selected host, search text, scope and row limit.
+    remote_hosts: Vec<String>,
     local_len: usize,
     directory_count: usize,
     ranking_matcher: nucleo::Matcher,
@@ -548,8 +550,9 @@ impl Picker {
             hierarchy: Hierarchy::default(),
             attention_count: 0,
             directories: directories::Browser::default(),
-            matcher: Nucleo::new(Config::DEFAULT, Arc::new(|| {}), Some(2), 4),
+            matcher: index::matcher(4),
             remote_matcher: None,
+            remote_hosts: Vec::new(),
             local_len: 0,
             directory_count: 0,
             ranking_matcher: nucleo::Matcher::new(Config::DEFAULT),
@@ -963,6 +966,26 @@ impl Picker {
             host.matches(row) && row.in_scope(&self.scope)
                 && (self.action_filter.is_empty() || row.operations.contains(&self.action_filter.as_str()))
         };
+        // The traversal lists have separate contiguous runs of local targets,
+        // remote targets and standalone projects. Host-specific searches can
+        // skip the other run, including when counting and ranking ancestors.
+        let tree = &self.hierarchy;
+        let (live, projects) = tree.preorder.split_at(self.rows.len() - self.directory_count);
+        let local = self.local_len - self.directory_count;
+        let live = match host {
+            _ if self.scope == "directory" => &[][..],
+            HostFilter::Any => live,
+            HostFilter::Local => &live[..local],
+            HostFilter::Remote(_) => &live[local..],
+        };
+        let projects = if !remote_only && matches!(self.scope.as_str(), "all" | "directory") {
+            projects
+        } else {
+            &[]
+        };
+        let live_roots = &tree.roots[..tree.roots.len() - self.directory_count];
+        let roots = if projects.is_empty() { live_roots } else { &tree.roots };
+        let eligible = |&i: &usize| in_scope(&self.rows[i]);
         let (ranked, total) = if empty_query {
             // The catalog already defines the blank picker's order. First paint
             // doesn't need to wake the fuzzy workers or wait for their snapshots.
@@ -970,15 +993,21 @@ impl Picker {
             // even when a path is also present in recent history.
             let browsing = self.scope == "directory"
                 && (self.directories.base.is_some() || self.directories.deep);
+            let mut visible: Vec<_> = live.iter().copied().filter(eligible).collect();
             let mut suggestions = crate::projects::suggestion_limit();
-            let visible: Vec<_> = self.rows.iter().enumerate().filter_map(|(i, row)| {
-                if !in_scope(row) { return None; }
-                if !browsing && row.main_recent {
-                    if suggestions == 0 { return None; }
+            let entries = projects.iter().copied().filter(eligible);
+            if self.scope == "all" {
+                // Every eligible project is a recent. Stop at the cap even if
+                // an earlier search loaded thousands more from zoxide.
+                visible.extend(entries.take(suggestions));
+            } else {
+                visible.extend(entries.filter(|&i| {
+                    if browsing || !self.rows[i].main_recent { return true; }
+                    if suggestions == 0 { return false; }
                     suggestions -= 1;
-                }
-                Some(i)
-            }).collect();
+                    true
+                }));
+            }
             let total = visible.len();
             (visible, total)
         } else {
@@ -988,6 +1017,11 @@ impl Picker {
                 HostFilter::Local => (Some(&mut self.matcher), None),
                 HostFilter::Remote(_) => (self.remote_matcher.as_mut(), None),
             };
+            // Both indexes have their own workers. Start the remote one before
+            // waiting on the local one, then collect both completed snapshots.
+            if let Some(remote) = &mut second {
+                remote.tick(0);
+            }
             for matcher in first.iter_mut().chain(second.iter_mut()) {
                 while matcher.tick(5).running {
                     if Instant::now() > deadline {
@@ -995,10 +1029,17 @@ impl Picker {
                     }
                 }
             }
-            let total = self.rows.iter().filter(|row| in_scope(row)).count();
+            let total = if self.scope == "all" && self.action_filter.is_empty()
+                && !matches!(host, HostFilter::Remote(label) if !label.is_empty())
+            {
+                live.len() + projects.iter().filter(|&&i| self.rows[i].main_recent).count()
+            } else {
+                live.iter().chain(projects).copied().filter(eligible).count()
+            };
             let ranked = first.map_or_else(Vec::new, |matcher| index::rank_matches(
                 matcher, second.as_deref(), &self.rows, &mut self.ranking_matcher,
-                self.scope == "all" && matches!(self.search_field, SearchField::All | SearchField::Name),
+                !projects.is_empty() && self.scope == "all"
+                    && matches!(self.search_field, SearchField::All | SearchField::Name),
                 self.search_field.column(), in_scope,
             ));
             (ranked, total)
@@ -1020,13 +1061,6 @@ impl Picker {
         let projects_needed = project_miss && self.lazy_projects.paths.is_none()
             && self.lazy_projects.receiver.is_none();
         let projects_loading = project_miss && self.lazy_projects.receiver.is_some();
-        // An empty query preserves catalog sessions and original tab/pane order,
-        // even when the source lists all tabs before listing any panes.
-        let order = if empty_query {
-            &self.hierarchy.preorder
-        } else {
-            &ranked
-        };
         let mut included = vec![false; self.rows.len()];
         let mut remaining = MAX_ROWS;
         let session_scope = empty_query && host == HostFilter::Any
@@ -1048,7 +1082,7 @@ impl Picker {
             && self.remote_matcher.is_some()
         {
             // Leave room for session names even in a workspace with many panes.
-            for &index in self.hierarchy.roots.iter().filter(|&&index| {
+            for &index in live_roots.iter().filter(|&&index| {
                 self.rows[index].kind == "session" && ranks[index] != usize::MAX
                     && Some(index) != preferred_session
             }).take(remaining) {
@@ -1057,10 +1091,7 @@ impl Picker {
             }
         }
         let mut chain = Vec::with_capacity(3);
-        for &index in order {
-            if ranks[index] == usize::MAX {
-                continue;
-            }
+        for &index in &ranked {
             chain.clear();
             let mut next = Some(index);
             while let Some(index) = next {
@@ -1081,7 +1112,7 @@ impl Picker {
             }
         }
         let mut preferred_id = preferred_session
-            .or_else(|| order
+            .or_else(|| ranked
                 .iter()
                 .copied()
                 .find(|&index| included[index] && ranks[index] != usize::MAX))
@@ -1090,7 +1121,7 @@ impl Picker {
         // siblings keeps response work bounded while preserving contiguous trees.
         let best = (!empty_query).then(|| {
             let mut best = ranks.clone();
-            for &index in self.hierarchy.preorder.iter().rev() {
+            for &index in live.iter().rev() {
                 if let Some(parent) = self.hierarchy.parents[index] {
                     best[parent] = best[parent].min(best[index]);
                 }
@@ -1106,7 +1137,7 @@ impl Picker {
             indices.reverse();
             indices
         };
-        let mut stack = siblings(&self.hierarchy.roots);
+        let mut stack = siblings(roots);
         let mut rows = Vec::with_capacity(MAX_ROWS - remaining);
         let mut shown_matches = 0;
         while let Some(index) = stack.pop() {
@@ -1162,6 +1193,9 @@ impl Picker {
         // Move the assembled row objects into the envelope without copying their fields.
         response["rows"] = Value::Array(rows);
         response["dashboard"] = dashboard;
+        if !self.remote_hosts.is_empty() {
+            response["remote_hosts"] = json!(self.remote_hosts);
+        }
         if let Some(index) = visited_session {
             response["previous_session_id"] = json!(self.rows[index].id);
         }
@@ -1675,7 +1709,14 @@ impl Picker {
                         self.native_lookup.then_some(&self.local));
                     return self.finish_remote_activation(id, target_id, session_row, activation);
                 } else {
-                    rex::activate(context, target)?;
+                    if let Err(failure) = self.local.activate(context, target) {
+                        use crate::rex_local::JumpError;
+                        let (outcome, message) = match failure {
+                            JumpError::NotRun(message) => ("none", message),
+                            JumpError::Unknown(message) => ("unknown", message),
+                        };
+                        return Ok(json!({"id":id, "type":"error", "outcome":outcome, "message":message}));
+                    }
                     session_id.clone()
                 };
                 let client = context.client_id.clone();
@@ -1761,9 +1802,15 @@ fn choose_client(clients: &Value, requested: &str) -> Result<String, String> {
 }
 
 fn clean(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
+    text.replace(char::is_control, " ")
+}
+
+// Snapshot rows already own their strings. In the common case of printable
+// text, keep the same allocation through indexing and result rendering.
+fn clean_in_place(text: &mut String) {
+    if text.contains(char::is_control) {
+        *text = clean(text);
+    }
 }
 
 fn display_path(path: &str) -> String {
@@ -2015,6 +2062,18 @@ fn previous_session(snapshot: &Snapshot) -> Option<String> {
     previous.map(|session| session.key.clone())
 }
 
+fn row_context(parts: &[&str]) -> String {
+    const SEPARATOR: &str = " · ";
+    let mut text = String::with_capacity(parts.iter().map(|part| part.len() + SEPARATOR.len()).sum());
+    for part in parts.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !text.is_empty() {
+            text.push_str(SEPARATOR);
+        }
+        text.push_str(part);
+    }
+    text
+}
+
 fn snapshot_rows_timed(snapshot: &Snapshot, timing: &mut Value) -> Vec<Candidate> {
     let agents_started = Instant::now();
     let agents: HashMap<_, _> = crate::native_agents::collect(snapshot, &[])
@@ -2023,35 +2082,32 @@ fn snapshot_rows_timed(snapshot: &Snapshot, timing: &mut Value) -> Vec<Candidate
         .collect();
     timing["agents"] = json!(millis(agents_started));
     let rows_started = Instant::now();
-    let sessions: HashMap<_, _> = snapshot
-        .sessions
-        .iter()
-        .map(|s| (s.key.as_str(), s))
+    // Session history affects initial selection only. Keep catalog order so
+    // cached lists do not move when the origin or its previous session changes.
+    let sessions: HashMap<_, _> = snapshot.sessions.iter().enumerate()
+        .map(|(i, s)| (s.key.as_str(), (i, s.name.as_str())))
         .collect();
     let windows: HashMap<_, _> = snapshot
         .windows
         .iter()
         .map(|w| (w.key.as_str(), w))
         .collect();
-    // Session history affects initial selection only. Keep catalog order so
-    // cached lists do not move when the origin or its previous session changes.
-    let ranks: HashMap<_, _> = snapshot.sessions
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.key.as_str(), i))
-        .collect();
     let mut rows =
         Vec::with_capacity(snapshot.sessions.len() + snapshot.windows.len() + snapshot.panes.len());
-    for session in &snapshot.sessions {
+    for (rank, session) in snapshot.sessions.iter().enumerate() {
         rows.push((
-            ranks[session.key.as_str()],
+            rank,
             Candidate {
                 id: session.key.clone(),
                 parent_id: None,
                 kind: "session".into(),
                 title: session.name.clone(),
                 name: session.name.clone(),
-                subtitle: format!("{} tabs", session.window_count),
+                subtitle: if session.window_count == "1" {
+                    "1 tab".into()
+                } else {
+                    format!("{} tabs", session.window_count)
+                },
                 detail: String::new(),
                 path: session.path.clone(),
                 current: snapshot.current.session_key == session.key,
@@ -2070,20 +2126,18 @@ fn snapshot_rows_timed(snapshot: &Snapshot, timing: &mut Value) -> Vec<Candidate
         ));
     }
     for window in &snapshot.windows {
-        let session = sessions
+        let (rank, session) = sessions
             .get(window.session_key.as_str())
-            .map_or("", |s| s.name.as_str());
+            .copied().unwrap_or((usize::MAX, ""));
         rows.push((
-            *ranks
-                .get(window.session_key.as_str())
-                .unwrap_or(&usize::MAX),
+            rank,
             Candidate {
                 id: window.key.clone(),
                 parent_id: Some(window.session_key.clone()),
                 kind: "window".into(),
                 title: window.name.clone(),
                 name: window.name.clone(),
-                subtitle: format!("{session} · {}", window.cmd),
+                subtitle: row_context(&[session, &window.cmd]),
                 detail: String::new(),
                 path: window.path.clone(),
                 current: snapshot.current.window_key == window.key,
@@ -2102,9 +2156,9 @@ fn snapshot_rows_timed(snapshot: &Snapshot, timing: &mut Value) -> Vec<Candidate
         ));
     }
     for pane in &snapshot.panes {
-        let session = sessions
+        let (rank, session) = sessions
             .get(pane.session_key.as_str())
-            .map_or("", |s| s.name.as_str());
+            .copied().unwrap_or((usize::MAX, ""));
         let window = windows
             .get(pane.window_key.as_str())
             .map_or("", |w| w.name.as_str());
@@ -2122,14 +2176,14 @@ fn snapshot_rows_timed(snapshot: &Snapshot, timing: &mut Value) -> Vec<Candidate
         };
         let agent = agents.get(&pane.key);
         rows.push((
-            *ranks.get(pane.session_key.as_str()).unwrap_or(&usize::MAX),
+            rank,
             Candidate {
                 id: pane.key.clone(),
                 parent_id: Some(pane.window_key.clone()),
                 kind: "pane".into(),
                 title: title.clone(),
                 name: pane.name.clone(),
-                subtitle: format!("{session} · {window} · {command}"),
+                subtitle: row_context(&[session, window, command]),
                 detail: command.to_owned(),
                 path: pane.path.clone(),
                 current: snapshot.current.pane_key == pane.key,
@@ -2161,12 +2215,12 @@ fn snapshot_rows_timed(snapshot: &Snapshot, timing: &mut Value) -> Vec<Candidate
     let rows = rows
         .into_iter()
         .map(|(_, mut row)| {
-            row.title = clean(&row.title);
-            row.subtitle = clean(&row.subtitle);
-            row.detail = clean(&row.detail);
-            row.search = clean(&row.search);
-            row.name_search = clean(&row.name_search);
-            row.command_search = clean(&row.command_search);
+            clean_in_place(&mut row.title);
+            clean_in_place(&mut row.subtitle);
+            clean_in_place(&mut row.detail);
+            clean_in_place(&mut row.search);
+            clean_in_place(&mut row.name_search);
+            clean_in_place(&mut row.command_search);
             row
         })
         .collect();
@@ -2583,6 +2637,42 @@ mod tests {
                 assert_eq!(renamed["rows"][0]["stale"], true);
             }
         }
+    }
+
+    #[test]
+    fn mac_picker_host_list_survives_filters_and_tracks_renames_and_removals() {
+        let mut picker = Picker::new(None, empty_context());
+        picker.opened = true;
+        let hosts = |names: &[&str]| {
+            let mut rows = Vec::new();
+            for (i, &name) in names.iter().enumerate() {
+                let session = remote::RemoteSession {
+                    info: remote::RemoteSessionInfo {
+                        host: name.into(), host_id: name.into(), session_id: i.to_string(),
+                        label: "Test".into(), tunnel: None,
+                    },
+                    windows: Vec::new(), stale: i == 0, layout_stale: false,
+                };
+                append_remote_rows(&mut rows, &session, None);
+            }
+            rows
+        };
+        let mut labels = vec!["Zulu"; MAX_ROWS + 1];
+        labels.push("Build Mac");
+        picker.replace_remote_rows(hosts(&labels)).unwrap();
+        let all = query(&mut picker, "", "all");
+        assert_eq!(all["rows"].as_array().unwrap().len(), MAX_ROWS);
+        assert_eq!(all["remote_hosts"], json!(["Build Mac", "Zulu"]));
+        for (text, scope) in [("l:", "all"), ("h:Zulu", "window"), ("missing", "session")] {
+            let filtered = query(&mut picker, text, scope);
+            assert_eq!(filtered["matched"], 0);
+            assert_eq!(filtered["remote_hosts"], all["remote_hosts"]);
+        }
+        picker.replace_remote_rows(hosts(&["New name"])).unwrap();
+        let renamed = query(&mut picker, "r:", "all");
+        assert_eq!(renamed["remote_hosts"], json!(["New name"]));
+        picker.replace_remote_rows(vec![]).unwrap();
+        assert!(query(&mut picker, "", "all").get("remote_hosts").is_none());
     }
 
     #[test]
@@ -3781,6 +3871,19 @@ mod tests {
     }
 
     #[test]
+    fn mac_picker_context_skips_missing_fields_and_keeps_printable_text() {
+        let mut text = row_context(&["work", " 東京 λ ", "", "  "]);
+        let original = text.as_ptr();
+        clean_in_place(&mut text);
+        assert_eq!(text, "work · 東京 λ");
+        assert_eq!(text.as_ptr(), original);
+        let mut text = row_context(&["", "東京\nλ", "", "codex\u{0085}run"]);
+        clean_in_place(&mut text);
+        assert_eq!(text, "東京 λ · codex run");
+        assert_eq!(row_context(&["", "", ""]), "");
+    }
+
+    #[test]
     fn mac_picker_real_snapshot_preserves_catalog_then_tab_pane_preorder() {
         let fixture = Fixture::new(json!([]));
         let window = |id: &str, pane: &str| {
@@ -3820,6 +3923,8 @@ mod tests {
         assert_eq!(result["rows"][6]["pane_id"], "block:c");
         assert_eq!(result["rows"][6]["combined"], true);
         assert_eq!(result["rows"][2]["parent_id"], "window:a");
+        assert_eq!(result["rows"][0]["subtitle"], "2 tabs");
+        assert_eq!(result["rows"][5]["subtitle"], "1 tab");
         assert!(result["rows"]
             .as_array()
             .unwrap()

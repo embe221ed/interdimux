@@ -81,16 +81,18 @@ struct RenderFixture {
             content.emptyDetail.stringValue = "Try Deep search or open another folder with ⌘O."
             content.search.stringValue = scenario.empty ? "not-a-real-project" : ""
             content.clear.isHidden = !scenario.empty
-            content.count.stringValue = "\(rows.items.count) \(scenario.projects ? "projects" : "places")"
-            content.status.stringValue = scenario.empty ? "⌘O Open folder · ⌃F Deep search"
-                : scenario.projects ? "↵ open session · ⌘→ browse folder · ⌃F search deeper" : "⌘R Refresh"
+            content.updateHosts(Array(Set(items.compactMap(\.host))).sorted())
+            content.count.stringValue = "\(rows.items.count) \(scenario.projects ? "projects" : "results")"
+
             for (index, scope) in content.scopes.enumerated() { scope.chosen = index == (scenario.projects ? 5 : 0) }
             let attentionCount = items.filter(\.attention).count
-            if attentionCount > 0 { content.scopes[4].title = "Attention \(attentionCount)" }
+            content.scopes[4].waiting = attentionCount
             content.setDirectoryVisible(scenario.projects)
             content.setDirectoryLocation(path: scenario.projects ? "/Users/fixture/projects/company/platform/services/customer-experience" : nil, deep: false)
             content.setPreviewVisible(scenario.preview)
-            let selected = min(2, max(0, rows.items.count - 1))
+            let selected = min(scenario.preview || scenario.projects ? 2 : 9, max(0, rows.items.count - 1))
+            content.status.stringValue = scenario.empty ? "⌘O Open folder"
+                : scenario.projects ? "↩ Open project     ⌘→ Browse folder" : PickerView.location(in: rows.items, row: selected)
             if let item = rows.items.indices.contains(selected) ? rows.items[selected] : nil {
                 content.setSelectionHint(kind: item.kind)
                 let text = scenario.projects ? """

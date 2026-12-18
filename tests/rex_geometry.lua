@@ -82,6 +82,10 @@ view.windows[1].zoomed_block_id = "source"
 hint = geometry.initial(rx, args, bounds)
 assert(hint.columns == 81, "zoomed source already fills the whole viewport")
 view.windows[1].zoomed_block_id = nil
+view.windows[1].tiled_zoomed_block_id = "source"
+hint = geometry.initial(rx, args, bounds)
+assert(hint.columns == 81, "tiled zoom still covers the viewport when a float has focus")
+view.windows[1].tiled_zoomed_block_id = nil
 view.windows[1].layers[1].bounds = { 0, 0, .5, 1 }
 hint = geometry.initial(rx, args, bounds)
 assert(hint.columns == 163, "native node rects are already window-relative")

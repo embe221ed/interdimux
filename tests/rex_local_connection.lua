@@ -9,6 +9,7 @@ local source = table.concat({
   "-- imux-local-connection v1",
   "local function snapshot()", read("rust/src/rex_snapshot.lua"), "end",
   "local history=(function()", read("rust/src/rex_history.lua"), "end)()",
+  "local activate=(function()", read("rust/src/rex_activate.lua"), "end)()",
   read("rust/src/rex_local_connection.lua"),
 }, "\n")
 assert(read("rust/src/rex_local_connection.lua"):sub(1, 27) == "-- imux-local-connection v1",
@@ -41,7 +42,16 @@ local function run(options)
         return { instance_id = server.instance_id, host_id = "host:local", exit_empty = server.exit_empty }
       elseif method == "client.list" then
         assert(params.kinds[1] == "app")
-        return { clients = { { client_id = "client:mac" } } }
+        return { clients = { { client_id = "client:mac", connection_state = options.connection } } }
+      elseif method == "session.attach" then
+        assert(params.session_id == "session:a")
+        return { view = { session_id = options.attached or "session:a",
+          windows = { { window_id = "window:tab", layers = { { blocks = { { block_id = "block:pane" } } } } } } } }
+      elseif method == "client.perform" then
+        assert(params.client_id == "client:mac" and params.action == "session.select")
+        assert(params.args.session_id == "session:a" and params.args.window_id == options.window)
+        if options.perform_error then return nil, options.perform_error end
+        return { performed_by = options.performed_by or params.client_id }
       elseif method == "session.attach_all" then
         seen_args[#seen_args + 1] = { scope = params.event_scope, args = rex.args }
         return { sessions = { { session_id = "session:a", label = "a" } } }
@@ -51,7 +61,19 @@ local function run(options)
       end
       return nil, "no handler for method " .. method
     end,
-    session = { view = function() count("session.view"); return { windows = {} } end },
+    session = {
+      view = function() count("session.view"); return { windows = {} } end,
+      focus_block = function(params)
+        count("session.focus_block")
+        assert(params.session_id == "session:a" and params.block_id == "block:pane")
+        return {}
+      end,
+      focus_window = function(params)
+        count("session.focus_window")
+        assert(params.session_id == "session:a" and params.window_id == "window:tab")
+        return {}
+      end,
+    },
   }
   io = {
     read = function() read_handshake = true; return options.handshake end,
@@ -188,5 +210,47 @@ local failed_last = run({
 })
 assert(#failed_last.written == 2 and failed_last.written[2].seq == 1 and failed_last.written[2].error)
 assert(not read_after_last, "the child read a request after a failed last request")
+
+-- A local jump spends the connection too. Validate IDs against the attachment
+-- once, before focus. Never select a tab when the client or pane disappeared.
+local function jump(options)
+  options.handshake = PID .. " " .. UID
+  options.requests = {
+    function(server)
+      if options.restart then server.instance_id = "instance:changed" end
+      return { seq = 1, op = "activate", last = true, args = {
+        client_id = "client:mac", session_id = "session:a", check_client = true,
+        window_id = options.window, block_id = options.block, history_origin_session = "session:other",
+      } }
+    end,
+    function() error("read another request after a jump") end,
+  }
+  local result = run(options)
+  assert(#result.written == 2 and result.written[2].seq == 1 and not result.calls["session.view"])
+  return result.written[2], result.calls
+end
+for _, target in ipairs({ {}, { window = "window:tab" }, { window = "window:tab", block = "block:pane" } }) do
+  local reply, calls = jump(target)
+  assert(reply.selected and calls["session.attach"] == 1 and calls["client.perform"] == 1, reply.error)
+  assert(calls["session.focus_window"] == (target.window and not target.block and 1 or nil))
+  assert(calls["session.focus_block"] == (target.block and 1 or nil))
+  assert(calls["server.whoami"] == 2, "MRU update must recheck the peer after selection")
+end
+for _, problem in ipairs({
+  { window = "window:gone" }, { window = "window:tab", block = "block:moved" },
+  { attached = "session:other" }, { connection = "lost" }, { restart = true },
+}) do
+  local reply, calls = jump(problem)
+  assert((reply.failure and reply.outcome == "none") or reply.not_run == "instance_changed")
+  assert(not calls["session.focus_window"] and not calls["session.focus_block"] and not calls["client.perform"])
+  assert(calls["server.whoami"] == 1, "failed jumps must not alter history")
+  if problem.connection or problem.restart then assert(not calls["session.attach"]) end
+end
+local refused, calls = jump({ window = "window:tab", perform_error = "app refused" })
+assert(refused.failure == "app refused" and refused.outcome == "unknown"
+  and calls["session.focus_window"] == 1 and calls["client.perform"] == 1)
+assert(calls["server.whoami"] == 1, "failed selections must not alter history")
+local wrong = jump({ performed_by = "client:another" })
+assert(wrong.failure and wrong.outcome == "unknown", "require the exact originating app's acknowledgment")
 
 print("passed: capability marker, local-peer handshake, exit_empty, per-request args, seq echo, state precheck, in-band errors, last collection ends the child")

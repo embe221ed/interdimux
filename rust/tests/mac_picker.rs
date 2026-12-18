@@ -904,13 +904,18 @@ echo '{"identified":true}'
                                           "token":second["token"],"result":{"identified":true}}));
     assert_eq!((&completed["type"], &completed["client_source"]), (&json!("activated"), &json!("inline")), "{completed}");
     assert_eq!(commits(), before + 1);
-    // So does an Enter that needs no lookup: here a local row (this stub cannot switch it).
+    // So does an Enter that needs no lookup, here a local session.
     deny(&mut serve);
     let first = serve.exchange(json!({"type":"activate","target_id":alpha}));
     assert_eq!(first["type"], "identify_remote", "{first}");
     let local = serve.exchange(json!({"type":"query","query":"","scope":"session"}))["rows"].as_array().unwrap().iter()
         .find(|row| row["kind"] == "session" && row["host"].is_null()).map(|row| row["id"].clone()).expect("no local row");
-    assert_ne!(serve.raw(json!({"type":"activate","target_id":local}))["type"], "identify_remote");
+    assert_eq!(shim.spawned("resident"), [resident], "a lookup started another resident child");
+    assert_eq!(serve.exchange(json!({"type":"activate","target_id":local}))["type"], "activated");
+    // The local switch itself spends the spare (session.attach subscribes it).
+    assert_eq!(shim.requests("activate"), 1);
+    let spare = shim.wait_resident(2);
+    shim.wait_ready(spare);
     let before = commits();
     let superseded = serve.raw(json!({"type":"complete_remote_identify","activation_id":first["id"],
                                       "token":first["token"],"result":{"identified":true}}));
@@ -918,7 +923,7 @@ echo '{"identified":true}'
     assert_eq!(commits(), before);
     // Every lookup so far ran with no `rex` process of its own and no picker process.
     assert_eq!(lookup_starts(), (0, 0), "{:?} {:?}", shim.lines("spawns"), shim.lines("picker"));
-    assert_eq!(shim.spawned("resident"), [resident], "a lookup started another resident child");
+    assert_eq!(shim.spawned("resident"), [resident, spare], "a lookup started another resident child");
 
     // A row gone by the second step commits nothing, and the proof is kept.
     deny(&mut serve);
@@ -927,7 +932,7 @@ echo '{"identified":true}'
     shim.set("gone", "");
     // Cmd+R spends the resident child; its spare serves the second step.
     serve.exchange(json!({"type":"refresh"}));
-    shim.wait_ready(shim.wait_resident(2));
+    shim.wait_ready(shim.wait_resident(3));
     until("the tab to leave", &mut || {
         let reply = serve.exchange(json!({"type":"remote_update"}));
         reply["pending"] == false && tab(&mut serve).is_null()
@@ -939,7 +944,7 @@ echo '{"identified":true}'
     assert_eq!(commits(), before);
     shim.clear("gone");
     serve.exchange(json!({"type":"refresh"}));
-    shim.wait_ready(shim.wait_resident(3));
+    shim.wait_ready(shim.wait_resident(4));
     let mut back = Value::Null;
     until("the tab to return", &mut || { serve.exchange(json!({"type":"remote_update"})); back = tab(&mut serve); !back.is_null() });
     let activated = serve.exchange(json!({"type":"activate","target_id":back}));
@@ -2204,6 +2209,65 @@ fn a_prewarm_open_names_the_chosen_client_and_discovers_no_host() {
     shim.settle();
     assert!(shim.spawned("other").is_empty(), "{:?}", shim.lines("spawns"));
     serve.close();
+}
+
+#[cfg(unix)]
+#[test]
+fn local_enter_spends_a_ready_spare_and_never_replays_a_lost_acknowledgment() {
+    let shim = LocalShim::new("activate");
+    shim.set("local_tab", "");
+    let mut serve = Serve::spawn(shim.command());
+    let mut open = local_open();
+    open["context"]["session_id"] = json!("session:origin");
+    serve.exchange(open);
+    for (i, target) in ["session:local", "window:tab", "block:right"].iter().enumerate() {
+        let spare = shim.wait_resident(i + 1);
+        shim.wait_ready(spare);
+        let reply = serve.exchange(json!({"type":"activate","target_id":target}));
+        assert_eq!(reply["type"], "activated");
+        let line = shim.lines("requests").pop().unwrap();
+        let (pid, request) = line.split_once(' ').unwrap();
+        let request: Value = serde_json::from_str(request).unwrap();
+        assert_eq!(pid, spare.to_string());
+        assert_eq!(request["op"], "activate");
+        assert_eq!(request["last"], true);
+        let args = &request["args"];
+        assert_eq!(args["client_id"], "client:mac");
+        assert_eq!(args["check_client"], true);
+        assert_eq!(args["history_origin_session"], "session:origin");
+        assert_eq!(args["session_id"], "session:local");
+        assert_eq!(args["window_id"].as_str(), (i > 0).then_some("window:tab"));
+        assert_eq!(args["block_id"].as_str(), (i > 1).then_some("block:right"));
+    }
+    let activate = json!({"type":"activate","target_id":"window:tab"});
+    shim.wait_ready(shim.wait_resident(4));
+    shim.set("mode", "error");
+    let failed = serve.raw(activate.clone());
+    assert_eq!(failed["type"], "error", "{failed}");
+    shim.wait_ready(shim.wait_resident(5));
+    shim.set("mode", "eof");
+    let lost = serve.raw(activate);
+    assert_eq!(lost["type"], "error", "{lost}");
+    assert_eq!(lost["outcome"], "unknown", "{lost}");
+    assert!(lost["message"].as_str().unwrap().contains("confirm"), "{lost}");
+    assert_eq!(shim.requests("activate"), 5);
+    assert_eq!(shim.spawned("oneshot").len(), 1, "only the cold open may go one-shot");
+    serve.close();
+
+    // The fallback still performs its preflight inside the script, so a
+    // disappeared target is distinguishable from a lost acknowledgement.
+    let mut command = shim.command();
+    command.env("INTERDIMUX_LOCAL_CONNECTION", "off");
+    let mut fallback = Serve::spawn(command);
+    fallback.exchange(local_open());
+    let activate = json!({"type":"activate","target_id":"window:tab"});
+    assert_eq!(fallback.raw(activate.clone())["outcome"], "unknown");
+    shim.clear("mode");
+    shim.set("no_app", "");
+    assert_eq!(fallback.raw(activate.clone())["outcome"], "none");
+    shim.clear("no_app");
+    assert_eq!(fallback.exchange(activate)["type"], "activated");
+    fallback.close();
 }
 
 /// M-813: warm opens and Cmd+R start no `rex` process while the user waits:

@@ -83,6 +83,14 @@ function M.setup(options)
     error("The originating Rex pane no longer exists", 0)
   end
 
+  -- Newer servers retain a tiled zoom under the picker. Only save zoom
+  -- that focus can actually clear (legacy servers or a floating origin).
+  local function saved_zoom(window, block_id)
+    if window.zoomed_block_id == block_id and window.tiled_zoomed_block_id ~= block_id then
+      return block_id
+    end
+  end
+
   -- Standalone imux runs on the selected host so its Rex CLI, agent registry
   -- and session history all belong to that host. The remote shell supplies
   -- PATH and may override the checkout or binary; no Mac paths are executed.
@@ -94,9 +102,10 @@ function M.setup(options)
     ]], "interdimux", root, verb, "--backend", "rex", "--client", ctx.client_id,
       "--session", ctx.session_id, "--window", window.window_id, "--block", ctx.block_id }
     for _, value in ipairs(extra or {}) do command[#command + 1] = value end
-    if window.zoomed_block_id then
+    local zoom = saved_zoom(window, ctx.block_id)
+    if zoom then
       command[#command + 1] = "--origin-zoom"
-      command[#command + 1] = window.zoomed_block_id
+      command[#command + 1] = zoom
     end
     if mru then
       table.insert(command, 1, "INTERDIMUX_ORDER=mru")
@@ -152,7 +161,7 @@ function M.setup(options)
       local args = {
         root = root, binary = binary, client_id = ctx.client_id,
         session_id = ctx.session_id, window_id = origin.window_id,
-        block_id = ctx.block_id, origin_zoomed_block_id = origin.zoomed_block_id,
+        block_id = ctx.block_id, origin_zoomed_block_id = saved_zoom(origin, ctx.block_id),
         bounds = { (1 - width) / 2, (1 - height) / 2, width, height },
         mode = mode,
       }

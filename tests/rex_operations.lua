@@ -181,6 +181,10 @@ operation("zoom", { session_id = "s", block_id = "b1" }, { zoom = true })
 local selected
 for _, call in ipairs(call_log) do if call.method == "client.perform" then selected = call.args.args end end
 assert(selected and selected.window_id == "w1", "zoom must select the window containing the requested pane")
+views.s.windows[1].tiled_zoomed_block_id = "b1"
+operation("zoom", { session_id = "s", block_id = "b1" })
+assert(last_call("session.zoom_block").args.zoom == false, "toggle off a pane already zoomed under the picker")
+views.s.windows[1].tiled_zoomed_block_id = nil
 local stale, stale_error = pcall(operation, "preview", { session_id = "s", window_id = "w2", block_id = "b1" })
 assert(not stale and tostring(stale_error):find("moved to another window", 1, true))
 local missing, missing_error = pcall(operation, "preview", { session_id = "s", window_id = "w1", block_id = "gone" })

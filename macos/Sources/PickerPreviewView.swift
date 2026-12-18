@@ -28,41 +28,38 @@ enum PickerGeometry {
         let title: NSRect
         let path: NSRect
         let kind: NSRect
-        let current: NSRect
-        let shortcut: NSRect
     }
 
-    static func rowFrames(width: CGFloat, depth: Int, project: Bool = false) -> RowFrames {
+    static func rowFrames(width: CGFloat, depth: Int, project: Bool = false,
+                          badge: Bool = false, remoteRoot: Bool = false) -> RowFrames {
         let width = max(0, width)
-        let right = max(0, width - (width < 600 ? 18 : 26))
+        let right = max(0, width - (width < 600 ? 20 : 26))
         let center = 34 + CGFloat(max(0, depth)) * 22
         let textLeft = center + 17
-        // Projects form a flat list, so they can use the tree's indentation
-        // allowance for parent paths that distinguish identical folder names.
-        let deepestTextLeft: CGFloat = project ? 51 : 34 + 2 * 22 + 17
-        let titleGap: CGFloat = width < 600 ? 12 : 18
-        let pathGap: CGFloat = width < 600 ? 6 : 12
-        // Keep the indicator, kind and keycap aligned even as the first nine
-        // visible rows change. The title and path keep their existing space.
-        let metadata: CGFloat = 89
-        // Preserve useful identity space with an open preview. Paths retain
-        // their suffix; at unusually small widths omit the path column before
-        // consuming the identity with an ellipsis-only path.
-        var pathWidth = max(0, min(340, width * 0.32, right - metadata - titleGap - pathGap - deepestTextLeft - 150))
-        if pathWidth < 96 { pathWidth = 0 }
-        let pathLeft = right - metadata - pathGap - pathWidth
-        let textWidth = max(0, pathLeft - titleGap - textLeft)
+        // Only state changes need an accessory. Do not reserve a type or
+        // keyboard column on every row. Align trailing path suffixes.
+        let badgeWidth: CGFloat = badge ? 76 : 0
+        let pathRight = right - badgeWidth
+        let deepestTextLeft: CGFloat = project || remoteRoot ? textLeft : 95
+        let gap: CGFloat = width < 600 ? 12 : 20
+        var pathWidth = max(0, min(340, width * 0.36, pathRight - gap - deepestTextLeft - 164))
+        if remoteRoot {
+            // Even in split view the origin can't disappear behind a long title.
+            pathWidth = min(210, max(pathWidth, min(90, pathRight - gap - textLeft - 64)))
+        } else if pathWidth < (project ? 96 : 150) || (!project && badge && width < 600) {
+            pathWidth = 0
+        }
+        let pathLeft = pathRight - pathWidth
+        let titleRight = pathWidth > 0 ? pathLeft - gap : pathRight
         func bounded(_ rect: NSRect) -> NSRect {
             let clipped = rect.intersection(NSRect(x: 0, y: 0, width: width, height: 38))
             return clipped.isNull ? .zero : clipped
         }
         return RowFrames(
-            symbol: bounded(NSRect(x: center - 8, y: 11, width: 16, height: 16)),
-            title: bounded(NSRect(x: textLeft, y: 10, width: textWidth, height: 18)),
-            path: bounded(NSRect(x: max(0, pathLeft), y: 11, width: pathWidth, height: 16)),
-            kind: bounded(NSRect(x: right - 81, y: 12, width: 51, height: 14)),
-            current: bounded(NSRect(x: right - metadata, y: 17, width: 4, height: 4)),
-            shortcut: bounded(NSRect(x: right - 24, y: 10, width: 24, height: 18))
+            symbol: bounded(NSRect(x: center - 9, y: 10, width: 18, height: 18)),
+            title: bounded(NSRect(x: textLeft, y: 9, width: max(0, titleRight - textLeft), height: 20)),
+            path: bounded(NSRect(x: max(0, pathLeft), y: 10, width: pathWidth, height: 18)),
+            kind: badge ? bounded(NSRect(x: right - 68, y: 8, width: 68, height: 22)) : .zero
         )
     }
 }

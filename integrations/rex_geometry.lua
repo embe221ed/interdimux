@@ -22,7 +22,9 @@ end
 local function source_rect(view, args)
   for _, window in ipairs(type(view) == "table" and view.windows or {}) do
     if window.window_id == args.window_id then
-      if window.zoomed_block_id == args.block_id then return { 0, 0, 1, 1 } end
+      if window.zoomed_block_id == args.block_id or window.tiled_zoomed_block_id == args.block_id then
+        return { 0, 0, 1, 1 }
+      end
       for _, layer in ipairs(window.layers or {}) do
         -- The installed API defines node rects as fractions of the window,
         -- including floating layers. Multiplying by layer bounds doubles it.

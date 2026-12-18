@@ -583,6 +583,22 @@ impl ClientIds {
         }
     }
 
+    /// Connection proofs are bound to a declaration, even when an edited
+    /// endpoint still reaches the same physical host under the same name.
+    pub fn forget_host(&mut self, label: &str) {
+        self.entries.retain(|key, entry| {
+            if key.host != label {
+                return true;
+            }
+            entry.state.cancel();
+            false
+        });
+        self.native_queue.retain(|key| key.host != label);
+        if self.granted.as_ref().is_some_and(|key| key.host == label) {
+            self.granted = None;
+        }
+    }
+
     /// Keep proofs and pending lookups only for this app's current connections.
     /// With no app, every keyed entry stays.
     pub fn retain(&mut self, app: Option<&LocalApp>, local_client: &str, local_server: &str,

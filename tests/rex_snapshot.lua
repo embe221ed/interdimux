@@ -1,8 +1,8 @@
 -- Snapshot collection budgets and cache invalidation, with no live Rex server.
 local root = arg[1] or "."
 local sessions, views, generations, failures = {}, {}, {}, {}
-local calls
-local function reset() calls = { total = 0, views = 0, process = 0, title = 0, program_status = 0 } end
+local calls, bootstrap, exited
+local function reset() calls = { total = 0, views = 0, batches = 0, process = 0, title = 0, program_status = 0 } end
 local function copy(value)
   if type(value) ~= "table" then return value end
   local result = {}; for key, item in pairs(value) do result[key] = copy(item) end; return result
@@ -14,7 +14,8 @@ local function add_session(name, count)
   for index = 1, count do
     blocks[#blocks + 1] = { block_id = "block:" .. name .. index, creator_name = "com.superlogical.terminal" }
   end
-  views[sid] = { windows = { { window_id = "window:" .. name, layers = { { blocks = blocks } } } } }
+  views[sid] = { session_id = sid, windows = { { window_id = "window:" .. name,
+    layers = { { blocks = blocks, layout = { split = {} } } } } } }
   return blocks
 end
 local blocks = add_session("a", 50)
@@ -34,6 +35,19 @@ rex = {
       assert(args.event_scope == (rex.args.live_refresh and "all" or "session"))
       return { sessions = copy(sessions) }
     end
+    if method == "session.bootstrap" then
+      calls.batches = calls.batches + 1
+      assert(args.event_scope == (rex.args.live_refresh and "all" or "session"))
+      assert(#args.attach_session_ids <= 32)
+      if bootstrap == "unsupported" then return nil, "code=method_not_found" end
+      local entries = {}
+      for _, id in ipairs(args.attach_session_ids) do
+        local view = copy(views[id])
+        if bootstrap == "mismatch" and #entries == 0 then view.session_id = "session:wrong" end
+        entries[#entries + 1] = { session = { session_id = id }, view = view }
+      end
+      return { attached_sessions = entries, server_status = { host_id = "host:local", instance_id = "instance:1" } }
+    end
     if method == "server.status" then return { host_id = "host:local", instance_id = "instance:1" } end
     local name = assert(method:match("^com%.superlogical%.terminal%.(.+)$"), method)
     assert(args.block_id ~= "app:a" and args.block_id ~= "block:picker", "queried a nonterminal or the picker")
@@ -41,8 +55,9 @@ rex = {
     local failure = name .. ":" .. args.block_id
     if failures[failure] then failures[failure] = nil; return nil, "temporarily unavailable" end
     if name == "process" then
+      if args.block_id == exited then return { last_exit = { status = 0 } } end
       if failures[args.block_id] then failures[args.block_id] = nil; return nil, "temporarily unavailable" end
-      return { foreground = { pid = 123, name = "cargo" } }
+      return { foreground = { pid = 123, name = "cargo" }, ancestors = { { pid = 122, name = "sh" } } }
     end
     if name == "title" then return { title = "Build", owner = { pid = 123, name = "cargo" } } end
     return { records = { { state = "working", progress = generations[args.block_id] or 0, owner = { pid = 123, name = "cargo" } } } }
@@ -60,7 +75,15 @@ local function collect(previous, dirty_blocks, dirty_sessions)
   return dofile(root .. "/rust/src/rex_snapshot.lua")
 end
 local initial = collect()
-assert(calls.total == 304 and calls.views == 2 and calls.process == 100)
+assert(calls.total == 302 and calls.batches == 1 and calls.views == 0 and calls.process == 100)
+assert(initial.views["session:a"].windows[1].layers[1].layout == nil and initial.metadata["block:a1"].ancestors == nil)
+bootstrap = "unsupported"
+assert(collect().views["session:b"].session_id == "session:b" and calls.views == 2 and calls.total == 305,
+  "older servers still use individual session views")
+bootstrap = "mismatch"
+assert(collect().views["session:a"].session_id == "session:a" and calls.views == 1 and calls.total == 303,
+  "only an exact attachment may replace the view request")
+bootstrap = nil
 -- The resident connection compares it with its handshake's (M-813).
 assert(initial.instance_id == "instance:1")
 assert(initial.metadata["app:a"] == nil and initial.metadata["block:picker"] == nil)
@@ -119,5 +142,16 @@ for _, method in ipairs({ "program_status", "title" }) do
   assert(calls.total == 2 and calls.process == 0, "successful retry restores normal metadata caching")
 end
 collect()
-assert(calls.total == 157 and calls.views == 2 and calls.process == 51, "manual refresh still reads every terminal")
-print("passed: 304-to-2 session catalogs, 304-to-5 terminal updates, 153-to-3 layout updates, new/closed panes, simultaneous events, process/title/status retry, explicit refresh")
+assert(calls.total == 155 and calls.views == 0 and calls.process == 51, "manual refresh still reads every terminal")
+exited = "block:new1"
+updated = collect(updated, { [exited] = true }, {})
+assert(calls.total == 3 and calls.title == 0 and calls.program_status == 0 and updated.metadata[exited].last_exit,
+  "an exited terminal has no owner to verify")
+for index = 1, 63 do add_session("more" .. index, 0) end
+updated = collect(updated, {}, {})
+assert(calls.total == 3 and calls.batches == 2 and calls.process == 0 and calls.views == 0,
+  "batch only new views and leave cached sessions alone")
+updated = collect()
+assert(calls.batches == 3 and calls.views == 0 and updated.views["session:more63"].session_id == "session:more63",
+  "read all views across bounded batches")
+print("passed: batched session views, older servers, exited terminals, session-only jumps, incremental metadata and retry")

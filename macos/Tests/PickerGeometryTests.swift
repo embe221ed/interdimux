@@ -73,20 +73,29 @@ struct PickerGeometryTests {
 
         for width: CGFloat in [0, 40, 200, 321, 392, 440, 600, 680, 720, 1080] {
             for depth in 0...2 {
-                let row = PickerGeometry.rowFrames(width: width, depth: depth)
                 let bounds = NSRect(x: 0, y: 0, width: width, height: 38)
-                for rect in [row.symbol, row.title, row.path, row.kind, row.current, row.shortcut] {
-                    try check(contains(bounds, rect), "Row field exceeds viewport at \(width), depth \(depth): \(rect)")
+                for badge in [true, false] {
+                    let row = PickerGeometry.rowFrames(width: width, depth: depth, badge: badge)
+                    for rect in [row.symbol, row.title, row.path, row.kind] {
+                        try check(contains(bounds, rect), "Row field exceeds viewport at \(width), depth \(depth): \(rect)")
+                    }
+                    try check(row.path.width <= 340, "Path column exceeds its maximum")
+                    if width >= 392 {
+                        try check(row.title.width >= 150, "Preview leaves less than 150 pt for a tree identity")
+                        try check(row.symbol.maxX < row.title.minX, "Icon overlaps the title")
+                        try check(row.path.isEmpty || row.title.maxX <= row.path.minX, "Title overlaps the path")
+                        if badge {
+                            try check(max(row.title.maxX, row.path.maxX) < row.kind.minX && row.kind.width >= 64,
+                                      "State badge must fit beside the path")
+                        } else {
+                            try check(row.kind.isEmpty, "A plain result should not reserve a type or shortcut column")
+                        }
+                    }
                 }
-                try check(row.path.width <= 340, "Path column exceeds its maximum")
-                if width >= 392 {
-                    try check(row.title.width >= 150, "Preview leaves less than 150 pt for a tree identity")
-                    try check(row.symbol.maxX < row.title.minX, "Icon overlaps the title")
-                    try check(row.title.maxX <= row.path.minX, "Title overlaps the path")
-                    try check(row.path.maxX < row.current.minX && row.current.maxX < row.kind.minX,
-                              "Path, current marker and type columns overlap")
-                    try check(row.kind.maxX < row.shortcut.minX && row.shortcut.width == 24,
-                              "Shortcut keycaps must fit beside the result type")
+                if width >= 321 {
+                    let host = PickerGeometry.rowFrames(width: width, depth: 0, badge: true, remoteRoot: true)
+                    try check(host.path.width >= 90 && host.title.maxX < host.path.minX && host.path.maxX < host.kind.minX,
+                              "Host names and cached state must remain visible together")
                 }
             }
         }
@@ -102,8 +111,8 @@ struct PickerGeometryTests {
         for width: CGFloat in [392, 440, 680, 1080] {
             let root = PickerGeometry.rowFrames(width: width, depth: 0)
             let pane = PickerGeometry.rowFrames(width: width, depth: 2)
-            try check(root.path == pane.path && root.kind == pane.kind && root.shortcut == pane.shortcut,
-                      "Tree rows should retain aligned path, type and shortcut columns at \(width) pt")
+            try check(root.path == pane.path && root.kind == pane.kind,
+                      "Tree rows should retain aligned path columns at \(width) pt")
         }
         print("Picker geometry checks passed: screen margins, preview split, bounded columns, tree identity space")
     }

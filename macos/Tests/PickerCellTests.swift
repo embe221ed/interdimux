@@ -68,7 +68,8 @@ struct PickerCellTests {
         item = PickerItem(value)!
         try check(cell.configure(item, tree: tree, separatesGroup: false), "Changed attention must reconfigure")
         try check(cell.kind.stringValue == "Approval", "Blocked state was hidden by the cache")
-        try check(cell.kind.cellSize.width <= cell.textFrames.kind.width, "Approval label must fit beside a shortcut badge")
+        cell.layout()
+        try check(cell.kind.cellSize.width <= cell.textFrames.kind.width, "Approval label must fit in the state badge")
         try check(cell.accessibilityLabel()?.contains("needs approval") == true,
                   "Changed attention state must update accessibility")
 
@@ -77,7 +78,7 @@ struct PickerCellTests {
         value["current"] = true
         item = PickerItem(value)!
         try check(cell.configure(item, tree: tree, separatesGroup: false), "Resolved attention/current state must reconfigure")
-        try check(cell.kind.stringValue == "Pane" && cell.isCurrent,
+        try check(cell.kind.stringValue == "Current" && cell.isCurrent,
                   "Resolved attention/current state was hidden by the cache")
 
         tree = PickerTreePosition(depth: 1, ancestorContinuations: [], hasNextSibling: false, hasChildren: false)
@@ -91,17 +92,19 @@ struct PickerCellTests {
         // resized cell without rebuilding its unchanged attributed text.
         cell.setFrameSize(NSSize(width: 440, height: 38))
         cell.layout()
-        let expected = PickerGeometry.rowFrames(width: 440, depth: 1)
+        let expected = PickerGeometry.rowFrames(width: 440, depth: 1, badge: true)
         try check(cell.textFrames.title == expected.title && cell.textFrames.path == expected.path,
                   "The configuration cache prevented responsive layout")
         try check(cell.subviews.count == 1, "Text fields and the current marker should not allocate per-row view hierarchies")
         let create = PickerItem(["id": "create:project", "kind": "create", "title": "Create session ‘project’", "path": "/workspace/project"])!
         cell.configure(create, tree: tree, separatesGroup: false)
-        try check(cell.symbol.image != nil && cell.kind.stringValue == "Create", "Create-session row must have a visible plus icon and caption")
+        try check(cell.symbol.image != nil && cell.kind.stringValue.isEmpty, "A Create row has a plus icon and already names its action")
         let remote = PickerItem(["id": "remote:devbox:project", "kind": "session", "title": "project",
                                  "host": "devbox", "session_id": "session:project", "stale": true])!
+        tree = PickerTreePosition(depth: 0, ancestorContinuations: [], hasNextSibling: false, hasChildren: true)
         cell.configure(remote, tree: tree, separatesGroup: false)
-        try check(cell.primary.stringValue == "project  ·  devbox (cached)" && cell.kind.stringValue == "Session"
+        try check(cell.primary.stringValue == "project" && cell.kind.stringValue == "Cached"
+                  && cell.path.stringValue == "devbox"
                   && cell.accessibilityLabel()?.contains("host devbox (cached)") == true,
                   "A remote session must identify its host and whether its listing came from cache")
         let hover: NSViewToolTipOwner = cell
@@ -110,14 +113,19 @@ struct PickerCellTests {
         let remotePane = PickerItem(["id": "remote:devbox:project/pane", "kind": "pane", "name": "codex",
                                      "host": "devbox", "title": "Review remote programs"])!
         cell.configure(remotePane, tree: tree, separatesGroup: false)
-        try check(cell.primary.stringValue == "codex  ·  devbox  ·  Review remote programs"
+        try check(cell.primary.stringValue == "codex  ·  Review remote programs" && cell.path.stringValue == "devbox"
                   && cell.accessibilityLabel()?.contains("Review remote programs") == true,
                   "The remote host should appear alongside the terminal title")
         let remoteTab = PickerItem(["id": "remote:devbox:project/tab", "kind": "window", "title": "codex",
                                     "host": "devbox", "combined": true, "detail": "Review remote programs"])!
         cell.configure(remoteTab, tree: tree, separatesGroup: false)
-        try check(cell.primary.stringValue == "codex  ·  devbox  ·  Review remote programs",
+        try check(cell.primary.stringValue == "codex  ·  Review remote programs" && cell.path.stringValue == "devbox",
                   "A combined remote tab should retain the terminal title")
+        tree = PickerTreePosition(depth: 1, ancestorContinuations: [], hasNextSibling: false, hasChildren: false)
+        cell.configure(remoteTab, tree: tree, separatesGroup: false)
+        try check(cell.path.stringValue.isEmpty && cell.kind.stringValue.isEmpty
+                  && cell.accessibilityLabel()?.contains("host devbox") == true,
+                  "A descendant should inherit the host without repeating it visually")
         let folder = PickerItem(["id": "recent/project", "kind": "directory", "title": "project",
                                  "path": "/workspace/clients/acme/project"])!
         cell.configure(folder, tree: tree, separatesGroup: false)
@@ -136,8 +144,80 @@ struct PickerCellTests {
             detached = temporary
         }
         try check(detached == nil, "Tooltip tracking should release its cell with the view hierarchy")
+        try hostFilters()
         try countTransitions()
+        try cachedText()
         print("Picker cell checks passed: unchanged reuse, title/path/status freshness, tree branches, resize")
+    }
+
+    private static func cachedText() throws {
+        let frame = NSRect(x: 0, y: 0, width: 900, height: 38)
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let palette = [Palette.background, Palette.text, Palette.accent].map { $0.usingColorSpace(.sRGB)! }
+        defer {
+            Palette.apply(background: palette[0], foreground: palette[1], accent: palette[2])
+            window.close()
+        }
+        let tree = PickerTreePosition(depth: 0, ancestorContinuations: [], hasNextSibling: false, hasChildren: false)
+        let item = PickerItem(["id": "test", "kind": "pane", "name": "build",
+                               "title": String(repeating: "東京 👩🏽‍💻 test ", count: 8),
+                               "path": String(repeating: "/長い/path", count: 9)])!
+        let cell = PickerCell(frame: frame)
+        window.contentView!.addSubview(cell)
+        func bitmap(_ width: CGFloat, reset: Bool = false) -> Data {
+            if reset {
+                cell.configure(PickerItem(["id": "other", "kind": "pane", "title": "other"])!,
+                               tree: tree, separatesGroup: false)
+            }
+            cell.setFrameSize(NSSize(width: width, height: 38))
+            cell.configure(item, tree: tree, separatesGroup: false)
+            cell.layoutSubtreeIfNeeded()
+            let image = cell.bitmapImageRepForCachingDisplay(in: cell.bounds)!
+            cell.cacheDisplay(in: cell.bounds, to: image)
+            return image.representation(using: .png, properties: [:])!
+        }
+        let wide = bitmap(900)
+        try check(bitmap(510) == bitmap(510, reset: true) && bitmap(900) == wide,
+                  "Resizing changed the cached Unicode title or path compared to a fresh layout")
+        Palette.apply(background: .white, foreground: .black, accent: .blue)
+        let light = bitmap(900)
+        try check(light != wide && light == bitmap(900, reset: true),
+                  "Cached row text must use the current palette")
+    }
+
+    private static func hostFilters() throws {
+        for (text, host, rest) in [
+            ("l: api", PickerHostFilter.local, "api"), (" r:api", .remote, "api"),
+            ("h:build go", .named("build"), "go"), ("h:'Test Lab'  run", .named("Test Lab"), "run"),
+            ("h:\"東京 Mac\" cargo", .named("東京 Mac"), "cargo"), ("h:  path", .remote, "path"),
+            ("r:/src", .all, "r:/src"), ("l:\\path", .all, "l:\\path"), ("a h:dev", .all, "a h:dev")
+        ] {
+            let parsed = PickerHostFilter.split(text)
+            try check(parsed.filter == host && parsed.text == rest, "Host prefix changed the literal query \(text)")
+        }
+        for label in ["Build Mac", "東京", "It's a host", "A \"quoted\" machine", "/data"] {
+            let host = PickerHostFilter.named(label)
+            try check(host.prefix.map { PickerHostFilter.split($0).filter } == host,
+                      "Host selector must round trip \(label)")
+        }
+        let view = PickerView(frame: NSRect(x: 0, y: 0, width: 1080, height: 760))
+        view.updateHosts(["Build Mac", "lab"])
+        view.search.stringValue = "h:\"build mac\" cargo"
+        view.syncHostFilter()
+        view.layoutSubtreeIfNeeded()
+        try check(view.hostButtons.filter(\.chosen).map(\.title) == ["Build Mac"] && view.scopes[0].inSidebar,
+                  "Wide screens should show the matching host and scope")
+        let first = view.hostButtons[0]
+        view.updateHosts(["Build Mac", "lab"])
+        try check(view.hostButtons[0] === first, "Keystrokes should reuse existing host controls")
+        view.updateHosts(["lab"])
+        try check(!view.hostButtons.contains(where: \.chosen) && view.search.stringValue == "h:\"build mac\" cargo",
+                  "A removed host must not silently broaden the active filter")
+        view.setFrameSize(NSSize(width: 720, height: 620))
+        view.layoutSubtreeIfNeeded()
+        try check(!view.scopes[0].inSidebar && view.hostButtons.allSatisfy(\.isHidden) && view.scroll.frame.width == 720,
+                  "Compact navigation should return the full width to results")
     }
 
     private static func countTransitions() throws {

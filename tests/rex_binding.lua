@@ -212,6 +212,15 @@ for _, case in ipairs({
   expected[#expected + 1] = "pane:a1"
   assert(table.concat(command, "|", first + 5) == table.concat(expected, "|"), case[1])
 end
+views.a.windows[1].tiled_zoomed_block_id = "pane:a1"
+actions.interdimux(remote)
+assert(not table.concat(remote_layers[#remote_layers].layout.block.options.command, "|"):find("--origin-zoom", 1, true),
+  "never replay a retained tiled zoom after the user unzooms")
+views.a.windows[1].tiled_zoomed_block_id = "pane:under"
+actions.interdimux(remote)
+assert(table.concat(remote_layers[#remote_layers].layout.block.options.command, "|"):find("--origin-zoom|pane:a1", 1, true),
+  "an independently zoomed float still needs its own zoom saved")
+views.a.windows[1].tiled_zoomed_block_id = nil
 views.a.active_window_id = "a1"
 views.a.windows[1].focused_block_id = "pane:a1"
 local palette = { server = remote.server, session_id = "a", client_id = "home-app" }

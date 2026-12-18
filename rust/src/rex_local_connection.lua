@@ -13,7 +13,7 @@
 -- child that ran session.attach then session.detach on every session grew by
 -- the same ~25 MB per 20,000 session-scope events as an attach_all one, while
 -- a child that never attached stayed flat. So the helper marks each
--- collection `last`, and the child exits right after its reply; a fresh
+-- collection or local jump `last`, and the child exits right after its reply; a fresh
 -- spare (handshake only, no subscription) waits for the next open.
 if not (rex.json and rex.json.encode and rex.json.decode and io and io.read and io.lines and io.write and io.flush) then
   return "imux-local-oneshot"
@@ -70,15 +70,26 @@ local function collect(request)
   return reply
 end
 
+-- A state change runs only on the server this connection was proven on.
+local function precheck()
+  local ok, now = pcall(rex.call, "server.status", {})
+  if not ok or type(now) ~= "table" then return { not_run = "status_failed" } end
+  if now.instance_id ~= instance_id then return { not_run = "instance_changed" } end
+end
+
+local function jump(args)
+  local failed = precheck()
+  if failed then return failed end
+  local result = activate(args)
+  if result.selected then history.remember(args.session_id, nil, args.history_origin_session) end
+  return result
+end
+
 local function call(request)
   if request.kind == "state" then
-    -- A state change runs only on the server this connection was proven on.
-    local ok, now = pcall(rex.call, "server.status", {})
-    if not ok or type(now) ~= "table" then return { not_run = "status_failed" } end
-    if now.instance_id ~= instance_id then return { not_run = "instance_changed" } end
-  elseif request.kind ~= "read" then
-    error("unknown call kind", 0)
-  end
+    local failed = precheck()
+    if failed then return failed end
+  elseif request.kind ~= "read" then error("unknown call kind", 0) end
   local result, err = rex.call(request.method, type(request.params) == "table" and request.params or {})
   if result == nil then error(err, 0) end
   return { result = result }
@@ -91,6 +102,7 @@ for line in io.lines() do
     seq = request.seq
     last = request.last == true
     if request.op == "collect_native" or request.op == "collect" then return collect(request) end
+    if request.op == "activate" and last then return jump(request.args) end
     if request.op == "call" then return call(request) end
     error("unknown op " .. tostring(request.op), 0)
   end)

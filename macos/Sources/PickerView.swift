@@ -1,6 +1,7 @@
 import AppKit
 
 enum Palette {
+    private(set) static var revision: UInt64 = 0
     private static var backgroundValue = NSColor(srgbRed: 36/255, green: 37/255, blue: 35/255, alpha: 1)
     private static var foregroundValue = NSColor(srgbRed: 221/255, green: 213/255, blue: 197/255, alpha: 1)
     private static var accentValue = NSColor(srgbRed: 231/255, green: 138/255, blue: 78/255, alpha: 1)
@@ -29,6 +30,7 @@ enum Palette {
               let foreground = foreground.usingColorSpace(.sRGB),
               let accent = accent.usingColorSpace(.sRGB) else { return false }
         guard background != backgroundValue || foreground != foregroundValue || accent != accentValue else { return false }
+        revision &+= 1
         backgroundValue = background
         foregroundValue = foreground
         accentValue = accent
@@ -163,11 +165,13 @@ enum PickerTableUpdate {
 final class PickerRow: NSTableRowView {
     override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
     override func drawSelection(in dirtyRect: NSRect) {
-        let rect = bounds.insetBy(dx: 9, dy: 2)
-        Palette.accent.withAlphaComponent(0.14).setFill()
-        NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7).fill()
-        Palette.accent.withAlphaComponent(0.85).setFill()
-        NSBezierPath(roundedRect: NSRect(x: 9, y: 10, width: 3, height: bounds.height - 20), xRadius: 1.5, yRadius: 1.5).fill()
+        let rect = bounds.insetBy(dx: 10, dy: 1.5)
+        let selection = NSBezierPath(roundedRect: rect, xRadius: 9, yRadius: 9)
+        Palette.accent.withAlphaComponent(0.15).setFill()
+        selection.fill()
+        Palette.accent.withAlphaComponent(0.38).setStroke()
+        selection.lineWidth = 0.8
+        selection.stroke()
     }
 }
 
@@ -192,14 +196,16 @@ private enum ShortcutKeycap {
 final class PickerCell: NSTableCellView, NSViewToolTipOwner {
     private static let images: [String: NSImage] = {
         var images: [String: NSImage] = [:]
-        for name in ["terminal", "macwindow", "square.stack.3d.up", "folder", "plus.circle"] {
+        for name in ["terminal", "macwindow", "square.stack.3d.up", "network", "folder", "plus.circle"] {
             images[name] = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 14, weight: .regular))
         }
         return images
     }()
     let symbol = NSImageView()
-    private static let titleFont = NSFont.systemFont(ofSize: 13, weight: .regular)
+    private static let titleFont = NSFont.systemFont(ofSize: 13.5, weight: .regular)
     private static let sessionFont = NSFont.systemFont(ofSize: 14, weight: .semibold)
+    private static let pathFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+    private static let hostFont = NSFont.systemFont(ofSize: 12, weight: .medium)
     private static let truncatedTitleStyle: NSParagraphStyle = {
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingTail
@@ -207,8 +213,8 @@ final class PickerCell: NSTableCellView, NSViewToolTipOwner {
     }()
     private static let indent: CGFloat = 22
     private static let rootCenter: CGFloat = 34
-    // Lightweight native cells retain AppKit's grapheme-aware truncation
-    // without three NSTextField view/layer/layout hierarchies per result.
+    // Keep native font and string attributes without allocating a text
+    // field, layer and layout hierarchy for every label in every result.
     private static func textCell(size: CGFloat, color: NSColor) -> NSTextFieldCell {
         let cell = NSTextFieldCell(textCell: "")
         cell.font = .systemFont(ofSize: size)
@@ -222,12 +228,16 @@ final class PickerCell: NSTableCellView, NSViewToolTipOwner {
         cell.lineBreakMode = .byTruncatingTail
         return cell
     }
-    let primary = PickerCell.textCell(size: 13, color: Palette.text)
-    let path = PickerCell.textCell(size: 10.5, color: Palette.faint)
+    let primary = PickerCell.textCell(size: 13.5, color: Palette.text)
+    let path = PickerCell.textCell(size: 11, color: Palette.faint)
     let kind = PickerCell.textCell(size: 10.5, color: Palette.faint)
+    private var titleLine: CTLine?
+    private var pathLine: CTLine?
+    private var linePalette = Palette.revision
     private(set) var isCurrent = false
     private(set) var rowShortcut: String?
     private(set) var textFrames = PickerGeometry.rowFrames(width: 0, depth: 0)
+    private var remoteRoot = false
     private var configuredItem: PickerItem?
     private var toolTipRect = NSRect.zero
     private var toolTipTag: NSView.ToolTipTag?
@@ -240,10 +250,11 @@ final class PickerCell: NSTableCellView, NSViewToolTipOwner {
         symbol.translatesAutoresizingMaskIntoConstraints = true
         addSubview(symbol)
         symbol.contentTintColor = Palette.secondary
-        path.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        path.font = Self.pathFont
+        path.alignment = .right
         path.lineBreakMode = .byTruncatingHead
-        kind.font = .systemFont(ofSize: 10.5, weight: .regular)
-        kind.alignment = .right
+        kind.font = .systemFont(ofSize: 11, weight: .medium)
+        kind.alignment = .center
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
     }
@@ -253,7 +264,11 @@ final class PickerCell: NSTableCellView, NSViewToolTipOwner {
     // re-solving hundreds of intrinsic text-size constraints on each query.
     override func layout() {
         super.layout()
-        let frames = PickerGeometry.rowFrames(width: bounds.width, depth: tree.depth, project: configuredItem?.kind == "directory")
+        let frames = PickerGeometry.rowFrames(width: bounds.width, depth: tree.depth,
+                                              project: configuredItem?.kind == "directory",
+                                              badge: !kind.stringValue.isEmpty, remoteRoot: remoteRoot)
+        if textFrames.title.width != frames.title.width { titleLine = nil }
+        if textFrames.path.width != frames.path.width { pathLine = nil }
         textFrames = frames
         symbol.frame = frames.symbol
         if toolTipRect != bounds {
@@ -270,25 +285,59 @@ final class PickerCell: NSTableCellView, NSViewToolTipOwner {
             NSRect(x: 24, y: 0, width: max(0, bounds.width - 48), height: 1).fill()
         }
         if tree.hasChildren || tree.depth > 0 { drawBranches() }
-        primary.draw(withFrame: textFrames.title, in: self)
-        if textFrames.path.width > 0 && !path.stringValue.isEmpty { path.draw(withFrame: textFrames.path, in: self) }
-        kind.draw(withFrame: textFrames.kind, in: self)
-        if isCurrent {
-            Palette.accent.withAlphaComponent(0.8).setFill()
-            NSBezierPath(ovalIn: textFrames.current).fill()
+        if linePalette != Palette.revision {
+            linePalette = Palette.revision
+            titleLine = nil
+            pathLine = nil
         }
-        if let rowShortcut, textFrames.shortcut.width == 24 {
-            ShortcutKeycap.draw(rowShortcut, in: textFrames.shortcut)
+        Self.drawLine(primary, in: textFrames.title, cached: &titleLine)
+        if !path.stringValue.isEmpty { Self.drawLine(path, in: textFrames.path, cached: &pathLine) }
+        if !kind.stringValue.isEmpty {
+            let frame = textFrames.kind
+            let waiting = configuredItem?.attention == true
+            let tint = waiting ? Palette.accent : Palette.secondary
+            tint.withAlphaComponent(waiting ? 0.24 : 0.10).setFill()
+            NSBezierPath(roundedRect: frame, xRadius: 7, yRadius: 7).fill()
+            kind.draw(withFrame: frame.insetBy(dx: 1, dy: 3), in: self)
         }
     }
 
-    // Scrolling can renumber an unchanged row. Invalidate only its drawing,
-    // keeping the tree geometry and attributed title intact.
+    // Rows often repaint without changing (scrolling, selection, reopening).
+    // Shape each line once and let Core Text truncate at a cluster boundary.
+    // Keep the end of paths and the start of titles, as in the native fields.
+    private static func drawLine(_ field: NSTextFieldCell, in frame: NSRect, cached: inout CTLine?) {
+        guard frame.width > 4, let context = NSGraphicsContext.current?.cgContext else { return }
+        let trailing = field.alignment == .right
+        if cached == nil {
+            let full = CTLineCreateWithAttributedString(field.attributedStringValue)
+            let available = frame.width - 4
+            if CTLineGetTypographicBounds(full, nil, nil, nil) <= available {
+                cached = full
+            } else {
+                let ellipsis = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes:
+                    [.font: field.font ?? titleFont, .foregroundColor: field.textColor ?? Palette.secondary]))
+                cached = CTLineCreateTruncatedLine(full, available, trailing ? .start : .end, ellipsis)
+            }
+        }
+        guard let line = cached else { return }
+        var ascent: CGFloat = 0, descent: CGFloat = 0
+        let width = CTLineGetTypographicBounds(line, &ascent, &descent, nil)
+        let oldMatrix = context.textMatrix
+        context.saveGState()
+        context.clip(to: frame)
+        context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+        context.textPosition = CGPoint(x: trailing ? frame.maxX - 2 - width : frame.minX + 2,
+                                       y: round(frame.midY + (ascent - descent) / 2))
+        CTLineDraw(line, context)
+        context.textMatrix = oldMatrix
+        context.restoreGState()
+    }
+
+    // Keep number shortcuts in help and VoiceOver, off the visual search path.
     fileprivate func setRowShortcut(_ value: String?) {
         let shortcut = configuredItem?.contextOnly == false ? value : nil
         guard shortcut != rowShortcut else { return }
         rowShortcut = shortcut
-        needsDisplay = true
     }
 
     private func drawBranches() {
@@ -319,34 +368,35 @@ final class PickerCell: NSTableCellView, NSViewToolTipOwner {
         // position actually changes; resizing still invokes normal layout.
         let previous = configuredItem
         guard previous != item || self.tree != tree || self.separatesGroup != separatesGroup else { return false }
-        if previous == nil || tree.depth != self.tree.depth || (previous?.kind == "directory") != (item.kind == "directory") {
+        let hostRoot = item.host != nil && tree.depth == 0
+        if previous == nil || tree.depth != self.tree.depth || remoteRoot != hostRoot
+            || (previous?.kind == "directory") != (item.kind == "directory") {
             needsLayout = true
         }
+        titleLine = nil
+        pathLine = nil
         configuredItem = item
         if item.contextOnly { setRowShortcut(nil) }
         self.tree = tree
         self.separatesGroup = separatesGroup
-        if previous?.kind != item.kind {
+        if previous?.kind != item.kind || remoteRoot != hostRoot {
+            remoteRoot = hostRoot
+            path.font = hostRoot ? Self.hostFont : Self.pathFont
+            path.textColor = hostRoot ? Palette.secondary : Palette.faint
             primary.font = item.kind == "session" ? Self.sessionFont : Self.titleFont
-            symbol.image = Self.images[item.symbol]
+            symbol.image = Self.images[hostRoot ? "network" : item.symbol]
         }
         if previous?.contextOnly != item.contextOnly {
             primary.textColor = item.contextOnly ? Palette.secondary : Palette.text
-            alphaValue = item.contextOnly ? 0.72 : 1
+            alphaValue = item.contextOnly ? 0.90 : 1
         }
         if previous?.kind != item.kind || previous?.contextOnly != item.contextOnly {
             symbol.contentTintColor = item.kind == "session" && !item.contextOnly ? Palette.accent : Palette.secondary
         }
         let identity = item.rowTitle
-        let host = item.hostLabel
-        let detail: String
-        if let host {
-            let extra = remoteDetail(item, identity: identity)
-            detail = extra.isEmpty ? host : "\(host)  ·  \(extra)"
-        } else {
-            detail = item.combined ? item.detail : identity != item.title ? item.title : ""
-        }
-        if !detail.isEmpty && (host != nil || detail != identity) {
+        let detail = item.host != nil ? remoteDetail(item, identity: identity)
+            : item.combined ? item.detail : identity != item.title ? item.title : ""
+        if !detail.isEmpty && detail != identity {
             let identityFont = item.kind == "session" ? Self.sessionFont : Self.titleFont
             let title = NSMutableAttributedString(string: identity, attributes: [.font: identityFont, .paragraphStyle: Self.truncatedTitleStyle, .foregroundColor: item.contextOnly ? Palette.secondary : Palette.text])
             title.append(NSAttributedString(string: "  ·  " + detail, attributes: [.font: Self.titleFont, .paragraphStyle: Self.truncatedTitleStyle, .foregroundColor: Palette.secondary]))
@@ -354,15 +404,26 @@ final class PickerCell: NSTableCellView, NSViewToolTipOwner {
         } else { primary.stringValue = identity }
         // The leading column already displays the project name. Reserve the
         // path column's visible suffix for the parent that distinguishes it.
-        if item.kind == "directory", let slash = item.path.lastIndex(of: "/"),
+        if hostRoot {
+            path.stringValue = item.subtitle.isEmpty ? item.host ?? "" : item.subtitle
+        } else if item.kind == "directory", let slash = item.path.lastIndex(of: "/"),
            item.path[item.path.index(after: slash)...] == identity {
             path.stringValue = slash == item.path.startIndex ? "/" : String(item.path[..<slash])
         } else {
             path.stringValue = item.path
         }
-        let caption = item.attention ? (item.agentState == "approve" ? "Approval" : "Input") : item.kindLabel
-        if kind.stringValue != caption { kind.stringValue = caption }
-        if previous?.attention != item.attention { kind.textColor = item.attention ? Palette.accent : Palette.faint }
+        // A session, its tab and its pane may all be current. Mark only
+        // the deepest visible one, and keep warnings ahead of location.
+        let caption: String
+        if item.stale { caption = "Cached" }
+        else if item.attention { caption = item.agentState == "approve" ? "Approval" : "Input" }
+        else if item.current && !tree.hasChildren { caption = item.kind == "directory" ? "Open" : "Current" }
+        else { caption = "" }
+        if kind.stringValue != caption {
+            if kind.stringValue.isEmpty != caption.isEmpty { needsLayout = true }
+            kind.stringValue = caption
+            kind.textColor = item.attention ? Palette.text : Palette.secondary
+        }
         isCurrent = item.current
         needsDisplay = true
         return true
@@ -393,8 +454,69 @@ final class PickerCell: NSTableCellView, NSViewToolTipOwner {
         guard let item = configuredItem else { return "" }
         let identity = item.rowTitle
         let context = item.hostLabel ?? item.subtitle
-        return [identity, identity == item.title ? "" : item.title, context, item.detail, item.path, item.agentState ?? "", rowShortcut ?? ""]
-            .filter { !$0.isEmpty }.joined(separator: "\n")
+        var seen = Set<String>()
+        return [identity, item.title, item.kindLabel, context, item.detail, item.path, item.agentState ?? "", rowShortcut ?? ""]
+            .filter { !$0.isEmpty && seen.insert($0).inserted }.joined(separator: "\n")
+    }
+}
+
+// Keep the host selector in the query, so keyboard and pointer filters compose
+// identically. Match HostFilter::parse, including literal Windows drive paths.
+enum PickerHostFilter: Equatable {
+    case all, local, remote, named(String)
+
+    static func split(_ query: String) -> (filter: Self, text: String) {
+        let start = query.drop(while: \.isWhitespace)
+        let rest = start.dropFirst(2)
+        guard !rest.hasPrefix("/"), !rest.hasPrefix("\\") else { return (.all, query) }
+        func tail(_ text: Substring) -> String { String(text.drop(while: \.isWhitespace)) }
+        switch start.prefix(2) {
+        case "l:": return (.local, tail(rest))
+        case "r:": return (.remote, tail(rest))
+        case "h:":
+            let label: Substring
+            let text: Substring
+            if let quote = rest.first, quote == "\"" || quote == "'" {
+                label = rest.dropFirst().prefix(while: { $0 != quote })
+                text = rest[label.endIndex...].dropFirst()
+            } else {
+                label = rest.prefix(while: { !$0.isWhitespace })
+                text = rest[label.endIndex...]
+            }
+            return (label.isEmpty ? .remote : .named(String(label)), tail(text))
+        default: return (.all, query)
+        }
+    }
+
+    var prefix: String? {
+        switch self {
+        case .all: return ""
+        case .local: return "l: "
+        case .remote: return "r: "
+        case .named(let label):
+            guard let first = label.first else { return nil }
+            if !label.contains(where: \.isWhitespace), !"\"'/\\".contains(first) { return "h:\(label) " }
+            for quote in ["\"", "'"] where !label.contains(quote) { return "h:" + quote + label + quote + " " }
+            return nil
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .all: return "All hosts"
+        case .local: return "This Mac"
+        case .remote: return "Remote"
+        case .named(let label): return label
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .all: return "globe"
+        case .local: return "desktopcomputer"
+        case .remote: return "network"
+        case .named: return "server.rack"
+        }
     }
 }
 
@@ -403,37 +525,112 @@ final class ScopeButton: NSButton {
         didSet {
             guard chosen != oldValue else { return }
             state = chosen ? .on : .off
+            glyph?.contentTintColor = chosen ? Palette.accent : Palette.secondary
             needsDisplay = true
         }
     }
-    var scopeTab = false
     var shortcut: String?
+    var hostFilter = false
+    var waiting = 0 {
+        didSet {
+            guard oldValue != waiting else { return }
+            setAccessibilityLabel("Attention, \(waiting) waiting, Command 5")
+            needsDisplay = true
+        }
+    }
+    var inSidebar = false {
+        didSet {
+            guard inSidebar != oldValue else { return }
+            glyph?.isHidden = !inSidebar
+            needsDisplay = true
+        }
+    }
+    private var glyph: NSImageView?
+    private var tracking: NSTrackingArea?
+    private var hovered = false
+    private static let style: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        return style
+    }()
+
+    func setSymbol(_ symbol: String) {
+        let image = icon(symbol, size: 14, color: Palette.secondary)
+        image.translatesAutoresizingMaskIntoConstraints = true
+        image.isHidden = !inSidebar
+        addSubview(image)
+        glyph = image
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        tracking = area
+    }
+    override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
+
+    override func layout() {
+        super.layout()
+        glyph?.frame = NSRect(x: 10, y: bounds.midY - 9, width: 18, height: 18)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        let activeTab = scopeTab && chosen
-        if isHighlighted || (chosen && !scopeTab) {
-            Palette.text.withAlphaComponent(isHighlighted ? 0.12 : 0.075).setFill()
-            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6).fill()
+        if isHighlighted || chosen && !hostFilter || hovered && isEnabled {
+            let tint = chosen && !hostFilter ? Palette.accent : Palette.text
+            tint.withAlphaComponent(isHighlighted ? 0.20 : chosen ? 0.14 : 0.065).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 8, yRadius: 8).fill()
         }
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12, weight: chosen ? .semibold : .regular),
-            .foregroundColor: (chosen || shortcut != nil ? Palette.text : Palette.secondary)
+            .font: NSFont.systemFont(ofSize: inSidebar ? 13 : 12, weight: chosen ? .semibold : .regular),
+            .paragraphStyle: Self.style,
+            .foregroundColor: (chosen || shortcut != nil || inSidebar ? Palette.text : Palette.secondary)
                 .withAlphaComponent(isEnabled ? 1 : 0.4)
         ]
-        let size = (title as NSString).size(withAttributes: attrs)
+        let caption = (inSidebar && title == "All" ? "All results" : title) as NSString
+        let size = caption.size(withAttributes: attrs)
         let midY = bounds.midY
-        let shortcutWidth: CGFloat = shortcut == nil ? 0 : 32
-        let left = floor((bounds.width - size.width - shortcutWidth) / 2)
-        (title as NSString).draw(at: NSPoint(x: left, y: floor(midY - size.height / 2)), withAttributes: attrs)
-        if activeTab {
-            Palette.accent.setFill()
-            NSRect(x: max(4, left - 4), y: isFlipped ? bounds.maxY - 2 : 0,
-                   width: min(bounds.width - 8, ceil(size.width + 8)), height: 2).fill()
-        }
-        if let shortcut {
+        let shortcutWidth: CGFloat = shortcut != nil ? 32 : waiting > 0 ? 26 : 0
+        let left = inSidebar ? 36 : max(3, floor((bounds.width - size.width - shortcutWidth) / 2))
+        let frame = NSRect(x: left, y: floor(midY - size.height / 2),
+                           width: max(0, bounds.width - left - (hostFilter && chosen ? 30 : inSidebar ? 10 : 3)), height: ceil(size.height))
+        caption.draw(in: frame, withAttributes: attrs)
+        if hostFilter && chosen {
+            let check = NSBezierPath()
+            let x = bounds.maxX - 18
+            let sign: CGFloat = isFlipped ? -1 : 1
+            check.move(to: NSPoint(x: x - 4, y: midY))
+            check.line(to: NSPoint(x: x - 1, y: midY - 3 * sign))
+            check.line(to: NSPoint(x: x + 5, y: midY + 4 * sign))
+            check.lineWidth = 1.7
+            check.lineCapStyle = .round
+            check.lineJoinStyle = .round
+            Palette.accent.setStroke()
+            check.stroke()
+        } else if waiting > 0 {
+            let number = (waiting > 99 ? "99+" : String(waiting)) as NSString
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
+                .foregroundColor: Palette.text
+            ]
+            let size = number.size(withAttributes: attributes)
+            let width = max(18, ceil(size.width) + 8)
+            let rect = NSRect(x: bounds.width - width - (inSidebar ? 10 : 5), y: midY - 9, width: width, height: 18)
+            Palette.accent.withAlphaComponent(0.23).setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 9, yRadius: 9).fill()
+            number.draw(at: NSPoint(x: floor(rect.midX - size.width / 2), y: floor(midY - size.height / 2)),
+                        withAttributes: attributes)
+        } else if let shortcut {
             let key = NSRect(x: left + ceil(size.width) + 6, y: midY - 8, width: 26, height: 16)
             ShortcutKeycap.draw(shortcut, in: key, enabled: isEnabled)
         }
     }
+}
+
+private final class PickerSidebar: NSView {
+    override var isFlipped: Bool { true }
 }
 
 final class PickerView: NSView {
@@ -453,20 +650,20 @@ final class PickerView: NSView {
             for row in rowShortcuts.keys { refreshShortcut(at: row) }
         }
     }
-    let count = label("", size: 10, color: Palette.faint)
-    let status = label("Connecting to Rex…", size: 11, color: Palette.secondary)
-    let emptyTitle = label("Loading your workspace", size: 17, weight: .medium)
+    let count = label("", size: 11.5, color: Palette.secondary)
+    let status = label("Connecting to Rex…", size: 12, color: Palette.secondary)
+    let emptyTitle = label("Opening workspace…", size: 17, weight: .medium)
     let emptyDetail = label("Fetching sessions and projects…", size: 12, color: Palette.secondary)
     let empty = NSStackView()
     var scopes: [ScopeButton] = []
     let clear = NSButton()
     let actions = ScopeButton(title: "Actions", target: nil, action: nil)
     let dashboardButton = NSButton()
-    private let glass = icon("magnifyingglass", size: 20, color: Palette.secondary)
+    private let glass = icon("magnifyingglass", size: 19, color: Palette.accent)
     private var dashboardRoute: String?
     private var selectionKind: String?
     private var swapping = false
-    private let shortcuts = label("", size: 11, color: Palette.secondary)
+    private let shortcuts = label("", size: 11.5, color: Palette.secondary)
     let previewButton = ScopeButton(title: "Preview", target: nil, action: nil)
     let searchField = NSPopUpButton(frame: .zero, pullsDown: false)
     let directoryUp = NSButton()
@@ -478,24 +675,44 @@ final class PickerView: NSView {
     private let listArea = NSView()
     private let preview = PickerPreviewView(frame: .zero)
     private var separatorViews: [NSView] = []
-    private var directoryHeight: NSLayoutConstraint!
+    let refresh = NSButton()
+    var onHostSelected: ((PickerHostFilter) -> Void)?
+    private let workspace = NSView()
+    private let navigation = NSScrollView()
+    private let sidebar = PickerSidebar()
+    private let divider = NSView()
+    private let browseLabel = label("Browse", size: 11.5, weight: .semibold, color: Palette.faint)
+    private let hostsLabel = label("Hosts", size: 11.5, weight: .semibold, color: Palette.faint)
+    private let compactHosts = NSPopUpButton(frame: .zero, pullsDown: false)
+    private var hosts: [String]?
+    private var displayedFilter: PickerHostFilter?
+    private var navigationSize: NSSize?
+    private var filters: [PickerHostFilter] = []
+    private(set) var hostButtons: [ScopeButton] = []
     private(set) var previewVisible = false
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.cornerRadius = 16
+        layer?.cornerRadius = 20
         layer?.masksToBounds = true
         layer?.borderColor = Palette.border.cgColor
         layer?.borderWidth = 1
         // A solid themed surface avoids a full-window backdrop dependency.
         layer?.backgroundColor = Palette.background.cgColor
 
-        for view in [glass, search, clear, searchField, count, directoryBar, resultsArea, status] {
+        for view in [glass, search, clear, searchField, count, refresh, workspace, status] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
-        search.font = .systemFont(ofSize: 22, weight: .regular)
+        refresh.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Refresh")
+        refresh.isBordered = false
+        refresh.contentTintColor = Palette.secondary
+        refresh.toolTip = "Refresh (⌘R)"
+        refresh.setAccessibilityLabel("Refresh, Command R")
+        workspace.addSubview(directoryBar)
+        workspace.addSubview(resultsArea)
+        search.font = .systemFont(ofSize: 20, weight: .regular)
         search.textColor = Palette.text
         search.drawsBackground = false
         search.isBordered = false
@@ -507,7 +724,7 @@ final class PickerView: NSView {
         clear.contentTintColor = Palette.faint
         clear.isHidden = true
         searchField.controlSize = .small
-        searchField.font = .systemFont(ofSize: 11)
+        searchField.font = .systemFont(ofSize: 12)
         searchField.bezelStyle = .rounded
         searchField.isBordered = false
         searchField.setAccessibilityLabel("Search field")
@@ -516,26 +733,7 @@ final class PickerView: NSView {
             searchField.addItem(withTitle: title)
             searchField.lastItem?.representedObject = field
         }
-        let tabs = NSStackView()
-        tabs.orientation = .horizontal
-        tabs.spacing = 2
-        tabs.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(tabs)
-        let scopeWidths: [CGFloat] = [40, 70, 48, 52, 98, 68]
-        for (index, title) in ["All", "Sessions", "Tabs", "Panes", "Attention", "Projects"].enumerated() {
-            let button = ScopeButton(title: title, target: nil, action: nil)
-            button.isBordered = false
-            button.scopeTab = true
-            button.tag = index
-            button.chosen = index == 0
-            button.setAccessibilityLabel("\(title), Command \(index + 1)")
-            button.toolTip = "⌘\(index + 1)"
-            button.translatesAutoresizingMaskIntoConstraints = false
-            button.widthAnchor.constraint(equalToConstant: scopeWidths[index]).isActive = true
-            button.heightAnchor.constraint(equalToConstant: 28).isActive = true
-            tabs.addArrangedSubview(button)
-            scopes.append(button)
-        }
+        setupNavigation()
         let separator = NSView(), footerLine = NSView()
         separatorViews = [separator, footerLine]
         for line in [separator, footerLine] {
@@ -576,7 +774,7 @@ final class PickerView: NSView {
         table.allowsMultipleSelection = false
         table.focusRingType = .none
         table.setAccessibilityLabel("Sessions, tabs, panes and projects")
-        table.setAccessibilityHelp("Use the Up and Down arrows to navigate, Left to select a parent, or Right to select a child. Press Return to choose.")
+        table.setAccessibilityHelp("Use Up and Down for results, Control-Tab for tabs, Left for a parent and Right for a child. Press Return to switch.")
         table.onFocusChange = { [weak self] in self?.updateShortcutHints(resultsFocused: $0) }
         scroll.documentView = table
         scroll.drawsBackground = false
@@ -598,8 +796,6 @@ final class PickerView: NSView {
 
         directoryBar.isHidden = true
         updateSearchContext()
-        directoryHeight = directoryBar.heightAnchor.constraint(equalToConstant: 0)
-        directoryHeight.isActive = true
         directoryUp.isEnabled = false
         directoryUp.image = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: "Parent directory")
         directoryUp.contentTintColor = Palette.secondary
@@ -639,28 +835,174 @@ final class PickerView: NSView {
             glass.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 25), glass.topAnchor.constraint(equalTo: topAnchor, constant: 22), glass.widthAnchor.constraint(equalToConstant: 21), glass.heightAnchor.constraint(equalToConstant: 24),
             dashboardButton.centerXAnchor.constraint(equalTo: glass.centerXAnchor), dashboardButton.centerYAnchor.constraint(equalTo: glass.centerYAnchor), dashboardButton.widthAnchor.constraint(equalToConstant: 30), dashboardButton.heightAnchor.constraint(equalToConstant: 30),
             search.leadingAnchor.constraint(equalTo: glass.trailingAnchor, constant: 12), search.trailingAnchor.constraint(equalTo: clear.leadingAnchor, constant: -6), search.centerYAnchor.constraint(equalTo: glass.centerYAnchor), search.heightAnchor.constraint(equalToConstant: 32),
-            clear.trailingAnchor.constraint(equalTo: searchField.leadingAnchor, constant: -8), clear.centerYAnchor.constraint(equalTo: glass.centerYAnchor), clear.widthAnchor.constraint(equalToConstant: 22), clear.heightAnchor.constraint(equalToConstant: 24),
-            searchField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20), searchField.centerYAnchor.constraint(equalTo: glass.centerYAnchor), searchField.widthAnchor.constraint(equalToConstant: 98), searchField.heightAnchor.constraint(equalToConstant: 26),
-            tabs.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16), tabs.topAnchor.constraint(equalTo: search.bottomAnchor, constant: 11),
-            count.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -25), count.centerYAnchor.constraint(equalTo: tabs.centerYAnchor),
-            count.leadingAnchor.constraint(greaterThanOrEqualTo: tabs.trailingAnchor, constant: 8),
-            separator.topAnchor.constraint(equalTo: tabs.bottomAnchor),
-            directoryBar.topAnchor.constraint(equalTo: separator.bottomAnchor), directoryBar.leadingAnchor.constraint(equalTo: leadingAnchor), directoryBar.trailingAnchor.constraint(equalTo: trailingAnchor),
-            resultsArea.topAnchor.constraint(equalTo: directoryBar.bottomAnchor, constant: 7), resultsArea.leadingAnchor.constraint(equalTo: leadingAnchor), resultsArea.trailingAnchor.constraint(equalTo: trailingAnchor), resultsArea.bottomAnchor.constraint(equalTo: footerLine.topAnchor, constant: -7),
-            footerLine.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -42),
+            clear.trailingAnchor.constraint(equalTo: count.leadingAnchor, constant: -8), clear.centerYAnchor.constraint(equalTo: glass.centerYAnchor), clear.widthAnchor.constraint(equalToConstant: 22), clear.heightAnchor.constraint(equalToConstant: 24),
+            count.trailingAnchor.constraint(equalTo: searchField.leadingAnchor, constant: -12),
+            count.centerYAnchor.constraint(equalTo: glass.centerYAnchor),
+            refresh.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16), refresh.centerYAnchor.constraint(equalTo: glass.centerYAnchor),
+            refresh.widthAnchor.constraint(equalToConstant: 30), refresh.heightAnchor.constraint(equalToConstant: 30),
+            searchField.trailingAnchor.constraint(equalTo: refresh.leadingAnchor, constant: -8), searchField.centerYAnchor.constraint(equalTo: glass.centerYAnchor), searchField.widthAnchor.constraint(equalToConstant: 100), searchField.heightAnchor.constraint(equalToConstant: 26),
+            separator.topAnchor.constraint(equalTo: topAnchor, constant: 67),
+            workspace.topAnchor.constraint(equalTo: separator.bottomAnchor), workspace.leadingAnchor.constraint(equalTo: leadingAnchor),
+            workspace.trailingAnchor.constraint(equalTo: trailingAnchor), workspace.bottomAnchor.constraint(equalTo: footerLine.topAnchor),
+            footerLine.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -46),
             status.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 25), status.centerYAnchor.constraint(equalTo: shortcuts.centerYAnchor), status.trailingAnchor.constraint(lessThanOrEqualTo: shortcuts.leadingAnchor, constant: -15),
-            shortcuts.trailingAnchor.constraint(equalTo: previewButton.leadingAnchor, constant: -12), shortcuts.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -15),
+            shortcuts.trailingAnchor.constraint(equalTo: previewButton.leadingAnchor, constant: -12), shortcuts.centerYAnchor.constraint(equalTo: bottomAnchor, constant: -23),
             previewButton.trailingAnchor.constraint(equalTo: actions.leadingAnchor, constant: -6), previewButton.centerYAnchor.constraint(equalTo: shortcuts.centerYAnchor), previewButton.widthAnchor.constraint(equalToConstant: 92), previewButton.heightAnchor.constraint(equalToConstant: 28),
             actions.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -17), actions.centerYAnchor.constraint(equalTo: shortcuts.centerYAnchor), actions.widthAnchor.constraint(equalToConstant: 90), actions.heightAnchor.constraint(equalToConstant: 28),
             empty.centerXAnchor.constraint(equalTo: listArea.centerXAnchor), empty.centerYAnchor.constraint(equalTo: listArea.centerYAnchor), empty.widthAnchor.constraint(lessThanOrEqualTo: listArea.widthAnchor, constant: -64)
         ])
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        count.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        search.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        count.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         emptyDetail.maximumNumberOfLines = 3
         emptyDetail.lineBreakMode = .byWordWrapping
         emptyDetail.alignment = .center
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func setupNavigation() {
+        navigation.drawsBackground = true
+        navigation.backgroundColor = Palette.insetBackground
+        navigation.hasVerticalScroller = true
+        navigation.scrollerStyle = .overlay
+        navigation.automaticallyAdjustsContentInsets = false
+        navigation.documentView = sidebar
+        workspace.addSubview(navigation)
+        divider.wantsLayer = true
+        divider.layer?.backgroundColor = Palette.line.cgColor
+        workspace.addSubview(divider)
+        for label in [browseLabel, hostsLabel] {
+            label.translatesAutoresizingMaskIntoConstraints = true
+            sidebar.addSubview(label)
+        }
+        let symbols = ["square.grid.2x2", "square.stack.3d.up", "macwindow", "terminal", "bell", "folder"]
+        for (index, title) in ["All", "Sessions", "Tabs", "Panes", "Attention", "Projects"].enumerated() {
+            let button = ScopeButton(title: title, target: nil, action: nil)
+            button.isBordered = false
+            button.setSymbol(symbols[index])
+            button.tag = index
+            button.chosen = index == 0
+            button.setAccessibilityLabel("\(title), Command \(index + 1)")
+            button.toolTip = "\(title) (⌘\(index + 1))"
+            sidebar.addSubview(button)
+            scopes.append(button)
+        }
+        scopes[2].toolTip = "Tabs (⌘3) · Move between matching tabs with Control-Tab"
+        compactHosts.controlSize = .small
+        compactHosts.isBordered = false
+        compactHosts.font = .systemFont(ofSize: 12)
+        compactHosts.setAccessibilityLabel("Filter by host")
+        compactHosts.target = self
+        compactHosts.action = #selector(selectHost(_:))
+        sidebar.addSubview(compactHosts)
+        updateHosts([])
+    }
+
+    /// Build controls only when the catalog changes, never on every keystroke.
+    func updateHosts(_ names: [String]) {
+        guard hosts != names else { return }
+        hosts = names
+        for button in hostButtons { button.removeFromSuperview() }
+        hostButtons.removeAll()
+        compactHosts.removeAllItems()
+        filters = [.all, .local, .remote] + names.map(PickerHostFilter.named).filter { $0.prefix != nil }
+        for (index, filter) in filters.enumerated() {
+            let button = ScopeButton(title: filter.title, target: self, action: #selector(selectHost(_:)))
+            button.isBordered = false
+            button.tag = index
+            button.hostFilter = true
+            button.setSymbol(filter.symbol)
+            button.inSidebar = true
+            button.toolTip = filter.title
+            button.setAccessibilityLabel("Filter by host, " + filter.title)
+            sidebar.addSubview(button)
+            hostButtons.append(button)
+            let item = NSMenuItem(title: filter.title, action: nil, keyEquivalent: "")
+            item.tag = index
+            compactHosts.menu?.addItem(item)
+        }
+        displayedFilter = nil
+        navigationSize = nil
+        syncHostFilter()
+        needsLayout = true
+    }
+
+    func resetNavigation() {
+        navigation.contentView.scroll(to: .zero)
+        navigation.reflectScrolledClipView(navigation.contentView)
+        syncHostFilter()
+    }
+
+    func syncHostFilter() {
+        let filter = PickerHostFilter.split(search.stringValue).filter
+        guard displayedFilter != filter else { return }
+        displayedFilter = filter
+        let selected = filters.firstIndex { candidate in
+            if case let .named(name) = candidate, case let .named(value) = filter {
+                return name.lowercased() == value.lowercased()
+            }
+            return candidate == filter
+        }
+        for button in hostButtons {
+            button.chosen = button.tag == selected
+        }
+        // An unknown or partially typed h: filter is still remote. Never
+        // change a menu item's title or append unverified names while typing.
+        let compactIndex = selected ?? filters.firstIndex(of: .remote) ?? 0
+        if compactHosts.indexOfSelectedItem != compactIndex { compactHosts.selectItem(at: compactIndex) }
+    }
+
+    @objc private func selectHost(_ sender: NSControl) {
+        let index = (sender as? NSPopUpButton)?.selectedItem?.tag ?? sender.tag
+        guard filters.indices.contains(index), directoryBar.isHidden else { return }
+        onHostSelected?(filters[index])
+        displayedFilter = nil
+        syncHostFilter()
+    }
+
+    func enableHostFilters(_ enabled: Bool) {
+        compactHosts.isEnabled = enabled
+        for button in hostButtons { button.isEnabled = enabled }
+    }
+
+    private func layoutNavigation() {
+        guard navigationSize != workspace.bounds.size else { return }
+        navigationSize = workspace.bounds.size
+        let width = workspace.bounds.width, height = workspace.bounds.height
+        let wide = width >= 900 && height >= 400
+        let side: CGFloat = wide ? 178 : 0
+        let top: CGFloat = wide ? 0 : 44
+        let bar: CGFloat = directoryBar.isHidden ? 0 : 40
+        navigation.frame = NSRect(x: 0, y: wide ? 0 : height - top, width: wide ? side : width,
+                                  height: wide ? height : top)
+        divider.frame = wide ? NSRect(x: side, y: 0, width: 1, height: height)
+                             : NSRect(x: 0, y: height - top, width: width, height: 1)
+        let showHosts = directoryBar.isHidden
+        let bottom = 294 + CGFloat(hostButtons.count) * 34
+        sidebar.frame = NSRect(x: 0, y: 0, width: navigation.bounds.width,
+                               height: wide && showHosts ? max(height, bottom + 12) : navigation.bounds.height)
+        browseLabel.isHidden = !wide
+        browseLabel.frame = NSRect(x: 23, y: 16, width: 130, height: 18)
+        hostsLabel.isHidden = !wide || !showHosts
+        hostsLabel.frame = NSRect(x: 23, y: 270, width: 130, height: 18)
+        let widths: [CGFloat] = [44, 75, 53, 60, 106, 77]
+        var x: CGFloat = 10
+        for (index, button) in scopes.enumerated() {
+            button.inSidebar = wide
+            button.frame = wide
+                ? NSRect(x: 10, y: 40 + CGFloat(index) * 35, width: side - 20, height: 34)
+                : NSRect(x: x, y: 7, width: widths[index], height: 30)
+            x += widths[index] + 2
+        }
+        compactHosts.isHidden = wide || !showHosts || width < x + 120
+        compactHosts.frame = NSRect(x: max(x, width - 145), y: 8, width: min(130, max(0, width - x - 12)), height: 28)
+        for (index, button) in hostButtons.enumerated() {
+            button.isHidden = !wide || !showHosts
+            button.frame = NSRect(x: 10, y: 294 + CGFloat(index) * 34, width: 158, height: 33)
+        }
+        directoryBar.frame = NSRect(x: side, y: height - top - bar, width: width - side, height: bar)
+        resultsArea.frame = NSRect(x: side, y: 8, width: width - side, height: max(0, height - top - bar - 16))
+    }
 
     func refreshTheme() {
         // CGColors are resolved values, unlike the dynamic NSColors retained
@@ -668,12 +1010,15 @@ final class PickerView: NSView {
         layer?.backgroundColor = Palette.background.cgColor
         layer?.borderColor = Palette.border.cgColor
         for line in separatorViews { line.layer?.backgroundColor = Palette.line.cgColor }
+        navigation.backgroundColor = Palette.insetBackground
+        divider.layer?.backgroundColor = Palette.line.cgColor
         preview.refreshTheme()
         Palette.invalidate(view: self)
     }
 
     override func layout() {
         super.layout()
+        layoutNavigation()
         let frames = PickerGeometry.contentFrames(in: resultsArea.bounds, preview: previewVisible)
         let previousSize = scroll.contentSize
         listArea.frame = frames.list
@@ -717,7 +1062,7 @@ final class PickerView: NSView {
             prompt = dashboardRoute + " · Search targets…"
             search.setAccessibilityLabel("Search targets for " + dashboardRoute)
         } else if directoryBar.isHidden {
-            prompt = "Search your workspace…"
+            prompt = "Find a session, tab, pane or project…"
             search.setAccessibilityLabel("Search sessions, tabs, panes and projects")
         } else {
             prompt = "Search projects…"
@@ -740,6 +1085,26 @@ final class PickerView: NSView {
         guard row >= 0, row < table.numberOfRows,
               let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? PickerCell else { return }
         applyShortcut(to: cell, row: row)
+    }
+
+    /// Keep a selected child's host and parentage visible even when the user
+    /// scrolls its session out of view. Walk preceding parents only.
+    static func location(in rows: [PickerItem], row: Int) -> String {
+        guard rows.indices.contains(row), !rows[row].contextOnly else { return "" }
+        let item = rows[row]
+        if item.kind == "directory" { return item.path }
+        guard item.kind != "create" else { return "" }
+        var names = [item.rowTitle]
+        var parent = item.parentID
+        if parent != nil {
+            for ancestor in rows[..<row].reversed() where ancestor.id == parent {
+                names.append(ancestor.rowTitle)
+                parent = ancestor.parentID
+                if parent == nil { break }
+            }
+        }
+        names.append(item.hostLabel ?? "This Mac")
+        return names.reversed().joined(separator: "   ›   ")
     }
 
     func setSelectionHint(kind: String?, swapping: Bool = false) {
@@ -770,8 +1135,9 @@ final class PickerView: NSView {
     func setDirectoryVisible(_ visible: Bool) {
         guard directoryBar.isHidden == visible else { return }
         directoryBar.isHidden = !visible
+        navigationSize = nil
         updateSearchContext()
-        directoryHeight.constant = visible ? 36 : 0
+        syncHostFilter()
         needsLayout = true
     }
 

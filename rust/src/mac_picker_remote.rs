@@ -135,13 +135,37 @@ struct HostList {
 }
 
 type RuntimeBySession = BTreeMap<String, BTreeMap<String, RemotePaneRuntime>>;
+type Layouts = BTreeMap<String, Vec<RemoteWindow>>;
+
+/// Hints for the next bootstrap, never authoritative. Keep only the first
+/// batch. A changed declaration or replaced socket must start cold.
+#[derive(Clone)]
+struct InventoryHint {
+    ids: Vec<String>,
+    tunnel: Option<PathBuf>,
+    socket: Option<(u64, u64)>,
+}
+
+type Hints = BTreeMap<Host, InventoryHint>;
+
+struct Inventory {
+    rows: Vec<RemoteSession>,
+    layouts: Layouts,
+}
+
+#[derive(Debug)]
+enum InventoryError {
+    Unavailable,
+    Changed,
+}
 
 enum Update {
     Hosts(HostList),
     Sessions(Host, Option<Vec<RemoteSession>>),
+    HostChanged(Host),
     AppSessions(Vec<(Host, Vec<RemoteSession>)>),
     SessionsReady,
-    Layouts(LayoutJob, BTreeMap<String, Vec<RemoteWindow>>),
+    Layouts(LayoutJob, Layouts),
     Metadata(LayoutJob, RuntimeBySession),
     DiscoveryFailed,
 }
@@ -273,6 +297,7 @@ impl Notices {
 #[derive(Default)]
 pub(super) struct RemoteCatalog {
     sessions: BTreeMap<Host, Vec<RemoteSession>>,
+    hints: Hints,
     worker: Option<Worker>,
     complete_inventory: bool,
     /// One kept connection per remote host, for Enter only (M-798).
@@ -297,9 +322,10 @@ impl RemoteCatalog {
                    native_catalog: bool) {
         // Before the early return: every open, a quick reopen included, touches them.
         self.keep_enter_connections(app);
-        // Opens share all work. A deliberate refresh needs a fresh inventory,
-        // and repeated refreshes can share that inventory while it is pending.
-        if self.worker.as_ref().is_some_and(|w| !explicit || (w.explicit && w.discovering_sessions)) {
+        // Opens from the same connections share work. A deliberate refresh
+        // needs a fresh inventory, and repeated refreshes can share it.
+        if self.worker.as_ref().is_some_and(|w| !w.cancelled.load(Ordering::Relaxed)
+            && (!explicit || (w.explicit && w.discovering_sessions))) {
             return;
         }
         let retiring = self.worker.take().map(|worker| {
@@ -307,6 +333,8 @@ impl RemoteCatalog {
             worker.thread
         });
         let (sender, receiver) = mpsc::channel();
+        let hints = self.hints.clone();
+        let app_servers = self.app_servers.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = cancelled.clone();
         let mut cold_app = app.filter(|_| !self.tried_app_catalog && self.sessions.values().all(Vec::is_empty)).cloned();
@@ -327,7 +355,8 @@ impl RemoteCatalog {
                     let _ = thread.join();
                 }
                 if !worker_cancelled.load(Ordering::Relaxed) {
-                    run_refresh(sender, local_host_id.as_deref(), &worker_cancelled, cold_app);
+                    run_refresh(sender, local_host_id.as_deref(), &worker_cancelled, cold_app,
+                                app_servers.as_ref(), &hints);
                 }
             })
         {
@@ -350,7 +379,11 @@ impl RemoteCatalog {
     /// live rows starts it.
     fn keep_enter_connections(&mut self, app: Option<&LocalApp>) {
         // Without the app no remote tab can be switched, so there is nothing to keep warm.
-        let Some(app) = app else { return };
+        let Some(app) = app else {
+            self.enter_owner = None;
+            self.connections.retain_routes([]);
+            return;
+        };
         self.connections.retain_app(app);
         self.enter_owner = rex::resolve_binary().ok().map(|binary| (binary, app.clone()));
         self.ensure_enter_connections();
@@ -370,6 +403,10 @@ impl RemoteCatalog {
     fn enter_routes(&self) -> Vec<EnterRoute> {
         let mut routes: Vec<EnterRoute> = Vec::new();
         for (host, rows) in &self.sessions {
+            // Reserve the bounded pool for routes this Mac can switch to.
+            if self.app_servers.as_ref().is_some_and(|names| !names.contains(&host.label)) {
+                continue;
+            }
             let live = rows.iter().find(|row| !row.stale && !row.info.host_id.is_empty());
             let Some(row) = live.or_else(|| rows.iter().find(|row| !row.info.host_id.is_empty())) else { continue };
             let tunnel = row.info.tunnel.clone().filter(|path| is_ssh_tunnel(path));
@@ -396,7 +433,16 @@ impl RemoteCatalog {
 
     /// Replace the previous opening's hints, including when a CLI launch omits them.
     pub fn set_app_context(&mut self, app: Option<&LocalApp>, context: &rex::RexContext, servers: Option<&str>) {
-        self.app_servers = servers.and_then(|names| serde_json::from_str(names).ok());
+        let servers = servers.and_then(|names| serde_json::from_str(names).ok());
+        if self.app_servers != servers || self.enter_owner.as_ref().is_some_and(|(_, old)| Some(old) != app) {
+            // A disconnect/reconnect can happen while an old inventory is
+            // stalled. Don't let it block rediscovery or publish late answers.
+            if let Some(worker) = &self.worker {
+                worker.cancelled.store(true, Ordering::Relaxed);
+            }
+            self.tried_app_catalog = false;
+        }
+        self.app_servers = servers;
         self.clients.retain(app, &context.client_id, &focus::home_server(context), self.app_servers.as_ref());
     }
 
@@ -523,6 +569,10 @@ impl RemoteCatalog {
         self.clients.drain();
         let mut changed = false;
         while let Some(worker) = &self.worker {
+            if worker.cancelled.load(Ordering::Relaxed) {
+                // refresh() takes the handle and joins it off the picker thread.
+                break;
+            }
             match worker.receiver.try_recv() {
                 Ok(update) => changed |= self.apply(update),
                 Err(TryRecvError::Empty) => break,
@@ -536,7 +586,7 @@ impl RemoteCatalog {
     }
 
     fn apply(&mut self, update: Update) -> bool {
-        if let Update::Sessions(host, _) = &update {
+        if let Update::Sessions(host, _) | Update::HostChanged(host) = &update {
             if let Some(answered) = self.worker.as_mut().and_then(|w| w.answered_before_app.as_mut()) {
                 answered.insert(host.label.clone());
             }
@@ -578,11 +628,15 @@ impl RemoteCatalog {
                     .retain(|host, sessions| match listed.get(host.label.as_str()) {
                         Some(current) if *current == host => true,
                         None if !list.complete => {
+                            self.hints.remove(host);
                             changed |= mark_stale(sessions.iter_mut());
                             true
                         }
                         _ => {
                             changed |= !sessions.is_empty();
+                            self.clients.forget_host(&host.label);
+                            self.hints.remove(host);
+                            self.confirmed.remove(&host.label);
                             false
                         }
                     });
@@ -596,20 +650,38 @@ impl RemoteCatalog {
                 changed
             }
             Update::Sessions(host, Some(sessions)) => {
-                let answered = !sessions.is_empty();
-                if answered {
+                if let Some(first) = sessions.first() {
+                    if self.sessions.get(&host).and_then(|rows| rows.first()).is_some_and(|old|
+                            old.info.host_id != first.info.host_id || old.info.tunnel != first.info.tunnel) {
+                        self.clients.forget_host(&host.label);
+                    }
+                    self.hints.insert(host.clone(), InventoryHint {
+                        ids: sessions.iter().take(LAYOUT_BATCH_SIZE).map(|s| s.info.session_id.clone()).collect(),
+                        tunnel: first.info.tunnel.clone(),
+                        socket: socket_identity(first.info.tunnel.as_deref()),
+                    });
                     self.confirmed.insert(host.label.clone(), self.refresh_generation);
+                } else {
+                    self.forget_route(&host);
                 }
                 let changed = self.store_sessions(host, sessions);
                 // A fresh inventory starts the host's Enter connection on a fresh
-                // helper's first open, or one that ended since (M-798).
-                if answered {
-                    self.ensure_enter_connections();
-                }
+                // helper's first open. An empty one frees the slot immediately.
+                self.ensure_enter_connections();
+                changed
+            }
+            Update::HostChanged(host) => {
+                // This is a positive identity mismatch. Unlike a timeout,
+                // neither stale rows nor a live connection are safe to reuse.
+                self.complete_inventory = false;
+                self.forget_route(&host);
+                let changed = self.store_sessions(host, Vec::new());
+                self.ensure_enter_connections();
                 changed
             }
             Update::Sessions(host, None) => {
                 self.complete_inventory = false;
+                self.hints.remove(&host);
                 mark_stale(self.sessions.get_mut(&host).into_iter().flatten())
             }
             Update::Layouts(job, mut layouts) => {
@@ -655,9 +727,16 @@ impl RemoteCatalog {
             }
             Update::DiscoveryFailed => {
                 self.complete_inventory = false;
+                self.hints.clear();
                 mark_stale(self.sessions.values_mut().flatten())
             }
         }
+    }
+
+    fn forget_route(&mut self, host: &Host) {
+        self.clients.forget_host(&host.label);
+        self.hints.remove(host);
+        self.confirmed.remove(&host.label);
     }
 
     fn store_sessions(&mut self, host: Host, mut sessions: Vec<RemoteSession>) -> bool {
@@ -762,7 +841,7 @@ impl Drop for RemoteCatalog {
 }
 
 fn run_refresh(sender: Sender<Update>, local_host_id: Option<&str>, cancelled: &AtomicBool,
-               cold_app: Option<LocalApp>) {
+               cold_app: Option<LocalApp>, app_servers: Option<&HashSet<String>>, hints: &Hints) {
     let work = rex::resolve_binary().and_then(|binary| {
         let data = request(
             &binary,
@@ -777,7 +856,13 @@ fn run_refresh(sender: Sender<Update>, local_host_id: Option<&str>, cancelled: &
         let _ = sender.send(Update::DiscoveryFailed);
         return;
     };
-    let hosts = list.hosts.clone();
+    let mut hosts = list.hosts.clone();
+    // First serve the labels the Mac can actually switch to, then known
+    // responsive hosts. A few offline registrations needn't occupy every slot.
+    hosts.sort_by_key(|host| (
+        app_servers.is_some_and(|names| !names.contains(&host.label)),
+        !hints.contains_key(host),
+    ));
     if sender.send(Update::Hosts(list)).is_err() {
         return;
     }
@@ -810,11 +895,11 @@ fn run_refresh(sender: Sender<Update>, local_host_id: Option<&str>, cancelled: &
             let sender = &sender;
             let _ = thread::Builder::new().spawn_scoped(scope, move || loop {
                 let next = layout_receiver.lock().unwrap().recv();
-                let Ok((job, sessions)) = next else { break };
+                let Ok((job, sessions, available)) = next else { break };
                 if cancelled.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Some(metadata) = collect_layout(binary, sender, job, sessions, cancelled) {
+                if let Some(metadata) = collect_layout(binary, sender, job, sessions, available, cancelled) {
                     let _ = metadata_sender.send(metadata);
                 }
             });
@@ -833,6 +918,7 @@ fn run_refresh(sender: Sender<Update>, local_host_id: Option<&str>, cancelled: &
             hosts,
             local_host_id,
             cancelled,
+            hints,
             ssh_tunnels,
             |host, aliases, sessions| {
                 if let Some(layout) = publish_sessions(&sender, host, aliases, sessions) {
@@ -850,45 +936,54 @@ fn publish_sessions(
     sender: &Sender<Update>,
     host: Host,
     aliases: Vec<Host>,
-    sessions: Option<Vec<RemoteSession>>,
-) -> Option<(LayoutJob, Vec<String>)> {
-    // Queue each alias's inventory before layout or metadata can arrive.
-    if let Some(rows) = &sessions {
-        for alias in &aliases {
-            let mut aliased = rows.clone();
-            for row in &mut aliased {
-                row.info.host.clone_from(&alias.label);
-            }
-            sender
-                .send(Update::Sessions(alias.clone(), Some(aliased)))
-                .ok()?;
+    inventory: Result<Inventory, InventoryError>,
+) -> Option<(LayoutJob, Vec<String>, Layouts)> {
+    let Inventory { rows, layouts } = match inventory {
+        Ok(inventory) => inventory,
+        Err(error) => {
+            let _ = sender.send(match error {
+                InventoryError::Changed => Update::HostChanged(host),
+                InventoryError::Unavailable => Update::Sessions(host, None),
+            });
+            return None;
         }
+    };
+    // Queue each alias's inventory before layout or metadata can arrive.
+    for alias in &aliases {
+        let mut aliased = rows.clone();
+        for row in &mut aliased {
+            row.info.host.clone_from(&alias.label);
+        }
+        sender.send(Update::Sessions(alias.clone(), Some(aliased))).ok()?;
     }
-    let layout = sessions.as_ref().and_then(|rows| {
-        let first = rows.first()?;
+    let layout = rows.first().map(|first| {
         let route = LayoutJob {
             host: host.clone(),
             aliases,
             host_id: first.info.host_id.clone(),
             tunnel: first.info.tunnel.clone(),
         };
-        let ids = rows.iter().map(|row| row.info.session_id.clone()).collect();
-        Some((route, ids))
+        let ids = rows.iter().filter(|row| !layouts.contains_key(&row.info.session_id))
+            .map(|row| row.info.session_id.clone()).collect();
+        (route, ids, layouts)
     });
-    sender.send(Update::Sessions(host, sessions)).ok()?;
+    sender.send(Update::Sessions(host, Some(rows))).ok()?;
     layout
 }
 
-// A session-only bootstrap returns identity and the inventory in one RPC.
-// Passing a JSON empty array avoids attaching this short-lived CLI to any
-// session (an empty Lua table would be encoded as an object).
+// Bootstrap always returns identity and the complete session inventory.
+// On a repeat visit, ask for the known sessions' views in that same RPC.
+// Cold probes and session-only checks attach nothing. The short-lived CLI
+// exits before any Enter or metadata work and leaves no subscription.
 fn session_inventory(
     binary: &Path,
     endpoint: &str,
+    ids: &[String],
     timeout: Duration,
     cancelled: impl Fn() -> bool,
 ) -> Result<Value, String> {
     let start = Instant::now();
+    let args = json!({"event_scope":"session","attach_session_ids":ids}).to_string();
     let result = request(
         binary,
         Some(endpoint),
@@ -896,7 +991,7 @@ fn session_inventory(
             "api",
             "call",
             "session.bootstrap",
-            r#"{"event_scope":"session","attach_session_ids":[]}"#,
+            &args,
         ],
         timeout,
         &cancelled,
@@ -905,7 +1000,10 @@ fn session_inventory(
         Ok(value) => value,
         Err(error)
             if error.contains("code=method_not_found")
-                || error.contains("unknown field \"attach_session_ids\"") =>
+                || error.contains("unknown field \"attach_session_ids\"")
+                // A raw view includes layout geometry. The compact Lua reader
+                // can still handle a catalog too large for this optimization.
+                || (!ids.is_empty() && error.contains("command output exceeded its limit")) =>
         {
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() || cancelled() {
@@ -936,6 +1034,9 @@ fn session_inventory(
         *sessions = Value::Array(Vec::new());
     }
     list["host_id"] = host_id;
+    if !ids.is_empty() {
+        list["attached_sessions"] = bootstrap["attached_sessions"].take();
+    }
     Ok(list)
 }
 
@@ -944,18 +1045,22 @@ fn refresh_sessions(
     hosts: Vec<Host>,
     local_host_id: Option<&str>,
     cancelled: &AtomicBool,
+    hints: &Hints,
     list_tunnels: impl FnOnce() -> Vec<PathBuf>,
-    publish: impl Fn(Host, Vec<Host>, Option<Vec<RemoteSession>>) + Sync,
+    publish: impl Fn(Host, Vec<Host>, Result<Inventory, InventoryError>) + Sync,
 ) {
     let collect_host = |host: Host| {
-        let sessions = session_inventory(binary, &host.label, REFRESH_TIMEOUT, || {
+        let ids = hints.get(&host).filter(|hint| hint.tunnel.is_none())
+            .map_or(&[][..], |hint| hint.ids.as_slice());
+        let inventory = session_inventory(binary, &host.label, ids, REFRESH_TIMEOUT, || {
             cancelled.load(Ordering::Relaxed)
         })
-        .and_then(|data| read_sessions(&host, &data, local_host_id));
-        publish(host, Vec::new(), sessions.ok());
+        .map_err(|_| InventoryError::Unavailable)
+        .and_then(|data| read_inventory(&host, &data, local_host_id, ids));
+        publish(host, Vec::new(), inventory);
     };
     let via_tunnel = |host: &Host| host.uses_ssh() && !host.host_id.is_empty();
-    let sockets = if hosts.iter().any(via_tunnel) {
+    let mut sockets = if hosts.iter().any(via_tunnel) {
         list_tunnels()
     } else {
         Vec::new()
@@ -965,6 +1070,15 @@ fn refresh_sessions(
         return;
     }
     let (tunneled, direct): (Vec<_>, Vec<_>) = hosts.into_iter().partition(via_tunnel);
+    // Probe previously verified forwards first. The same filename can be
+    // reused by another SSH process, so both device and inode must still match.
+    let known: HashMap<_, _> = tunneled.iter().filter_map(|host| {
+        let (host, hint) = hints.get_key_value(host)?;
+        let socket = hint.tunnel.as_deref()?;
+        (hint.socket.is_some() && socket_identity(Some(socket)) == hint.socket)
+            .then_some((socket, (host, hint.ids.as_slice())))
+    }).collect();
+    sockets.sort_by_key(|socket| !known.contains_key(socket.as_path()));
     // A stale forward can take its entire probe timeout. Hosts which don't
     // need an SSH tunnel should publish while that probe is still running.
     let direct_workers = direct.len().min(HOST_WORKERS / 2);
@@ -983,7 +1097,9 @@ fn refresh_sessions(
             let Some(endpoint) = socket.to_str() else {
                 return;
             };
-            let Ok(data) = session_inventory(binary, endpoint, TUNNEL_PROBE_TIMEOUT, stop) else {
+            let hint = known.get(socket.as_path());
+            let ids = hint.map_or(&[][..], |(_, ids)| *ids);
+            let Ok(data) = session_inventory(binary, endpoint, ids, TUNNEL_PROBE_TIMEOUT, stop) else {
                 return;
             };
             let host_id = string(&data["host_id"]);
@@ -992,10 +1108,11 @@ fn refresh_sessions(
             }
             let mut matching = tunneled.iter().filter(|host| host.host_id == host_id);
             let Some(host) = matching.next() else { return };
-            let Ok(mut sessions) = read_sessions(host, &data, local_host_id) else {
+            let ids = if hint.is_some_and(|(h, _)| h.host_id == host_id) { ids } else { &[] };
+            let Ok(mut inventory) = read_inventory(host, &data, local_host_id, ids) else {
                 return;
             };
-            for session in &mut sessions {
+            for session in &mut inventory.rows {
                 session.info.tunnel = Some(socket.clone());
             }
             let mut seen = resolved.lock().unwrap();
@@ -1009,7 +1126,7 @@ fn refresh_sessions(
                 all_resolved.store(true, Ordering::Relaxed);
             }
             drop(seen);
-            publish(host.clone(), aliases, Some(sessions));
+            publish(host.clone(), aliases, Ok(inventory));
         });
         let resolved = resolved.into_inner().unwrap();
         let remaining = tunneled
@@ -1028,10 +1145,10 @@ fn collect_layout(
     sender: &Sender<Update>,
     job: LayoutJob,
     session_ids: Vec<String>,
+    mut layouts: Layouts,
     cancelled: &AtomicBool,
 ) -> Option<MetadataJob> {
     let deadline = Instant::now() + REFRESH_TIMEOUT;
-    let mut layouts = BTreeMap::new();
     for ids in session_ids.chunks(LAYOUT_BATCH_SIZE) {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() || cancelled.load(Ordering::Relaxed) {
@@ -1048,7 +1165,7 @@ fn collect_layout(
         if data["host_id"] != job.host_id {
             break;
         }
-        layouts.extend(read_layouts(&job.host_id, &data));
+        layouts.extend(read_layouts(&job.host_id, &data).into_iter().filter(|(id, _)| ids.contains(id)));
     }
     let panes = metadata_panes(&layouts);
     if !job.publish(sender, layouts, Update::Layouts) {
@@ -1237,17 +1354,27 @@ fn string(value: &Value) -> &str {
 }
 
 fn host_list(value: &Value, local_host_id: Option<&str>) -> Result<HostList, String> {
-    let entries = value["hosts"]
-        .as_array()
-        .or_else(|| value.as_array())
-        .ok_or("Rex host list is missing its hosts array")?;
+    // Rex can encode an empty list as null. Require an explicit home status
+    // before treating that as a successful answer about the last host.
+    let entries: &[Value] = match value.get("hosts").unwrap_or(value) {
+        Value::Array(entries) => entries,
+        Value::Null if value["home"]["reached"].is_boolean() => &[],
+        _ => return Err("Rex host list is missing its hosts array".into()),
+    };
+    // A disconnected home can return cached registrations. They are usable,
+    // but their absence doesn't prove that a previously known host was removed.
+    let mut complete = value["home"]["reached"] != false;
     let mut labels = HashSet::new();
     let mut hosts = Vec::new();
     for entry in entries {
         let entry = entry.get("host").unwrap_or(entry);
         let label = string(&entry["label"]);
         let host_id = string(&entry["host_id"]);
-        if label.is_empty() || local_host_id == Some(host_id) || !labels.insert(label.to_owned()) {
+        if label.is_empty() || !labels.insert(label) {
+            complete = false;
+            continue;
+        }
+        if local_host_id == Some(host_id) {
             continue;
         }
         let endpoints = entry["endpoints"]
@@ -1265,9 +1392,6 @@ fn host_list(value: &Value, local_host_id: Option<&str>) -> Result<HostList, Str
             endpoints,
         });
     }
-    // A disconnected home can return cached registrations. They are usable,
-    // but their absence doesn't prove that a previously known host was removed.
-    let complete = value["home"]["reached"] != false;
     Ok(HostList { hosts, complete })
 }
 
@@ -1292,32 +1416,34 @@ fn read_sessions(
     host: &Host,
     value: &Value,
     local_host_id: Option<&str>,
-) -> Result<Vec<RemoteSession>, String> {
+) -> Result<Vec<RemoteSession>, InventoryError> {
     let host_id = string(&value["host_id"]);
     if host_id.is_empty() {
-        return Err("Rex server did not report a host ID".into());
+        return Err(InventoryError::Unavailable);
     }
     if local_host_id == Some(host_id) {
         return Ok(Vec::new());
     }
     if !host.host_id.is_empty() && host.host_id != host_id {
-        return Err("Rex host identity changed".into());
+        return Err(InventoryError::Changed);
     }
     let sessions = match &value["sessions"] {
         Value::Array(sessions) => sessions,
         // Rex serializes an empty table returned by rex do as an object.
         Value::Object(sessions) if sessions.is_empty() => return Ok(Vec::new()),
-        _ => return Err("Rex session list is missing its sessions array".into()),
+        _ => return Err(InventoryError::Unavailable),
     };
-    Ok(sessions
+    // A partial or duplicated response isn't authoritative for removals.
+    let mut seen = HashSet::new();
+    sessions
         .iter()
-        .filter_map(|session| {
+        .map(|session| {
             let session_id = string(&session["session_id"]);
-            if !session_id.starts_with("session:") {
-                return None;
+            if !session_id.starts_with("session:") || session_id == "session:" || !seen.insert(session_id) {
+                return Err(InventoryError::Unavailable);
             }
             let label = string(&session["label"]);
-            Some(RemoteSession {
+            Ok(RemoteSession {
                 info: RemoteSessionInfo {
                     host: host.label.clone(),
                     host_id: host_id.to_owned(),
@@ -1330,10 +1456,32 @@ fn read_sessions(
                 layout_stale: false,
             })
         })
-        .collect())
+        .collect()
 }
 
-fn read_layouts(host_id: &str, data: &Value) -> BTreeMap<String, Vec<RemoteWindow>> {
+fn read_inventory(host: &Host, data: &Value, local_host_id: Option<&str>, ids: &[String])
+                  -> Result<Inventory, InventoryError> {
+    let rows = read_sessions(host, data, local_host_id)?;
+    let mut layouts = Layouts::new();
+    // Bootstrap skips unknown IDs. Never resurrect a closed session from a
+    // view or accept a view addressed to a different session.
+    if !ids.is_empty() {
+        for attached in data["attached_sessions"].as_array().into_iter().flatten() {
+            let id = string(&attached["session"]["session_id"]);
+            let view = &attached["view"];
+            if view["session_id"] != id || !ids.iter().any(|known| known == id)
+                || !rows.iter().any(|row| row.info.session_id == id) {
+                continue;
+            }
+            if let Some(windows) = read_session_layout(&view["windows"], Some(view)) {
+                layouts.insert(id.to_owned(), windows);
+            }
+        }
+    }
+    Ok(Inventory { rows, layouts })
+}
+
+fn read_layouts(host_id: &str, data: &Value) -> Layouts {
     if data["host_id"].as_str() != Some(host_id) {
         return BTreeMap::new();
     }
@@ -1341,7 +1489,7 @@ fn read_layouts(host_id: &str, data: &Value) -> BTreeMap<String, Vec<RemoteWindo
         .as_object()
         .into_iter()
         .flatten()
-        .filter_map(|(session, windows)| Some((session.clone(), read_session_layout(windows)?)))
+        .filter_map(|(session, windows)| Some((session.clone(), read_session_layout(windows, None)?)))
         .collect()
 }
 
@@ -1354,7 +1502,10 @@ fn layout_array(value: &Value) -> Option<&[Value]> {
     }
 }
 
-fn read_session_layout(windows: &Value) -> Option<Vec<RemoteWindow>> {
+// A bootstrap view nests blocks in layers. The compact Lua reader already
+// flattens those layers and verifies possible picker blocks. A malformed
+// view or possible picker falls through to that reader for just this session.
+fn read_session_layout<'a>(windows: &'a Value, view: Option<&Value>) -> Option<Vec<RemoteWindow>> {
     let mut window_ids = HashSet::new();
     let mut block_ids = HashSet::new();
     layout_array(windows)?
@@ -1366,21 +1517,41 @@ fn read_session_layout(windows: &Value) -> Option<Vec<RemoteWindow>> {
             }
             let label = string(&window["label"]).to_owned();
             let mut panes = Vec::new();
-            for pane in layout_array(&window["panes"])? {
+            let mut add = |pane: &'a Value| {
                 let block_id = string(&pane["block_id"]);
                 if !block_id.starts_with("block:") || !block_ids.insert(block_id) {
                     return None;
                 }
                 let label = string(&pane["label"]);
+                let terminal = if view.is_some() {
+                    pane["creator_name"] == "com.superlogical.terminal"
+                } else {
+                    pane["terminal"] == true
+                };
+                if view.is_some() && terminal && label == "interdimux" {
+                    return None;
+                }
                 panes.push(RemotePane {
                     block_id: block_id.into(),
                     label: label.into(),
                     title: string(&pane["title"]).into(),
                     cwd: string(&pane["cwd"]).into(),
-                    focused: pane["focused"] == true,
-                    is_terminal: pane["terminal"] == true,
+                    focused: if view.is_some() { window["focused_block_id"] == block_id } else { pane["focused"] == true },
+                    is_terminal: terminal,
                     runtime: None,
                 });
+                Some(())
+            };
+            if view.is_some() {
+                for layer in window["layers"].as_array()? {
+                    for pane in layer["blocks"].as_array()? {
+                        add(pane)?;
+                    }
+                }
+            } else {
+                for pane in layout_array(&window["panes"])? {
+                    add(pane)?;
+                }
             }
             if !panes.iter().any(|pane| pane.focused) {
                 if let Some(first) = panes.first_mut() {
@@ -1390,7 +1561,7 @@ fn read_session_layout(windows: &Value) -> Option<Vec<RemoteWindow>> {
             Some(RemoteWindow {
                 window_id: window_id.into(),
                 label,
-                active: window["active"] == true,
+                active: view.map_or_else(|| window["active"] == true, |view| view["active_window_id"] == window_id),
                 panes,
             })
         })
@@ -1437,7 +1608,7 @@ impl LocalApp {
 
 pub(super) fn reveal_after_remote_check(session: &RemoteSessionInfo, app: &LocalApp) -> Result<(), String> {
     let binary = rex::resolve_binary()?;
-    let inventory = session_inventory(&binary, session.endpoint(), REFRESH_TIMEOUT, || false)
+    let inventory = session_inventory(&binary, session.endpoint(), &[], REFRESH_TIMEOUT, || false)
         .map_err(|error| format!("{}: {error}", session.host))?;
     if inventory["host_id"] != session.host_id {
         return Err("The Rex host changed. Refresh the picker before switching.".into());
@@ -2260,6 +2431,108 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_warm_bootstrap_refreshes_layouts_and_only_fetches_missing_sessions() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("imux-remote-bootstrap-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let cli = root.join("rex");
+        fs::write(&cli, r#"#!/bin/sh
+root=${0%/*}
+case "$7" in
+    session.bootstrap) echo "$8" >> "$root/calls"; cat "$root/response" ;;
+    *picker_block*) echo "$9" >> "$root/calls"; echo '{"host_id":"remote","layouts":{"session:new":[]}}' ;;
+    *) exit 2 ;;
+esac
+"#).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+        let list = host_list(&json!({"hosts":[{"label":"dev","host_id":"remote"}]}), None).unwrap();
+        let hosts = list.hosts.clone();
+        let mut catalog = RemoteCatalog::default();
+        catalog.apply(Update::Hosts(list));
+        let cancelled = AtomicBool::new(false);
+        let refresh = |catalog: &mut RemoteCatalog, sessions: Vec<&str>, views: Value| {
+            let response = json!({
+                "server_status":{"host_id":"remote"},
+                "attach_all":{"sessions":sessions.iter().map(|id| json!({"session_id":id})).collect::<Vec<_>>()},
+                "attached_sessions":views
+            });
+            fs::write(root.join("response"), response.to_string()).unwrap();
+            let (sender, updates) = mpsc::channel();
+            refresh_sessions(&cli, hosts.clone(), None, &cancelled, &catalog.hints, Vec::new,
+                |host, aliases, result| {
+                    let (job, ids, available) = publish_sessions(&sender, host, aliases, result).unwrap();
+                    let _ = collect_layout(&cli, &sender, job, ids, available, &cancelled);
+                });
+            for update in updates.try_iter() {
+                catalog.apply(update);
+            }
+        };
+        let attached = json!({
+            "session":{"session_id":"session:a"},
+            "view":{"session_id":"session:a","active_window_id":"window:editor","windows":[{
+                "window_id":"window:editor","label":"Editor","focused_block_id":"block:two",
+                "layers":[
+                    {"blocks":[{"block_id":"block:one","label":"first"}]},
+                    {"blocks":[{"block_id":"block:two","creator_name":"com.superlogical.terminal"}]}
+                ]
+            }]}
+        });
+        refresh(&mut catalog, vec!["session:a", "session:closed"], json!([]));
+        refresh(&mut catalog, vec!["session:a"], json!([attached]));
+        let rows = &catalog.sessions[&hosts[0]];
+        assert_eq!(rows.len(), 1);
+        let window = &rows[0].windows[0];
+        assert!(window.active && !rows[0].layout_stale);
+        assert_eq!(window.label, "Editor");
+        assert_eq!(window.panes[0].label, "first");
+        assert!(!window.panes[0].is_terminal && !window.panes[0].focused);
+        assert!(window.panes[1].is_terminal && window.panes[1].focused);
+        refresh(&mut catalog, vec!["session:new", "session:a"], json!([attached]));
+        let rows = &catalog.sessions[&hosts[0]];
+        assert_eq!(rows[0].info.session_id, "session:new");
+        assert_eq!(rows[1].windows[0].label, "Editor");
+        // Cold inventory and layout, just one warm bootstrap, then one
+        // supplemental read for the newly created session.
+        let calls: Vec<Value> = fs::read_to_string(root.join("calls")).unwrap().lines()
+            .map(|s| serde_json::from_str(s).unwrap()).collect();
+        assert_eq!(calls.len(), 5, "{calls:?}");
+        assert_eq!(calls[0]["attach_session_ids"], json!([]));
+        assert_eq!(calls[1]["session_ids"], json!(["session:a", "session:closed"]));
+        assert_eq!(calls[2]["attach_session_ids"], calls[1]["session_ids"]);
+        assert_eq!(calls[3]["attach_session_ids"], json!(["session:a"]));
+        assert_eq!(calls[4]["session_ids"], json!(["session:new"]));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_bootstrap_views_do_not_replace_layouts_or_revive_closed_sessions() {
+        let host = host_list(&json!({"hosts":[{"label":"dev"}]}), None).unwrap().hosts.remove(0);
+        let ids = ["session:closed", "session:moved", "session:picker"].map(String::from);
+        let data = json!({
+            "host_id":"remote",
+            "sessions":[{"session_id":"session:moved"},{"session_id":"session:picker"}],
+            "attached_sessions":[
+                {"session":{"session_id":"session:closed"},"view":{"session_id":"session:closed","windows":[]}},
+                {"session":{"session_id":"session:moved"},"view":{"session_id":"session:other","windows":[]}},
+                {"session":{"session_id":"session:picker"},"view":{"session_id":"session:picker","windows":[
+                    {"window_id":"window:1","layers":[{"blocks":[{"block_id":"block:1",
+                        "creator_name":"com.superlogical.terminal","label":"interdimux"}]}]}
+                ]}}
+            ]
+        });
+        let result = read_inventory(&host, &data, None, &ids).unwrap();
+        assert!(result.layouts.is_empty());
+        assert_eq!(result.rows.len(), 2);
+        for bad in [json!({"session_id":"session:a"}), json!({"label":"missing ID"})] {
+            let malformed = json!({"host_id":"remote","sessions":[{"session_id":"session:a"},bad]});
+            assert!(matches!(read_inventory(&host, &malformed, None, &ids), Err(InventoryError::Unavailable)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn metadata_batches_share_one_connection_and_release_it_on_cancellation() {
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
@@ -2398,6 +2671,7 @@ esac
             hosts.clone(),
             None,
             &cancelled,
+            &Hints::new(),
             || sockets,
             |host, aliases, rows| {
                 let job = publish_sessions(&sender, host, aliases, rows).unwrap();
@@ -2412,8 +2686,8 @@ esac
         for pid in stalled.lines().map(|pid| pid.parse::<i32>().unwrap()) {
             assert_ne!(unsafe { kill(pid, 0) }, 0, "probe {pid} survived discovery");
         }
-        for (job, ids) in jobs.try_iter() {
-            let meta = collect_layout(&rex, &sender, job, ids, &cancelled).unwrap();
+        for (job, ids, available) in jobs.try_iter() {
+            let meta = collect_layout(&rex, &sender, job, ids, available, &cancelled).unwrap();
             collect_metadata(&rex, &sender, meta, &cancelled);
         }
         let calls = fs::read_to_string(root.join("calls")).unwrap();
@@ -2747,6 +3021,49 @@ function resolve(pid) { return makeApp(pid); }
             complete: true
         })));
         assert_eq!(cache.sessions().count(), 0);
+    }
+
+    #[test]
+    fn a_missing_home_or_incomplete_list_does_not_remove_the_last_registration() {
+        let mut catalog = RemoteCatalog::default();
+        let list = host_list(&json!({"hosts":[{"label":"dev"}]}), None).unwrap();
+        let host = list.hosts[0].clone();
+        catalog.apply(Update::Hosts(list));
+        let rows = read_sessions(&host, &json!({"host_id":"remote",
+            "sessions":[{"session_id":"session:a"}]}), None).unwrap();
+        catalog.apply(Update::Sessions(host, Some(rows)));
+        assert!(host_list(&json!({"hosts":null}), None).is_err());
+        for reply in [json!({"hosts":null,"home":{"reached":false}}),
+                      json!({"hosts":[{"host":{}}],"home":{"reached":true}})] {
+            catalog.apply(Update::Hosts(host_list(&reply, None).unwrap()));
+            assert!(catalog.sessions().next().unwrap().stale);
+            assert!(catalog.hints.is_empty());
+        }
+        let empty = json!({"hosts":null,"home":{"reached":true}});
+        catalog.apply(Update::Hosts(host_list(&empty, None).unwrap()));
+        assert_eq!(catalog.sessions().count(), 0);
+    }
+
+    #[test]
+    fn changed_app_connections_supersede_a_stalled_discovery_and_ignore_queued_rows() {
+        let mut catalog = RemoteCatalog::default();
+        let context = super::super::empty_context();
+        let (sender, receiver) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        catalog.set_app_context(None, &context, Some(r#"["dev","ci"]"#));
+        catalog.worker = Some(Worker {
+            receiver, explicit: false, discovering_sessions: true,
+            answered_before_app: None, native_catalog: None, cancelled: cancelled.clone(),
+            thread: thread::spawn(|| {}),
+        });
+        catalog.set_app_context(None, &context, Some(r#"["ci","dev"]"#));
+        assert!(!cancelled.load(Ordering::Relaxed));
+        let late = host_list(&json!({"hosts":[{"label":"dev"}]}), None).unwrap();
+        sender.send(Update::Hosts(late)).unwrap();
+        catalog.set_app_context(None, &context, Some(r#"["ci"]"#));
+        assert!(cancelled.load(Ordering::Relaxed));
+        assert!(!catalog.poll());
+        assert!(catalog.sessions.is_empty());
     }
 
     #[test]
@@ -3582,6 +3899,43 @@ reply
         enter.catalog.apply(Update::Hosts(host_list(&json!({"hosts":[{"label":"quiet","host_id":"host:quiet"}]}),
                                                     None).unwrap()));
         assert!(!enter.catalog.connections.wait_ready("host:build"));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn changed_and_empty_hosts_release_cached_rows_proofs_and_enter_connections() {
+        let mut enter = Enter::new("declaration");
+        enter.catalog.enter_owner = Some((enter.rex.clone(), enter.app.clone()));
+        let list = |endpoint: &str| host_list(&json!({"hosts":[
+            {"label":"build", "host_id":"host:build", "endpoints":[endpoint]}
+        ]}), None).unwrap();
+        let host = list("tcp://a").hosts.remove(0);
+        let live = json!({"host_id":"host:build","sessions":[{"session_id":"session:a"}]});
+        for scenario in ["identity", "empty", "endpoint", "removed"] {
+            enter.catalog.apply(Update::Hosts(list("tcp://a")));
+            let rows = read_sessions(&host, &live, None).unwrap();
+            enter.catalog.apply(Update::Sessions(host.clone(), Some(rows)));
+            enter.cached("client:old");
+            assert!(enter.catalog.connections.wait_ready("host:build"));
+            assert!(enter.catalog.hints.contains_key(&host));
+            let change = match scenario {
+                "identity" => {
+                    let other = json!({"host_id":"host:replacement","sessions":[{"session_id":"session:a"}]});
+                    let (sender, updates) = mpsc::channel();
+                    let inventory = read_inventory(&host, &other, None, &[]);
+                    assert!(publish_sessions(&sender, host.clone(), vec![], inventory).is_none());
+                    updates.try_recv().unwrap()
+                }
+                "empty" => Update::Sessions(host.clone(), Some(vec![])),
+                "endpoint" => Update::Hosts(list("tcp://b")),
+                _ => Update::Hosts(HostList { hosts: vec![], complete: true }),
+            };
+            assert!(enter.catalog.apply(change), "{scenario}");
+            assert_eq!(enter.catalog.sessions().count(), 0, "{scenario}");
+            assert!(!enter.catalog.hints.contains_key(&host), "{scenario}");
+            assert!(!enter.catalog.connections.wait_ready("host:build"), "{scenario}");
+            assert_eq!(enter.found(), Found::Miss(Miss::NoEntry), "{scenario}");
+        }
     }
 
     /// M-798: one failed inventory never closes a working Enter connection. A

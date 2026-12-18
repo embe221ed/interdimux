@@ -4,8 +4,15 @@ use super::{collapse_single_panes, Candidate, Hierarchy, Picker, SESSION_NAME_BO
 use nucleo::pattern::AtomKind;
 use nucleo::{Config, Matcher, Nucleo};
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+
+/// Bound the two independent search pools even on high-core-count Macs.
+/// The local index also searches the potentially much larger project inventory.
+pub(super) fn matcher(limit: usize) -> Nucleo<usize> {
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(limit));
+    Nucleo::new(Config::DEFAULT, Arc::new(|| {}), Some(workers), 4)
+}
 
 #[derive(Default)]
 struct RowSet {
@@ -38,6 +45,19 @@ impl RowSet {
         }
         Ok(Self { rows, ids, tree })
     }
+}
+
+// A matcher stores only the physical index and these four strings. The caller
+// still installs fresh targets, host routes, stale flags and hierarchy even
+// when a refresh or a reopen can reuse every completed match.
+fn same_columns(old: &[Candidate], new: &[Candidate]) -> bool {
+    old.len() == new.len()
+        && old.iter().zip(new).all(|(a, b)| {
+            a.search == b.search
+                && a.name_search == b.name_search
+                && a.path == b.path
+                && a.command_search == b.command_search
+        })
 }
 
 fn index_rows(matcher: &mut Nucleo<usize>, rows: &[Candidate], offset: usize) {
@@ -89,8 +109,7 @@ impl Picker {
             row.main_recent = true;
         }
         local.extend(projects);
-        local.extend(remote);
-        self.replace(local)
+        self.replace_parts(local, remote)
     }
 
     pub(super) fn replace(&mut self, rows: Vec<Candidate>) -> Result<(), String> {
@@ -101,12 +120,24 @@ impl Picker {
             (rows, Vec::new())
         };
         local.sort_by_key(|row| row.kind == "directory");
+        self.replace_parts(local, remote)
+    }
+
+    fn replace_parts(
+        &mut self,
+        local: Vec<Candidate>,
+        remote: Vec<Candidate>,
+    ) -> Result<(), String> {
         let local = RowSet::prepare(local)?;
         let remote = RowSet::prepare(remote)?;
         if remote.ids.keys().any(|id| local.ids.contains_key(id)) {
             return Err("Picker records must have distinct, nonempty IDs".into());
         }
 
+        if !same_columns(&self.rows[..self.local_len], &local.rows) {
+            index_rows(&mut self.matcher, &local.rows, 0);
+        }
+        self.index_remote_rows(&remote.rows, local.rows.len());
         self.local_len = local.rows.len();
         self.directory_count = local
             .rows
@@ -122,7 +153,6 @@ impl Picker {
             .collect::<HashSet<_>>()
             .len();
         self.dashboard = super::dashboard::counts(&local.rows, self.attention_count);
-        index_rows(&mut self.matcher, &local.rows, 0);
         self.rows = local.rows;
         self.by_id = local.ids;
         self.hierarchy = local.tree;
@@ -139,26 +169,37 @@ impl Picker {
         {
             return Err("Picker records must have distinct, nonempty IDs".into());
         }
+        self.index_remote_rows(&remote.rows, self.local_len);
         self.install_remote_rows(remote);
         Ok(())
+    }
+
+    fn index_remote_rows(&mut self, remote: &[Candidate], offset: usize) {
+        let hosts: BTreeSet<_> = remote
+            .iter()
+            .filter(|row| row.kind == "session")
+            .filter_map(|row| row.remote_session.as_deref())
+            .map(|session| session.host.as_str())
+            .collect();
+        self.remote_hosts = hosts.into_iter().map(str::to_owned).collect();
+        // Even unchanged rows move when a local pane or project is added.
+        if offset == self.local_len && same_columns(&self.rows[offset..], remote) {
+            return;
+        }
+        if remote.is_empty() {
+            self.remote_matcher = None;
+        } else {
+            let matcher = self.remote_matcher.get_or_insert_with(|| matcher(2));
+            matcher.pattern.clone_from(&self.matcher.pattern);
+            index_rows(matcher, remote, offset);
+        }
     }
 
     fn install_remote_rows(&mut self, remote: RowSet) {
         let offset = self.local_len;
         if self.rows.len() == offset && remote.rows.is_empty() {
-            self.remote_matcher = None;
             return;
         }
-        if remote.rows.is_empty() {
-            self.remote_matcher = None;
-        } else {
-            let matcher = self
-                .remote_matcher
-                .get_or_insert_with(|| Nucleo::new(Config::DEFAULT, Arc::new(|| {}), Some(1), 4));
-            matcher.pattern.clone_from(&self.matcher.pattern);
-            index_rows(matcher, &remote.rows, offset);
-        }
-
         for row in self.rows.drain(offset..) {
             self.by_id.remove(&row.id);
         }
@@ -373,6 +414,68 @@ mod tests {
             picker.matcher.injector().get(0).unwrap().data
         ));
         assert_eq!(picker.rows[0].search, "renamed");
+    }
+
+    #[test]
+    fn refresh_reuses_search_columns_but_replaces_routes_and_reindexes_new_offsets() {
+        let mut picker = Picker::new(None, empty_context());
+        picker.opened = true;
+        let local = Candidate {
+            id: "local".into(),
+            kind: "session".into(),
+            search: "local".into(),
+            ..Candidate::default()
+        };
+        let mut remote = Candidate {
+            id: "remote:h:s".into(),
+            kind: "session".into(),
+            search: "target".into(),
+            remote_session: Some(Arc::new(remote::RemoteSessionInfo {
+                host: "builder".into(),
+                host_id: "h".into(),
+                session_id: "s".into(),
+                label: "target".into(),
+                tunnel: None,
+            })),
+            ..Candidate::default()
+        };
+        picker
+            .replace_open(vec![local.clone()], vec![remote.clone()], vec![])
+            .unwrap();
+        let previous_local = picker.matcher.injector();
+        let previous_remote = picker.remote_matcher.as_ref().unwrap().injector();
+        let search = serde_json::json!({"id":2,"type":"query","query":"r:target"});
+        assert_eq!(picker.request(&search)["preferred_id"], remote.id);
+
+        remote.remote_stale = true;
+        Arc::make_mut(remote.remote_session.as_mut().unwrap()).tunnel = Some("/new/socket".into());
+        picker.replace(vec![local.clone(), remote.clone()]).unwrap();
+        let current_remote = picker.remote_matcher.as_ref().unwrap().injector();
+        assert!(std::ptr::eq(
+            previous_local.get(0).unwrap().data,
+            picker.matcher.injector().get(0).unwrap().data
+        ));
+        assert!(std::ptr::eq(
+            previous_remote.get(0).unwrap().data,
+            current_remote.get(0).unwrap().data
+        ));
+        assert_eq!(picker.request(&search)["rows"][0]["stale"], true);
+        assert_eq!(picker.rows[1].remote_session, remote.remote_session);
+
+        let mut second = local.clone();
+        second.id = "second".into();
+        picker.replace(vec![local, second, remote.clone()]).unwrap();
+        let result = picker.request(&search);
+        assert_eq!(result["preferred_id"], remote.id);
+        assert_eq!(result["total"], 1);
+        assert_eq!(picker.by_id[&remote.id], 2);
+
+        remote.command_search = "reconnected".into();
+        picker.replace_remote_rows(vec![remote]).unwrap();
+        let result = picker.request(&serde_json::json!({
+            "id":3,"type":"query","query":"r:reconnected","search_field":"command"
+        }));
+        assert_eq!(result["preferred_id"], "remote:h:s");
     }
 
     #[test]

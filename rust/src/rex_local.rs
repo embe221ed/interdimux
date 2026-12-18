@@ -3,8 +3,8 @@
 //! A pre-started `rex do -e` child (`rex_local_connection.lua`) answers one
 //! JSON request per line. Opens and Cmd+R collect on it instead of starting
 //! a CLI process while the user waits; `call` is the generic home-server call
-//! M-796 uses. Every failure falls back to today's one-shot CLI, which
-//! answers the collection. Nobody ever waits for the child: each user takes
+//! M-796 uses. A local jump can also use a ready spare. A collection can
+//! always be replayed, a jump only if it never ran. Each user takes
 //! the slot with `try_lock`, so a key press never queues behind background
 //! work (only behind a janitor round, which is bounded and never blocks).
 //!
@@ -14,9 +14,10 @@
 //! not stop that (private-server gate, M-813). So a child serves
 //! `max_uses` collections (1), exits right after the last reply, and the
 //! next spare starts after that reply, off the open's critical path. An idle
-//! spare is replaced at `max_age`, on a clock that counts sleep.
+//! spare is replaced at `max_age`, on a clock that counts sleep. A jump
+//! also subscribes (session.attach), so it always spends the spare.
 
-use crate::model::Snapshot;
+use crate::model::{Snapshot, Target};
 use crate::rex::{self, RexContext};
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -442,6 +443,11 @@ pub(crate) enum CallError {
     Unknown(&'static str),
 }
 
+pub(crate) enum JumpError {
+    NotRun(String),
+    Unknown(String),
+}
+
 /// How one collection was served, for `open_timing_ms` (M-802 trace).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Connection {
@@ -658,6 +664,45 @@ impl LocalRex {
         if !params.is_object() {
             return Err(CallError::NotRun("params"));
         }
+        let kind = match kind {
+            CallKind::Read => "read",
+            CallKind::State => "state",
+        };
+        let request = json!({"op":"call","kind":kind,"method":method,"params":params});
+        self.ready_exchange(context, request, deadline).map(|mut reply| reply["result"].take())
+    }
+
+    /// Use the same ID checks, focus and MRU update as the standalone CLI.
+    /// Never queue Enter behind a lookup or retry a possibly executed focus.
+    pub(crate) fn activate(&self, context: &RexContext, target: &Target) -> Result<(), JumpError> {
+        if context.result_file.is_some() || context.snapshot_file.is_some() {
+            return rex::activate(context, target).map_err(JumpError::NotRun);
+        }
+        let mut args = rex::activation_args(context, target).map_err(JumpError::NotRun)?;
+        args["history_origin_session"] = json!(context.session_id);
+        args["check_client"] = json!(true);
+        let request = json!({"op":"activate", "args":args, "last":true});
+        // client.perform has its own five-second timeout.
+        let reply = match self.ready_exchange(context, request, Duration::from_secs(10)) {
+            Ok(reply) => reply,
+            Err(CallError::NotRun("instance_changed")) => {
+                return Err(JumpError::NotRun("Rex restarted. Reopen the picker to switch sessions.".into()));
+            }
+            Err(CallError::NotRun(_)) => {
+                let output = rex::activate_once(context, &args).map_err(JumpError::Unknown)?;
+                serde_json::from_slice(&output).unwrap_or(Value::Null)
+            }
+            Err(CallError::Failed(error)) => return Err(JumpError::Unknown(error)),
+            Err(CallError::Unknown(_)) => Value::Null,
+        };
+        if reply["selected"] == true {
+            return Ok(());
+        }
+        let message = reply["failure"].as_str().unwrap_or("Rex didn't confirm the switch.").to_owned();
+        Err(if reply["outcome"] == "none" { JumpError::NotRun(message) } else { JumpError::Unknown(message) })
+    }
+
+    fn ready_exchange(&self, context: &RexContext, request: Value, deadline: Duration) -> Result<Value, CallError> {
         if self.inner.off {
             return Err(CallError::NotRun("off"));
         }
@@ -686,17 +731,20 @@ impl LocalRex {
             Ok(false) => return Err(CallError::NotRun("not_ready")),
             Err(failure) => return Err(failure.call_error()),
         }
-        let kind = match kind {
-            CallKind::Read => "read",
-            CallKind::State => "state",
-        };
-        let request = json!({"op":"call","kind":kind,"method":method,"params":params});
         // A call reads and validates `ready` before writing anything, so a
         // failed handshake is exactly `NotRun`.
+        let last = request["last"] == true;
         let result = self.inner.exchange(&mut state, request, true, Instant::now() + deadline);
+        // A final request ends the child even if it returned a script error.
+        // Leave it for after_reply to replace, off the Enter path.
+        if last {
+            if let Slot::Child(child) = &mut state.slot {
+                child.uses = self.inner.policy.max_uses;
+            }
+        }
         drop(state);
         self.inner.unpark_janitor();
-        result.map(|mut reply| reply["result"].take()).map_err(Failure::call_error)
+        result.map_err(Failure::call_error)
     }
 }
 
@@ -708,9 +756,11 @@ fn script() -> &'static str {
     static SCRIPT: OnceLock<String> = OnceLock::new();
     SCRIPT.get_or_init(|| {
         format!(
-            "{MARKER}\nlocal function snapshot()\n{}\nend\nlocal history=(function()\n{}\nend)()\n{CONNECTION_SCRIPT}",
+            "{MARKER}\nlocal function snapshot()\n{}\nend\nlocal history=(function()\n{}\nend)()\n\
+             local activate=(function()\n{}\nend)()\n{CONNECTION_SCRIPT}",
             rex::SNAPSHOT_SCRIPT,
-            rex::HISTORY_SCRIPT
+            rex::HISTORY_SCRIPT,
+            rex::ACTIVATE_SCRIPT
         )
     })
 }

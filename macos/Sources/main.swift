@@ -34,13 +34,23 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     private var openingRequest: Int?
     private var openingSelectionID: String?
     private var acceptOpeningWhenReady = false
+    // A rapid Return belongs to one exact search, never to the stale rows
+    // behind it. Carry it across at most one opening -> query handoff.
+    private struct PendingReturn {
+        var request: Int
+        let search: PickerSearchIdentity
+        let deadline: UInt64
+    }
+    private var pendingReturn: PendingReturn?
+    private var lastQuery: Int?
+    private var selectionLocation = ""
     private enum PendingPrevious { case select, activate }
     private var pendingRemotePrevious: PendingPrevious? {
         didSet {
             if pendingRemotePrevious == .activate {
                 content.status.stringValue = "Waiting for previous session…"
             } else if oldValue == .activate && content.status.stringValue == "Waiting for previous session…" {
-                content.status.stringValue = "↵ switch · ⌘R refresh"
+                content.status.stringValue = selectionLocation
             }
         }
     }
@@ -115,7 +125,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     var frontmostApplication: () -> NSRunningApplication? = { NSWorkspace.shared.frontmostApplication }
     var isRexApplication: (NSRunningApplication) -> Bool = PickerApplication.isRex
     private let remoteEmptyHint = "Checking remote hosts…"
-    private let noMatchingHint = "Try another query or choose All fields."
+    private let noMatchingHint = "Try a shorter search or choose All fields."
     private let createHint = "Keep typing to search"
     private let remoteCreateHint = "Checking remote hosts…"
     private var menuChoice: String?
@@ -284,6 +294,9 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
                 NSMenu.popUpContextMenu(menu, with: event, for: self.content.table)
             }
         }
+        content.refresh.target = self
+        content.refresh.action = #selector(userRefresh)
+        content.onHostSelected = { [weak self] filter in self?.selectHost(filter) }
         content.clear.target = self
         content.clear.action = #selector(clearSearch)
         content.actions.target = self
@@ -541,6 +554,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         let focus = originServer == nil ? (tab: supplied["window_id"], pane: supplied["block_id"]) : cachedRemoteFocus(
             session: currentSessionRow, window: supplied["origin_window_id"], block: supplied["origin_block_id"])
         items = reuseOpening ? openingItems : []
+        if !reuseOpening { content.updateHosts([]) }
+        content.resetNavigation()
         for index in items.indices {
             let focusedID: String?
             switch items[index].kind {
@@ -576,9 +591,9 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         openingRefresh = true
         updateSelectionHint()
         updateRowShortcuts()
-        content.count.stringValue = items.isEmpty ? "" : "\(openingTotal) \(openingTotal == 1 ? "place" : "places")"
+        content.count.stringValue = items.isEmpty ? "" : "\(openingTotal) \(openingTotal == 1 ? "result" : "results")"
         content.empty.isHidden = !items.isEmpty
-        content.emptyTitle.stringValue = "Loading your workspace"
+        content.emptyTitle.stringValue = "Opening workspace…"
         content.emptyDetail.stringValue = ""
         if content.previewVisible { content.showPreview(title: "Preview", detail: "", text: "Choose a terminal or project to inspect.") }
         content.status.stringValue = items.isEmpty ? "Connecting to Rex…" : "Refreshing…"
@@ -909,6 +924,9 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         guard type == "results" else { return }
         if let pending = message["remote_pending"] as? Bool { remotePending = pending }
         if !remoteReply { remoteResultsNeeded = false }
+        let queuedReturn = !remoteReply && pendingReturn?.request == id ? pendingReturn : nil
+        if !remoteReply { pendingReturn = nil }
+        content.updateHosts(message["remote_hosts"] as? [String] ?? [])
         let wasLoading = loading
         let wasOpening = openingRefresh
         let openingReply = openingRequest == id
@@ -944,7 +962,15 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             content.setDirectoryLocation(path: newBase, deep: newDeep)
         }
         if scope == "directory" && !directoriesLoaded { trace.finish(.directory, reply: id); loadDirectories(); return }
-        if resultQuery != content.search.stringValue || resultScope != scope || resultField != searchField || resultAction != (targetRoute?.operation ?? "") { trace.finish(.typedBeforeRows, reply: id); query(); return }
+        if resultQuery != content.search.stringValue || resultScope != scope || resultField != searchField || resultAction != (targetRoute?.operation ?? "") {
+            trace.finish(.typedBeforeRows, reply: id)
+            query()
+            if wasLoading, var queuedReturn, queuedReturn.search == activeSearch, pending != id, pending == lastQuery {
+                queuedReturn.request = pending
+                pendingReturn = queuedReturn
+            }
+            return
+        }
         let previous = content.table.selectedRow >= 0 && content.table.selectedRow < items.count ? items[content.table.selectedRow].id : nil
         let preserveOpening = openingReply && openingFrameHadRows && !dashboardVisible
             && resultQuery.isEmpty && resultScope == "all" && resultField == "all" && resultAction.isEmpty
@@ -998,12 +1024,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             openingSessionID = context["origin_session_id"] ?? context["session_id"]
             openingServer = context["origin_server"]?.lowercased()
         }
-        let attentionTitle = attention > 0 ? "Attention \(attention)" : "Attention"
-        if content.scopes[4].title != attentionTitle {
-            content.scopes[4].title = attentionTitle
-            content.scopes[4].setAccessibilityLabel("Attention, \(attention) agents, Command 5")
-            content.scopes[4].needsDisplay = true
-        }
+        content.scopes[4].waiting = attention
         let resultNoun: String
         switch scope {
         case "session": resultNoun = "session"
@@ -1011,12 +1032,13 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         case "pane": resultNoun = "pane"
         case "attention": resultNoun = "agent"
         case "directory": resultNoun = "project"
-        default: resultNoun = "place"
+        default: resultNoun = "result"
         }
         var count = resultQuery.isEmpty ? "\(matched) \(resultNoun)\(matched == 1 ? "" : "s")" : "\(matched) of \(total)"
-        var status = matched > shown ? "Top \(shown) matches · keep typing to narrow" : "⌘R Refresh"
+        if matched > shown { count = "\(shown) of \(matched) matches" }
+        var status = selectionLocation
         if scope == "directory" {
-            status = items.isEmpty ? "⌘O Open folder · ⌃F Deep search" : "↵ open session · ⌘→ browse folder · ⌃F search deeper"
+            status = items.isEmpty ? "⌘O Open folder" : "↩ Open project     ⌘→ Browse folder"
         }
         let checkingRemote = remotePending && showsRemoteRows && resultAction.isEmpty && swapSource == nil
         if items.contains(where: { $0.kind == "create" }) {
@@ -1024,9 +1046,9 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             status = checkingRemote ? remoteCreateHint : createHint
         }
         if let source = swapSource {
-            status = "Swap \(source.title) → choose destination · esc cancels"
+            status = "Swap \(source.title) with…    Esc to cancel"
         } else if let operation = targetRoute?.operation {
-            status = "\(operation.capitalized) · choose a target · esc returns to dashboard"
+            status = "\(operation.capitalized) selected item    Esc to go back"
         }
         let notice = swapSource == nil && targetRoute == nil ? openingNotice : nil
         if let notice { status = notice }
@@ -1041,8 +1063,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         }
         content.empty.isHidden = !items.isEmpty
         if items.isEmpty {
-            content.emptyTitle.stringValue = scope == "attention" && attention == 0 ? "No agents need attention" : "No matching \(resultNoun)s"
-            content.emptyDetail.stringValue = scope == "attention" ? "Only agents waiting for your approval or input appear here. ⌘R refreshes their status." : scope == "directory" ? "Try Deep search or open another folder with ⌘O." : checkingRemote ? remoteEmptyHint : noMatchingHint
+            content.emptyTitle.stringValue = scope == "attention" && attention == 0 ? "You’re all caught up" : "No matching \(resultNoun)s"
+            content.emptyDetail.stringValue = scope == "attention" ? "Agents waiting for approval or a reply appear here." : scope == "directory" ? "Try Deep search or open another folder with ⌘O." : checkingRemote ? remoteEmptyHint : noMatchingHint
         }
         trace.rowsApplied(reply: id, changed: rowsChanged)
         let preparedAt = ProcessInfo.processInfo.systemUptime
@@ -1053,7 +1075,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         let laidOutAt = ProcessInfo.processInfo.systemUptime
         if measureDisplay { panel.displayIfNeeded() }
         let displayedAt = ProcessInfo.processInfo.systemUptime
-        updatePreviewSelection()
+        updatePreviewSelection(settled: wasOpening && openingSelection == nil)
         if !dashboardVisible && projectSearchVisible {
             // Only an untouched opening follows a late host. Local results
             // stay actionable while discovery validates the previous session.
@@ -1066,6 +1088,12 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             if waitingForPrevious {
                 pendingRemotePrevious = acceptOpening || deferredPrevious == .activate ? .activate : .select
                 if acceptOpening { updateRemoteSessions(immediate: true) }
+            } else if let queuedReturn, queuedReturn.search == search,
+                      clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) < queuedReturn.deadline,
+                      targetRoute == nil, swapSource == nil, !presentingDialog,
+                      let item = selectedItem, item.id == message["preferred_id"] as? String,
+                      Self.switchKinds.contains(item.kind), !item.stale {
+                accept()
             } else if acceptOpening && (openingSelection == nil || selectedItem?.id == openingSelection)
                         || deferredPrevious == .activate && latePrevious != nil && selectedItem?.id == latePrevious {
                 accept()
@@ -1175,6 +1203,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     private func cancelOpeningSelection() {
+        pendingReturn = nil
         acceptOpeningWhenReady = false
         openingSelectionID = nil
         pendingRemotePrevious = nil
@@ -1314,6 +1343,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     func query() {
+        content.syncHostFilter()
         cancelProjectSearch()
         cancelOpeningSelection()
         // Reset at dispatch, not only at receipt: A → B → A while requests
@@ -1331,6 +1361,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         previewWork?.cancel()
         requestedAt = ProcessInfo.processInfo.systemUptime
         pending = backend.send("query", fields: searchParameters)
+        lastQuery = pending
     }
 
     private var activeSearch: PickerSearchIdentity {
@@ -1344,7 +1375,9 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
          "action_filter": targetRoute?.operation ?? "", "allow_create": swapSource == nil && targetRoute?.operation == nil]
     }
 
-    func controlTextDidChange(_ notification: Notification) {
+    func controlTextDidChange(_ notification: Notification) { searchEdited() }
+
+    private func searchEdited() {
         // The opening's notice gives way to the hints for what is typed.
         openingNotice = nil
         replayBlockedID = nil
@@ -1376,10 +1409,17 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         return true
     }
 
-    func move(_ delta: Int) {
+    func move(_ delta: Int, tabsOnly: Bool = false) {
         guard !items.isEmpty, !loading || openingRefresh, actionRequest == nil, activation == nil else { return }
+        if tabsOnly {
+            guard (openingRefresh && content.search.stringValue.isEmpty && scope == "all" && searchField == "all")
+                || (!loading && displayedRequest == pending && displayedSearch == activeSearch) else { return }
+        }
         guard let next = PickerNavigation.nextIndex(current: content.table.selectedRow,
-                count: items.count, direction: delta, isSelectable: { !self.items[$0].contextOnly }) else { return }
+                count: items.count, direction: delta, isSelectable: { index in
+                    let row = self.items[index]
+                    return !row.contextOnly && (!tabsOnly || row.kind == "window" && !row.stale)
+                }) else { return }
         recordSelection(next)
         content.table.selectRowIndexes(IndexSet(integer: next), byExtendingSelection: false)
         content.table.scrollRowToVisible(next)
@@ -1394,12 +1434,24 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         content.table.scrollRowToVisible(next)
     }
 
+    private func selectHost(_ filter: PickerHostFilter) {
+        guard scope != "directory", actionRequest == nil, activation == nil, !presentingDialog,
+              (content.search.currentEditor() as? NSTextView)?.hasMarkedText() != true,
+              let prefix = filter.prefix else { return }
+        let selection = PickerHostFilter.split(content.search.stringValue)
+        let text = prefix + selection.text
+        focusSearch()
+        guard content.search.stringValue != text else { return }
+        content.search.stringValue = text
+        content.search.currentEditor()?.selectedRange = NSRange(location: text.utf16.count, length: 0)
+        searchEdited()
+    }
+
     @objc func clearSearch() {
-        guard !loading, actionRequest == nil, activation == nil, !presentingDialog else { return }
+        guard actionRequest == nil, activation == nil, !presentingDialog else { return }
         content.search.stringValue = ""
-        content.clear.isHidden = true
         panel.makeFirstResponder(content.search)
-        query()
+        searchEdited()
     }
 
     @objc func changeScope(_ sender: NSButton) {
@@ -1488,6 +1540,11 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     private func updateSelectionHint() {
         let row = content.table.selectedRow
         let kind = items.indices.contains(row) && !items[row].contextOnly ? items[row].kind : nil
+        let previous = selectionLocation
+        selectionLocation = PickerView.location(in: items, row: row)
+        if content.status.stringValue == previous && content.status.toolTip == nil {
+            content.status.stringValue = selectionLocation
+        }
         // Management routes explain their own Enter action in the status text.
         content.setSelectionHint(kind: targetRoute?.operation == nil ? kind : nil, swapping: swapSource != nil)
     }
@@ -1511,7 +1568,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         }
     }
 
-    /// Use the same row map as the painted badges. Never dispatch an earlier
+    /// Use the same row map as the accessible shortcuts. Never dispatch an earlier
     /// query's target or turn a digit into a create, swap or editing action.
     private func jumpToRow(_ row: Int) {
         guard actionRequest == nil, activation == nil, dashboardRequest == nil,
@@ -1534,6 +1591,12 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
               (content.search.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return false }
         let modifiers = event.pickerModifiers
         let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        // Move through matching tabs without re-querying or leaving the search field.
+        if event.keyCode == 48, modifiers == .control || modifiers == [.control, .shift],
+           targetRoute?.operation == nil, swapSource == nil, scope == "all" || scope == "window" {
+            move(modifiers.contains(.shift) ? -1 : 1, tabsOnly: true)
+            return true
+        }
         if modifiers == content.shortcutModifier, let digit = Int(key),
            let row = content.rowShortcuts.first(where: { $0.value == digit })?.key {
             if !event.isARepeat { jumpToRow(row) }
@@ -1588,6 +1651,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     /// a row's context menu acts on that row only, so it has none.
     private func trackActionsMenu(includeQuit: Bool = false, _ track: (NSMenu) -> Void) {
         guard !presentingDialog, actionRequest == nil, activation == nil else { return }
+        pendingReturn = nil
         if projectSearchWork != nil { queryDeferred = true }
         cancelProjectSearch()
         let selected = selectedItem
@@ -1759,6 +1823,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         loading = busy
         content.search.isEnabled = !busy
         content.clear.isEnabled = !busy
+        content.refresh.isEnabled = !busy
+        content.enableHostFilters(!busy)
         content.table.isEnabled = !busy
         content.actions.isEnabled = !busy
         content.searchField.isEnabled = !busy
@@ -1788,14 +1854,14 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
 
     /// Cmd+R, Ctrl+R or the Refresh menu item. Unlike a refresh the picker
     /// starts itself, it also lets Enter retry a switch Rex did not confirm.
-    func userRefresh() {
+    @objc func userRefresh() {
         replayBlockedID = nil
         refresh()
     }
 
     func refresh() {
         guard activation == nil, actionRequest == nil, dashboardRequest == nil, !presentingDialog, !loading else { return }
-        pendingRemotePrevious = nil
+        cancelOpeningSelection()
         cancelProjectSearch()
         stopPreview()
         if scope == "directory", backend.isRunning { loadDirectories(["reload": true]); return }
@@ -1817,6 +1883,11 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         let row = content.table.clickedRow
         guard items.indices.contains(row), !items[row].contextOnly,
               row == content.table.selectedRow else { return }
+        // A click belongs to the displayed row. Only the keyboard may
+        // request the best match of a search that hasn't finished yet.
+        guard (!loading && pending == displayedRequest && displayedSearch == activeSearch)
+           || (openingRefresh && content.search.stringValue.isEmpty && scope == "all" && searchField == "all")
+        else { return }
         accept()
     }
 
@@ -1824,6 +1895,14 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         let row = content.table.selectedRow
         guard activation == nil, actionRequest == nil, !presentingDialog else { return }
         guard (content.search.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
+        if (loading || pending != displayedRequest), projectSearchVisible, !dashboardVisible,
+           dashboardRequest == nil, targetRoute == nil, swapSource == nil, scope != "directory",
+           !content.search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           loading || lastQuery == pending {
+            pendingReturn = PendingReturn(request: pending, search: activeSearch,
+                deadline: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) + 1_000_000_000)
+            return
+        }
         if loading {
             if openingRefresh, !dashboardVisible, content.search.stringValue.isEmpty,
                scope == "all", searchField == "all", targetRoute == nil, swapSource == nil {
@@ -2067,9 +2146,21 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         if selected.kind == "directory" || !selected.actions.contains("preview") {
             previewGate.select(nil, at: ProcessInfo.processInfo.systemUptime)
             previewWork?.cancel()
-            content.showPreview(title: selected.title, detail: selected.host == nil ? selected.kindLabel : selected.subtitle,
-                text: [selected.path, selected.detail, selected.subtitle,
-                       selected.kind == "directory" ? "Return opens this project’s session.\n⌘→ browses its folders." : selected.kind == "create" ? "Return creates this session using the current search." : "No terminal preview is available for this item."].filter { !$0.isEmpty }.joined(separator: "\n\n"))
+            let help: String
+            if selected.stale {
+                help = "Rex couldn’t refresh this host. Reconnect in Rex, then press ⌘R."
+            } else if selected.host != nil {
+                help = "Terminal previews are available on this Mac only."
+            } else if selected.kind == "directory" {
+                help = "Press Return to open this project or ⌘→ to browse its folders."
+            } else if selected.kind == "create" {
+                help = "Press Return to create this session."
+            } else {
+                help = "No terminal output to preview."
+            }
+            let details = [selected.path, selected.detail, selected.host == nil ? selected.subtitle : "", help]
+            content.showPreview(title: selected.title, detail: selected.hostLabel ?? selected.kindLabel,
+                text: details.filter { !$0.isEmpty && $0 != selected.title }.joined(separator: "\n\n"))
             return
         }
         let changed = previewGate.select(selected.id, parent: selected.parentID, pane: selected.paneID,
@@ -2144,6 +2235,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
 
     // Mouse presses count even when AppKit keeps the already-highlighted row.
     private func recordSelection(_ row: Int) {
+        if !applyingResults { pendingReturn = nil }
         pendingRemotePrevious = nil
         if loading && openingRefresh {
             acceptOpeningWhenReady = false
@@ -2152,14 +2244,17 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
+        // The results handler updates both the footer and preview once the
+        // new rows and selection belong to the same request.
+        guard !applyingResults else { return }
         let row = content.table.selectedRow
         // Choosing another row lifts the replay block; a reply that re-selects
         // the same target at a new index does not.
-        if !applyingResults, let blocked = replayBlockedID, !(items.indices.contains(row) && items[row].id == blocked) {
+        if let blocked = replayBlockedID, !(items.indices.contains(row) && items[row].id == blocked) {
             replayBlockedID = nil
         }
         recordSelection(row)
-        if !applyingResults { updateSelectionHint() }
+        updateSelectionHint()
         updatePreviewSelection()
     }
 
@@ -2262,6 +2357,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        pendingReturn = nil
         if switchTarget != nil {
             switchTrace.mark("resigned_key_ms")
             // A marker shown for a hidden switch never covers the window the user went to.
