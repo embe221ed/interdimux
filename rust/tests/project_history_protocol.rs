@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -71,6 +72,11 @@ impl Helper {
                 + "\n",
         )
         .unwrap();
+        // A parallel fork can briefly inherit another fixture's open script
+        // writer before exec, causing ETXTBSY when that fixture starts it.
+        // Serialize script creation and process launches, not the exchanges.
+        static SETUP: Mutex<()> = Mutex::new(());
+        let setup = SETUP.lock().unwrap_or_else(|error| error.into_inner());
         let zoxide = root.join("zoxide");
         fs::write(
             &zoxide,
@@ -181,6 +187,7 @@ else:
             ))
             .spawn()
             .unwrap();
+        drop(setup);
         let input = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (sender, output) = mpsc::channel();
