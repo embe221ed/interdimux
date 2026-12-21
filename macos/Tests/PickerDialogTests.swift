@@ -55,6 +55,8 @@ private final class Confirmation {
     }
 
     func expect(_ expected: Bool, code: UInt16, characters: String, label: String) throws {
+        print("Checking \(label)")
+        fflush(stdout)
         key(code, characters, to: sheet)
         try wait(label) { answer != nil }
         try check(answer == expected, "\(label): expected \(expected), received \(String(describing: answer))")
@@ -99,7 +101,12 @@ struct PickerDialogTests {
 
         let backwards = try Confirmation()
         defer { backwards.close() }
+        // Keep Cancel out of AppKit's automatic Tab loop even on a Mac with
+        // Keyboard Navigation enabled. This changes only the test button.
+        let cancel = backwards.sheet.firstResponder as? NSButton
         try backwards.tab()
+        cancel?.refusesFirstResponder = true
+        try check(cancel?.canBecomeKeyView == false, "Cancel is still in the automatic Tab loop")
         try backwards.tab(backwards: true)
         try backwards.expect(false, code: 36, characters: "\r", label: "Shift-Tab returns to Cancel")
 

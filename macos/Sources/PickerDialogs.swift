@@ -46,7 +46,7 @@ enum PickerDialogs {
         let destructive = alert.addButton(withTitle: submit)
         destructive.keyEquivalent = ""
         destructive.hasDestructiveAction = true
-        begin(alert, on: panel, dismiss: cancel, confirmation: true) { response in
+        begin(alert, on: panel, dismiss: cancel, confirm: destructive) { response in
             completion(response == .alertSecondButtonReturn)
         }
     }
@@ -105,25 +105,33 @@ enum PickerDialogs {
     }
 
     private static func begin(_ alert: NSAlert, on panel: NSWindow, dismiss: NSButton,
-                              confirmation: Bool = false,
+                              confirm: NSButton? = nil,
                               completion: @escaping (NSApplication.ModalResponse) -> Void) {
         let window = alert.window
-        // Cancel stays the default. In confirmations, Return/keypad Enter
-        // activates the button the user explicitly focused with Tab; Escape
-        // always cancels, regardless of focus.
-        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak window, weak dismiss] event in
-            guard let window, event.window === window,
-                  event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-                  event.keyCode == 53 || (confirmation && (event.keyCode == 36 || event.keyCode == 76)) else {
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak window, weak dismiss, weak confirm] event in
+            guard let window, let dismiss, event.window === window,
+                  event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return event }
+            // AppKit can leave both buttons out of the key loop when Keyboard
+            // Navigation is off. Tab and Shift-Tab both swap these two choices.
+            if event.keyCode == 48, let confirm {
+                window.makeFirstResponder(window.firstResponder === confirm ? dismiss : confirm)
+                return nil
+            }
+            guard !event.modifierFlags.contains(.shift) else { return event }
+            if event.keyCode == 53 {
+                dismiss.performClick(nil)
+            } else if let confirm, event.keyCode == 36 || event.keyCode == 76 {
+                // Return/keypad Enter confirms only with explicit focus.
+                (window.firstResponder === confirm ? confirm : dismiss).performClick(nil)
+            } else {
                 return event
             }
-            let button = event.keyCode == 53 ? dismiss : (window.firstResponder as? NSButton) ?? dismiss
-            button?.performClick(nil)
             return nil
         }
         alert.beginSheetModal(for: panel) { response in
             if let monitor { NSEvent.removeMonitor(monitor) }
             completion(response)
         }
+        if confirm != nil { window.makeFirstResponder(dismiss) }
     }
 }
