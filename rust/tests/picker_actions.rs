@@ -597,16 +597,22 @@ def live_typing(p):
         query = 'typing-round-' + str(round_number)
         p.query('')
         blocks[0]['label'] = query
+        sent = []
         for index, character in enumerate(query):
             # Each publication changes actual rows, while separate key events
             # arrive more frequently than the 150ms idle threshold. A reload
             # must wait rather than blocking fzf and losing part of the query.
             blocks[1]['label'] = 'background-typing-' + str(round_number) + '-' + str(index)
             write_json(p.snapshot_path, p.snapshot)
+            sent.append(time.monotonic())
             p.send(character.encode())
             p.pump(.09)
         p.pump(.1)
-        assert state()['query'] == query, 'live reload lost typed characters: ' + repr(state())
+        observed = state()
+        gaps = [round((b - a) * 1000) for a, b in zip(sent, sent[1:])]
+        raw = p.environment['INTERDIMUX_RAW']
+        assert observed['query'] == query, (
+            f'live reload lost typed characters: expected={query!r}, raw={raw}, gaps_ms={gaps}, state={observed!r}')
         blocks[0]['label'] = query + '-latest'
         write_json(p.snapshot_path, p.snapshot)
         p.until(lambda: any(query + '-latest' in row['text'] for row in state()['matches']),

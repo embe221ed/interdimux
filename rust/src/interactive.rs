@@ -378,12 +378,15 @@ impl<A: Adapter> Runtime<'_, A> {
                     }
                     return Ok(json!({"text":"refresh-preview"}));
                 }
+                // With zero matches even the raw cursor is on a dimmed row.
+                // Clear any previous tracking so fzf keeps accepting keys
+                // while loading rows that might match the new query.
                 let text = format!(
-                    "{}track-current+reload-sync({})+refresh-preview",
+                    "{}reload-sync({})+refresh-preview",
                     if request["matches"].as_u64() == Some(0) {
-                        "change-header()+"
+                        "change-header()+untrack-current+"
                     } else {
-                        ""
+                        "track-current+"
                     },
                     request["reload"].as_str().unwrap_or("true")
                 );
@@ -2399,11 +2402,19 @@ mod tests {
             adapter.revision.fetch_add(1, Ordering::Relaxed);
             updates.requested.fetch_add(1, Ordering::Release);
         };
-        let live = json!({"event":"live"});
+        let live = json!({"event":"live", "matches":1, "idle_ms":150, "reload":"cached-rows"});
         let rows = json!({"event":"rows"});
         publish();
+        let typing = r.handle(&json!({"event":"live", "idle_ms":149})).unwrap();
+        assert_eq!(typing["text"], "");
+        assert!(updates.pending());
+        assert!(updates.deferred.swap(false, Ordering::AcqRel));
+        assert_eq!(adapter.reads.load(Ordering::Relaxed), 0);
+
+        let empty = r.handle(&json!({"event":"live", "matches":0, "idle_ms":150, "reload":"cached-rows"})).unwrap();
+        assert_eq!(empty["text"], "change-header()+untrack-current+reload-sync(cached-rows)+refresh-preview");
         let transform = r.handle(&live).unwrap();
-        assert!(transform["text"].as_str().unwrap().contains("reload"));
+        assert_eq!(transform["text"], "track-current+reload-sync(cached-rows)+refresh-preview");
         for _ in 0..3 {
             assert_eq!(r.handle(&live).unwrap(), transform);
         }
