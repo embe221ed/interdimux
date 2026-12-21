@@ -37,60 +37,7 @@ env:
   LC_ALL: C.UTF-8
 
 jobs:
-  intel-sheet-diagnostic:
-    name: Diagnose offscreen AppKit sheets
-    runs-on: macos-26-intel
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v7
-      - name: Trace sheet presentation and compare offscreen parents
-        run: |
-          python3 -u - <<'PY'
-          import pathlib, subprocess, tempfile
-          from pathlib import Path
-          source = Path('macos/Sources/PickerDialogs.swift').read_text()
-          tests = Path('macos/Tests/PickerDialogTests.swift').read_text()
-          def trace(src, labels):
-              for word in labels:
-                  index = src.index(word)
-                  at = src.rindex('\n',0,index)+1
-                  src = src[:at] + 'print("before ' + word + '"); fflush(stdout)\n' + src[at:]
-              return src
-          source = trace(source, ['let alert = NSAlert()', 'alert.window.appearance', 'alert.alertStyle = .warning', 'begin(alert, on: panel, dismiss: cancel', 'let monitor = NSEvent', 'if confirm != nil'])
-          source = source.replace('alert.beginSheetModal(for: panel)', 'print("before alert.beginSheetModal"); fflush(stdout)\n        alert.beginSheetModal(for: panel)')
-          tests = trace(tests,['NSApplication.shared.setActivationPolicy', 'NSApp.finishLaunching()', 'let initial = try Confirmation()', 'parent.isReleasedWhenClosed', 'PickerDialogs.confirm', 'try wait("confirmation sheet")'.split('(')[0], 'try wait(label)'])
-          ordered = tests.replace('parent.isReleasedWhenClosed = false', '''parent.isReleasedWhenClosed = false
-          parent.alphaValue = 0
-          parent.ignoresMouseEvents = true
-          parent.setFrameOrigin(NSPoint(x: -40000, y: -40000))
-          parent.orderBack(nil)
-          ''')
-          noanimations = ordered.replace('parent.orderBack(nil)', 'parent.animationBehavior = .none; parent.orderBack(nil)')
-          for name, swift, fixture in [('baseline',source,tests),('ordered',source,ordered),
-                ('noanimation',source.replace('let window = alert.window','let window = alert.window; window.animationBehavior = .none'),noanimations),
-                ('explicit-icon',source.replace('let alert = NSAlert()', 'let alert = NSAlert(); alert.icon = NSImage(size: NSSize(width: 32, height: 32))'), tests)]:
-              print('===',name)
-              with tempfile.TemporaryDirectory() as temp:
-                  a,b,binpath = (Path(temp)/p for p in ['Dialogs.swift','Test.swift','test'])
-                  a.write_text(swift)
-                  b.write_text(fixture)
-                  subprocess.run(['xcrun','swiftc',str(a),str(b),'-framework','AppKit','-o',str(binpath)], check=True)
-                  with subprocess.Popen([str(binpath)]) as p:
-                      try:
-                          p.wait(timeout=12)
-                      except subprocess.TimeoutExpired:
-                          sample = Path(temp)/'sample.txt'
-                          subprocess.run(['sample',str(p.pid),'1','-file',str(sample)],timeout=15)
-                          if sample.exists():
-                              stack=sample.read_text(errors='replace').split('Call graph:')[-1]
-                              print('\n'.join(stack.splitlines()[:55]))
-                          p.kill()
-                          p.wait()
-                      print(name,'status',p.returncode)
-                      if p.returncode==0: break
-          PY
   shellcheck:
-    needs: intel-sheet-diagnostic
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -105,7 +52,6 @@ jobs:
         run: bash tests/lint.sh
 
   tests:
-    needs: intel-sheet-diagnostic
     name: tests (${{ matrix.renderer }} renderer)
     runs-on: ${{ matrix.os }}
     # The suites drive real tmux servers and wait on real panes.  They take ~10
@@ -415,7 +361,6 @@ jobs:
   # source, with bash 5.3 and tmux's libraries, since Homebrew no longer has
   # Intel builds (it would compile all of it, Go included, for over an hour).
   macos:
-    needs: intel-sheet-diagnostic
     name: macOS (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
