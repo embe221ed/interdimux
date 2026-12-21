@@ -2621,6 +2621,14 @@ struct OpeningTests {
             picker.panel.alphaValue == 1 && !picker.panel.ignoresMouseEvents && !picker.panel.holdsKeys
         }
         func spin(_ seconds: TimeInterval) { RunLoop.current.run(until: Date(timeIntervalSinceNow: seconds)) }
+        func waitForMarker(_ picker: PickerApplication) throws {
+            // The main queue can be busy past the timer's deadline. Wait for
+            // the callback even when loss of key should suppress the marker.
+            try check(picker.switchMarkerWork != nil, "The switch did not schedule its marker")
+            let deadline = Date(timeIntervalSinceNow: 2)
+            while picker.switchMarkerWork != nil && Date() < deadline { spin(0.005) }
+            try check(picker.switchMarkerWork == nil, "The switch marker timer did not fire")
+        }
         func keyEvent(_ type: NSEvent.EventType, _ picker: PickerApplication, _ text: String, keyCode: UInt16,
                       modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
             NSEvent.keyEvent(with: type, location: .zero, modifierFlags: modifiers, timestamp: 0,
@@ -2726,7 +2734,7 @@ struct OpeningTests {
         try open(visible, preferred: remoteID)
         try select(visible, remoteID)
         visible.accept()
-        spin(0.12)
+        try waitForMarker(visible)
         try check(isRestored(visible) && visible.panel.level == .normal && visible.switchTarget?.id == remoteID
                   && visible.content.status.stringValue == "Still switching to Remote tab…"
                   && spoken.last == "Still switching to Remote tab…",
@@ -2985,7 +2993,7 @@ struct OpeningTests {
         try open(marker)
         var activationsBefore = activations
         marker.accept()
-        spin(0.12)
+        try waitForMarker(marker)
         try check(marker.panel.alphaValue == 1 && !marker.panel.ignoresMouseEvents && marker.panel.holdsKeys
                   && marker.panel.level == .floating && marker.content.status.stringValue == "Still switching to Local work…"
                   && spoken.last == "Still switching to Local work…",
@@ -3004,7 +3012,7 @@ struct OpeningTests {
         activationsBefore = activations
         key = false
         marker.accept()
-        spin(0.12)
+        try waitForMarker(marker)
         try check(isHidden(marker) && marker.content.status.stringValue == "Switching to Local work…",
                   "The marker covered the window the user moved to")
         marker.receive(["id": marker.activation ?? -1, "type": "activated"])
