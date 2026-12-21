@@ -2679,8 +2679,13 @@ struct OpeningTests {
         try check(local.content.search.stringValue.isEmpty && local.backend.requests.count == sentBeforeKeys
                   && isHidden(local) && local.activation != nil,
                   "Keys typed before the reply edited the search, sent a request or ended the switch")
-        spin(0.05)
-        local.receive(["id": local.activation ?? -1, "type": "activated"])
+        // The real backend queues replies on main, behind the hidden_ms
+        // callback. A synchronous reply can overtake it on a busy run loop.
+        let replyID = local.activation ?? -1
+        DispatchQueue.main.async { local.receive(["id": replyID, "type": "activated"]) }
+        let replyDeadline = Date(timeIntervalSinceNow: 2)
+        while local.activation != nil && Date() < replyDeadline { spin(0.005) }
+        try check(local.activation == nil, "The queued activation reply did not run")
         try check(!local.panel.isVisible && isRestored(local) && local.switchTarget == nil && activations == 1,
                   "The reply did not order the panel out, reset it and return focus to Rex once")
         var trace = records(local)
