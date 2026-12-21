@@ -433,6 +433,11 @@ jobs:
 
       - name: Rust tests (natively, the libproc backend included)
         id: rust-tests
+        # Each tmux fixture opens several PTYs. Run fixtures one at a time
+        # to limit concurrent pane forks and first launches of helper scripts
+        # on the Mac runners. Tests still exercise their own worker threads.
+        env:
+          RUST_TEST_THREADS: "1"
         run: cargo test --release --locked --features macos-picker --manifest-path rust/Cargo.toml
 
       # Debug only: see the tests job. The native checks below reuse this

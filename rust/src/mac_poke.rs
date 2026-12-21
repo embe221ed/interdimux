@@ -158,13 +158,20 @@ pub(crate) fn deliver(home: &Path, app: &Path, url: &str, timeout: Duration) -> 
             Err(_) => return Delivery::Fallback,
         }
     }
+    read_reply(stream, deadline)
+}
+
+fn read_reply(mut stream: UnixStream, deadline: Instant) -> Delivery {
     let mut reply = Vec::new();
     let mut buffer = [0u8; 16];
     loop {
         let Some(left) = remaining(deadline) else {
             return Delivery::Fallback;
         };
-        if stream.set_read_timeout(Some(left)).is_err() {
+        // Darwin rejects SO_RCVTIMEO with EINVAL once the picker closes,
+        // even with its complete reply queued. Drain that reply without
+        // risking an unbounded read if the timeout failed for another reason.
+        if stream.set_read_timeout(Some(left)).is_err() && stream.set_nonblocking(true).is_err() {
             return Delivery::Fallback;
         }
         match stream.read(&mut buffer) {
@@ -330,6 +337,16 @@ mod tests {
             if let Some(path) = path {
                 assert_eq!(path.as_os_str().len(), PATH_LIMIT);
             }
+        }
+    }
+
+    #[test]
+    fn a_reply_queued_before_the_picker_disconnects_still_counts() {
+        for (reply, expected) in [(b"ok\n", Delivery::Acked), (b"no\n", Delivery::Refused)] {
+            let (sender, mut picker) = UnixStream::pair().unwrap();
+            picker.write_all(reply).unwrap();
+            drop(picker);
+            assert_eq!(read_reply(sender, Instant::now() + ACK_TIMEOUT), expected);
         }
     }
 

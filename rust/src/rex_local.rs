@@ -772,16 +772,29 @@ impl Inner {
     /// exchange), so a collection queued behind a reply does not go one-shot.
     fn take(&self) -> Option<MutexGuard<'_, State>> {
         let until = Instant::now() + JANITOR_WAIT;
+        self.take_with_wait(|| {
+            if Instant::now() >= until {
+                return false;
+            }
+            thread::sleep(Duration::from_micros(50));
+            true
+        })
+    }
+
+    fn take_with_wait(&self, mut wait: impl FnMut() -> bool) -> Option<MutexGuard<'_, State>> {
+        let try_slot = || match self.state.try_lock() {
+            Ok(state) => Some(state),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
         loop {
-            match self.state.try_lock() {
-                Ok(state) => return Some(state),
-                Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
-                Err(TryLockError::WouldBlock) => {
-                    if !self.janitor_round.load(Ordering::SeqCst) || Instant::now() >= until {
-                        return None;
-                    }
-                    thread::sleep(Duration::from_micros(50));
-                }
+            if let Some(state) = try_slot() {
+                return Some(state);
+            }
+            if !self.janitor_round.load(Ordering::SeqCst) || !wait() {
+                // The round can release the slot and clear its flag between
+                // try_lock and the load. Recheck once without sleeping.
+                return try_slot();
             }
         }
     }
@@ -1594,22 +1607,33 @@ mod tests {
     #[test]
     fn a_collection_waits_for_a_janitor_round() {
         let stub = Stub::new(quiet());
-        stub.start_child();
+        stub.start_ready_child();
         let inner = Arc::clone(&stub.local.inner);
         let (held, wait_held) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
         let round = thread::spawn(move || {
             inner.janitor_round.store(true, Ordering::SeqCst);
             let state = lock(&inner.state);
             held.send(()).unwrap();
-            thread::sleep(Duration::from_millis(10));
+            wait_release.recv().unwrap();
             drop(state);
             inner.janitor_round.store(false, Ordering::SeqCst);
         });
         wait_held.recv().unwrap();
+        assert!(stub.local.inner.take_with_wait(|| false).is_none(), "ignored the wait limit");
+        // Release the slot on the first retry, independent of how long the
+        // scheduler takes to run either thread on a busy machine.
+        let mut round = Some(round);
+        let slot = stub.local.inner.take_with_wait(|| {
+            release.send(()).unwrap();
+            round.take().unwrap().join().unwrap();
+            true
+        });
+        assert!(round.is_none(), "did not wait for the janitor");
+        drop(slot.expect("did not acquire the released slot"));
         let (result, connection) = stub.local.collect_native(&context(), || panic!("served one-shot"));
         assert!(result.is_ok());
         assert_eq!(connection.kind, "spare");
-        round.join().unwrap();
     }
 
     #[test]

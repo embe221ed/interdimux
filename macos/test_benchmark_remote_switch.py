@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from contextlib import contextmanager
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import benchmark_remote_switch as bench  # noqa: E402
@@ -456,7 +457,28 @@ def opened(helper, pending=True, remote_rows=True, query=""):
     return {"type": "results", "remote_pending": pending, "rows": rows}
 
 
+@contextmanager
+def simulated_time():
+    """Advance by the requested sleep even if the runner pauses between events."""
+    class Clock:
+        now = 100.0
+        strftime = staticmethod(time.strftime)
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now += seconds
+
+    # Keep helper and app timestamps on the same clock as the benchmark.
+    # Leave the system time module alone for subprocess and threading.
+    clock = Clock()
+    with patch.object(bench, "time", clock), patch.object(sys.modules[__name__], "time", clock):
+        yield
+
+
 class UiTimeline(unittest.TestCase):
+    @simulated_time()
     def run_ui(self, helper, reply, seconds, hooks=(), **options):
         ui = bench.UiEmulation(helper, "t", **options)
         now = time.monotonic()
@@ -502,6 +524,13 @@ class UiTimeline(unittest.TestCase):
         helper = FakeHelper(pending_polls=0)
         ui, types = self.run_ui(helper, opened(helper), .05, prepare=True, delay_s=.2)
         self.assertNotIn("prepare_remote_focus", types)
+
+    def test_enter_wins_a_tie_with_a_keystroke_and_preparation(self):
+        helper = FakeHelper()
+        ui, types = self.run_ui(helper, opened(helper, pending=False), .05,
+                                prepare=True, delay_s=.05, text="x", keystroke_s=.05)
+        self.assertEqual(types, [])
+        self.assertEqual(ui.keys, ["x"])
 
     def test_keystroke_cancels_a_sent_preparation(self):
         helper = FakeHelper(pending_polls=0, ranked_at="x")
@@ -551,11 +580,11 @@ class Recorder(unittest.TestCase):
 
 
 class FakeTunnel:
-    def __init__(self, values, delay=.01):
-        self.values, self.delay = list(values), delay
+    def __init__(self, values):
+        self.values = list(values)
 
     def sample(self):
-        time.sleep(self.delay)
+        time.sleep(bench.TunnelWatch.INTERVAL)
         return self.values.pop(0) if len(self.values) > 1 else self.values[0]
 
 
@@ -567,13 +596,14 @@ class TunnelWatching(unittest.TestCase):
     def tearDown(self):
         bench.TunnelWatch.INTERVAL, bench.TunnelWatch.WINDOW = self.interval
 
+    @simulated_time()
     def test_stops_when_quiet_after_the_reply(self):
         values = [(100, 1)] * 5 + [(5000, 2), (90000, 3), (200000, 4)] + [(200100, 5)] * 30
-        watch = bench.TunnelWatch(FakeTunnel(values), quiet_bytes=1000, max_s=5).start()
-        time.sleep(.05)
-        watch.enter = time.monotonic()
-        time.sleep(.05)
-        watch.not_before = time.monotonic()
+        watch = bench.TunnelWatch(FakeTunnel(values), quiet_bytes=1000, max_s=5)
+        # With one 20 ms sample per tick, Enter and the reply both precede the burst.
+        watch.enter = time.monotonic() + .05
+        watch.not_before = watch.enter + .05
+        watch.start()
         self.assertTrue(watch.wait(3))
         watch.stop()
         self.assertFalse(watch.capped)
@@ -1042,6 +1072,7 @@ class DryRunTests(unittest.TestCase):
         setup = next(line["setup"] for line in lines if "setup" in line)
         self.assertFalse(setup["single_zoom"])
 
+    @simulated_time()
     def test_reopen_cell_records_the_kept_connection(self):
         run = DryRun(dry_args(targets=("window",), enter_after_open_ms=[50], reopen_after_s=1.1, rounds=1,
                               compare_remembered_tab=False, reference=False, type_query="x", keystroke_ms=20))

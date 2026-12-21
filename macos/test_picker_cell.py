@@ -17,7 +17,9 @@ def main():
             "xcrun", "swiftc", *[str(root / "Sources" / source) for source in sources],
             str(root / "Tests/PickerCellTests.swift"), "-framework", "AppKit", "-o", str(binary)
         ], check=True)
-        subprocess.run([str(binary)], check=True, timeout=10)
+        # Bound hangs across the entire AppKit run, including table layout
+        # and repeated bitmap renders on a busy runner.
+        subprocess.run([str(binary)], check=True, timeout=30)
 
 
 if __name__ == "__main__":

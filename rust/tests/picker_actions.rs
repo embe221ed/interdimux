@@ -233,11 +233,14 @@ raise SystemExit(91)
             self.pump(.02)
         raise AssertionError(description + ' timed out; requests=' + repr(self.requests) + '; terminal=' + repr(bytes(self.output[-2500:])))
 
-    def query(self, query='selected-pane'):
+    def query(self, query='selected-pane', ready=None):
         self.send(b'\x1b[F\x15' + query.encode())
         def complete():
             state = finder_state(self)
-            return state['query'] == query and not state['reading'] and state['progress'] == 100
+            if state['query'] != query or state['reading']: return False
+            # After a reload, fzf 0.74.4 can leave progress at 0 even with
+            # the final matches on screen. Prefer an expected result when known.
+            return ready(state) if ready is not None else state['progress'] == 100
         self.until(complete, 'complete query ' + repr(query))
         self.pump(.15)
 
@@ -896,25 +899,29 @@ fn native_attention_states_match_real_fzf_for_collapsed_and_split_rows() {
 
 const HISTORY_PROBE: &str = r###"
 import statistics, subprocess
+
+def older_match(state):
+    return state['matchCount'] == 1 and 'old-project-24' in (state.get('current') or {}).get('text', '')
+
 for prefill in (False, True):
     p = Picker(raw=False, live=True, history=True, prefill=prefill)
     try:
-        if not prefill:
+        if prefill:
+            p.until(lambda: older_match(finder_state(p)), 'prefilled old history query')
+        else:
             blank_count = finder_state(p)['matchCount']
             assert blank_count < 25, 'blank query exposed all retained history'
-            p.query('oldprj24')
-        p.until(lambda: finder_state(p)['matchCount'] == 1, 'older retained exact/fuzzy match')
+            p.query('oldprj24', older_match)
         first = finder_state(p)
-        assert 'old-project-24' in first['current']['text'], first
         token = first['current']['text'].split('\t')[-1]
-        for query in ('oldprj2', 'old-project-24', "'old-project-24"):
-            p.query(query)
-        p.until(lambda: finder_state(p)['matchCount'] == 1, 'refined old history query')
+        # The broader fuzzy query matches 02, 12 and 20 through 24.
+        p.query('oldprj2', lambda state: state['matchCount'] == 7)
+        for query in ('old-project-24', "'old-project-24"):
+            p.query(query, older_match)
         assert finder_state(p)['current']['text'].split('\t')[-1] == token
         p.send(b'\x1d'); p.pump(.1)  # name
         p.send(b'\x1d'); p.pump(.1)  # path
-        p.query('old-project-24')
-        p.until(lambda: finder_state(p)['matchCount'] == 1, 'path scope older history')
+        p.query('old-project-24', older_match)
         samples = []
         callback_env = dict(p.environment, FZF_QUERY='old-project-24')
         for _ in range(12):
@@ -923,8 +930,7 @@ for prefill in (False, True):
             samples.append((time.monotonic() - started) * 1000)
             assert result.stdout == b'', result.stdout
         print('Cached helper no-op median ms: %.3f' % statistics.median(samples), flush=True)
-        p.query('')
-        p.until(lambda: finder_state(p)['matchCount'] < 25, 'cleared query restores small suggestions')
+        p.query('', lambda state: 0 < state['matchCount'] == state['totalCount'] < 25)
         assert not p.requests, 'history typing/scope change recollected backend: ' + repr(p.requests)
         p.stable(); p.finish()
         print('History cache PTY passed; prefilled=' + str(prefill), flush=True)
