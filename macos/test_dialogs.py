@@ -16,9 +16,7 @@ def main():
             "xcrun", "swiftc", str(root / "Sources/PickerDialogs.swift"),
             str(root / "Tests/PickerDialogTests.swift"), "-framework", "AppKit", "-o", str(binary),
         ], check=True)
-        # Allow for eight synchronous AppKit sheet presentations and dismissals
-        # on the Intel runner. Each focus and response check still has 2 s.
-        subprocess.run([str(binary)], check=True, timeout=60)
+        subprocess.run([str(binary)], check=True, timeout=20)
 
 
 if __name__ == "__main__":
