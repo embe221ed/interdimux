@@ -147,7 +147,8 @@ close_all() {
 for raw in on off; do
   # --- alt-enter creates past a scattered match ---------------------------------
   if setup "$raw"; then
-    if type_q docs ' 1/' && cursor_row | grep -q 'prod-db 1:logs'; then
+    # fzf can publish the new count before it repaints the selected row.
+    if type_q docs ' 1/' && wait_for "cursor_row | grep -q 'prod-db 1:logs'"; then
       report "[raw $raw] 'docs' scatter-matches the kubectl pane, and only it: 1 match, under the cursor" pass
     else
       report "[raw $raw] 'docs' scatter-matches the kubectl pane, and only it: 1 match, under the cursor" fail
@@ -211,7 +212,7 @@ done
 # `work` is a plain session name, and `working` is the state the agent row
 # shows: the row matches, Enter would switch to the agent, alt-enter creates.
 if setup on; then
-  if type_q work ' 1/' && cursor_row | grep -q 'claude ∣ working'; then
+  if type_q work ' 1/' && wait_for "cursor_row | grep -q 'claude ∣ working'"; then
     report "[agent] 'work' matches the agent row's state word, and only it" pass
   else
     report "[agent] 'work' matches the agent row's state word, and only it" fail

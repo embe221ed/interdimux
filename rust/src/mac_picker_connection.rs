@@ -977,28 +977,34 @@ done
     /// its lifetime; an open past the lifetime replaces it at once.
     #[test]
     fn idle_and_lifetime_bounds_close_a_connection() {
+        // The lifetime starts before the CLI handshake. Advance the worker's
+        // clock explicitly so startup time cannot eat into the test interval.
+        static NOW: AtomicU64 = AtomicU64::new(0);
+        let clock = || NOW.load(Ordering::Relaxed);
         let dir = scratch("bounds");
         let cli = fake(&dir);
         let one = route("one");
-        let idle = EnterConnections::with_bounds(Bounds {
+        let idle = EnterConnections::with_clock(Bounds {
             ping: Duration::from_millis(20), idle_since_open: Duration::from_millis(400), ..Bounds::default()
-        });
+        }, clock);
         keep(&idle, &cli, &one);
         // Opens keep touching it past the idle bound.
-        let touched = Instant::now() + Duration::from_millis(800);
-        while Instant::now() < touched {
+        for _ in 0..4 {
+            NOW.fetch_add(200, Ordering::Relaxed);
             idle.ensure(&cli, &app(1), std::slice::from_ref(&one));
-            thread::sleep(Duration::from_millis(50));
         }
+        let pings = lines(&dir, "pings").len();
+        wait_for("a ping after touching the connection", || lines(&dir, "pings").len() >= pings + 2);
         assert_eq!(idle.state(PHYSICAL), Some(SlotState::Ready));
+        NOW.fetch_add(400, Ordering::Relaxed);
         wait_ended(&idle, PHYSICAL);
         reap(&lines(&dir, "children"));
 
-        let short = EnterConnections::with_bounds(Bounds {
+        let short = EnterConnections::with_clock(Bounds {
             ping: Duration::from_secs(60), lifetime: Duration::from_millis(300), ..Bounds::default()
-        });
+        }, clock);
         keep(&short, &cli, &one);
-        thread::sleep(Duration::from_millis(350));
+        NOW.fetch_add(350, Ordering::Relaxed);
         // Idle past its lifetime: the open replaces it at once.
         keep(&short, &cli, &one);
         let pids = lines(&dir, "children");
@@ -1009,13 +1015,17 @@ done
 
         // With no open at all, the connection's own idle tick closes it once
         // its lifetime is over, well before the 30 min idle bound.
-        let aged = EnterConnections::with_bounds(Bounds {
+        let aged = EnterConnections::with_clock(Bounds {
             ping: Duration::from_millis(20), lifetime: Duration::from_millis(300), ..Bounds::default()
-        });
+        }, clock);
         keep(&aged, &cli, &one);
-        let opened = Instant::now();
+        NOW.fetch_add(299, Ordering::Relaxed);
+        // One ping could already be in flight when the clock advances.
+        let pings = lines(&dir, "pings").len();
+        wait_for("a ping just before expiry", || lines(&dir, "pings").len() >= pings + 2);
+        assert_eq!(aged.state(PHYSICAL), Some(SlotState::Ready));
+        NOW.fetch_add(1, Ordering::Relaxed);
         wait_ended(&aged, PHYSICAL);
-        assert!(opened.elapsed() >= Duration::from_millis(250), "it closed before its lifetime");
         let pids = lines(&dir, "children");
         assert_eq!(pids.len(), 4, "{pids:?}");
         reap(&pids);
