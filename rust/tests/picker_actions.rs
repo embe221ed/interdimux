@@ -602,11 +602,13 @@ def live_typing(p):
             # Each publication changes actual rows, while separate key events
             # arrive more frequently than the 150ms idle threshold. A reload
             # must wait rather than blocking fzf and losing part of the query.
-            blocks[1]['label'] = 'background-typing-' + str(round_number) + '-' + str(index)
-            write_json(p.snapshot_path, p.snapshot)
             sent.append(time.monotonic())
             p.send(character.encode())
-            p.pump(.09)
+            blocks[1]['label'] = 'background-typing-' + str(round_number) + '-' + str(index)
+            write_json(p.snapshot_path, p.snapshot)
+            # Include the snapshot write in the 90ms interval. Adding a full
+            # delay after slow file I/O can turn the burst into idle reloads.
+            p.pump(max(0, sent[-1] + .09 - time.monotonic()))
         p.pump(.1)
         observed = state()
         gaps = [round((b - a) * 1000) for a, b in zip(sent, sent[1:])]
