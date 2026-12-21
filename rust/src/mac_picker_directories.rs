@@ -1,5 +1,5 @@
 //! Explicit directory discovery. Cached queries never enter this module.
-use super::Candidate;
+use super::{Candidate, SearchField, Mapping, Title, RowPath, Hidden};
 use crate::model::{Snapshot, Target};
 use crate::projects::{self, Directory};
 use serde_json::Value;
@@ -144,14 +144,16 @@ pub(super) fn candidates(entries: Vec<Directory>) -> Vec<Candidate> {
                 (Some(project), false) => project.into(),
                 (None, existing) => cached_detail(existing).into(),
             };
+            let mut mapping = Mapping::default();
             Candidate {
                 id,
                 kind: "directory".into(),
                 directory_visible: true,
                 title: directory.label.clone(),
                 name: directory.label.clone(),
-                name_search: directory.label.clone(),
-                search: format!("{} {} {detail}", directory.label, directory.path),
+                name_search: mapping.join(SearchField::Name, &[(Title, &directory.label)]),
+                search: mapping.join(SearchField::All, &[(Title, &directory.label), (RowPath, &directory.path), (Hidden, &detail)]),
+                mapping,
                 path: directory.path.clone(),
                 current: directory.existing_session.is_some(),
                 detail,

@@ -1666,9 +1666,9 @@ fn native_picker_json_lines_process_keeps_queries_local_and_ids_stable() {
     assert_eq!(opened["rows"].as_array().unwrap().len(), 100);
     assert_eq!(
         opened["dashboard"],
-        json!({"sessions":0,"tabs":0,"panes":5000,"attention":0,"projects":2,"terminal_tools_available":false})
+        json!({"sessions":0,"tabs":0,"panes":5000,"attention":0,"projects":2})
     );
-    for operation in ["next-agent", "schedule", "jobs", "health"] {
+    for operation in ["next-agent", "schedule", "jobs", "job-output", "cancel-job", "health"] {
         let denied = exchange(json!({"id":104,"type":"dashboard_action","operation":operation}));
         assert!(denied["message"].as_str().unwrap().contains("Fixture mode"));
     }
@@ -2692,4 +2692,159 @@ mod local_policy {
         assert_ne!(shim.wait_resident(2), child);
         serve.close();
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn native_dashboard_health_and_jobs_work_without_a_live_open() {
+    let shim = LocalShim::new("dashboard-offline");
+    // macOS serializes checks on newly written executables. Verify the
+    // fixture before the two-second Health deadline starts, so other tests
+    // launching their own temporary shims cannot exhaust it.
+    assert!(shim.command_for(&shim.root.join("rex"))
+        .arg("--version")
+        .stdout(Stdio::null())
+        .status()
+        .unwrap()
+        .success());
+    let mut command = shim.command();
+    command
+        .env("INTERDIMUX_RAW", "invalid")
+        .env("INTERDIMUX_LOCAL_CONNECTION", "off");
+    let mut serve = Serve::spawn(command);
+    let jobs = json!({"type":"dashboard_action","operation":"jobs"});
+    let health = json!({"type":"dashboard_action","operation":"health",
+        "context":{"client_id":"client:mac","session_id":"session:local"}});
+    assert_eq!(serve.exchange(jobs.clone())["jobs"], json!([]));
+    assert!(shim.lines("spawns").is_empty());
+    let response = serve.exchange(health.clone());
+    assert_eq!(response["type"], "action_done");
+    assert_eq!(response["operation"], "health");
+    assert_eq!(response["close_picker"], false);
+    assert_eq!(response["checks"][0]["status"], "ok", "{response}");
+    assert_eq!(response["checks"][1]["status"], "ok", "{response}");
+    assert_eq!(response["checks"][2]["status"], "ok", "{response}");
+    assert!(response["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|check| check["status"] == "error"
+            && check["detail"].as_str().unwrap().contains("INTERDIMUX_RAW")));
+    shim.set("no_app", "");
+    assert_eq!(serve.raw(local_open())["type"], "error");
+    assert_eq!(
+        serve.exchange(health.clone())["checks"][1]["status"],
+        "warning"
+    );
+    shim.set("mode", "eof");
+    let offline = serve.exchange(health);
+    assert_eq!(offline["checks"][0]["status"], "error");
+    assert_eq!(offline["checks"][0]["detail"], "Rex disconnected");
+    assert!(offline["checks"].as_array().unwrap().len() >= 4);
+    assert_eq!(serve.exchange(jobs)["jobs"], json!([]));
+    assert_eq!(shim.spawned("health").len(), 3);
+    assert_eq!(shim.spawned("oneshot").len(), 1);
+    assert!(shim.spawned("other").is_empty());
+    assert!(shim.lines("actions").is_empty());
+    serve.close();
+}
+
+#[cfg(unix)]
+#[test]
+fn native_dashboard_schedule_pins_the_pane_and_cancels_only_confirmed_jobs() {
+    let shim = LocalShim::new("dashboard-jobs");
+    shim.set("job_tab", "");
+    let mut command = shim.command();
+    command.env("INTERDIMUX_LOCAL_CONNECTION", "off");
+    let mut serve = Serve::spawn(command);
+    let jobs = json!({"type":"dashboard_action","operation":"jobs"});
+    let mut schedule = json!({"type":"dashboard_action","operation":"schedule",
+        "target_id":"window:job","pane_id":"block:job","value":"echo $literal","when":"5m"});
+    assert_eq!(serve.raw(schedule.clone())["type"], "error");
+    serve.exchange(local_open());
+    let targets =
+        serve.exchange(json!({"type":"query","query":"Build","action_filter":"schedule"}));
+    assert_eq!(targets["matched"], 1, "{targets}");
+    assert_eq!(targets["preferred_id"], "window:job");
+    assert_eq!(targets["rows"][1]["pane_id"], "block:job");
+    for (field, invalid) in [
+        ("target_id", "session:local"),
+        ("target_id", "stale"),
+        ("value", ""),
+        ("when", "a while"),
+        ("pane_id", "block:replaced"),
+    ] {
+        let mut bad = schedule.clone();
+        bad[field] = json!(invalid);
+        assert_eq!(serve.raw(bad)["type"], "error");
+    }
+    assert!(shim.lines("job-requests").is_empty());
+    shim.set("new_host", "");
+    assert_eq!(serve.raw(schedule.clone())["type"], "error");
+    shim.clear("new_host");
+    assert_eq!(serve.exchange(jobs.clone())["jobs"], json!([]));
+    let created = serve.exchange(schedule.clone());
+    let job = &created["job"];
+    assert_eq!(created["close_picker"], false);
+    assert_eq!(job["status"], "scheduled");
+    assert_eq!(job["command"], "echo $literal");
+    assert_eq!(job["backend"], "rex");
+    assert!(job.get("descriptor").is_none());
+    assert!(job.get("worker_pid").is_none());
+    assert_eq!(serve.exchange(jobs.clone())["jobs"], json!([job]));
+    let output = json!({"type":"dashboard_action","operation":"job-output","job_id":job["id"]});
+    let detail = serve.exchange(output.clone());
+    assert_eq!(detail["job"], *job);
+    assert_eq!(detail["job_id"], job["id"]);
+    assert!(detail["output"].as_str().unwrap().contains("scheduled"));
+    let mut cancel = json!({"type":"dashboard_action","operation":"cancel-job","job_id":job["id"]});
+    assert_eq!(serve.raw(cancel.clone())["type"], "error");
+    assert_eq!(serve.exchange(jobs)["jobs"][0]["status"], "scheduled");
+    cancel["confirmed"] = json!(true);
+    let cancelled = serve.exchange(cancel.clone());
+    assert_eq!(cancelled["job"]["status"], "cancelled");
+    assert_eq!(cancelled["jobs"][0]["status"], "cancelled");
+    assert_eq!(serve.raw(cancel)["type"], "error");
+    let detail = serve.exchange(output);
+    assert_eq!(detail["job"]["status"], "cancelled");
+    assert!(detail["output"]
+        .as_str()
+        .unwrap()
+        .contains("cancelled before delivery"));
+
+    // A real worker on the private job store delivers a single key to
+    // the stub exactly once, with the original session, pane and guard.
+    schedule["when"] = json!("1s");
+    schedule["value"] = json!("C-c");
+    let job = serve.exchange(schedule);
+    let output =
+        json!({"type":"dashboard_action","operation":"job-output","job_id":job["job"]["id"]});
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        let detail = serve.exchange(output.clone());
+        if detail["job"]["status"] == "sent" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{detail}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let sends: Vec<Value> = shim
+        .lines("job-requests")
+        .iter()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|request| request["operation"] == "job-send")
+        .collect();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(
+        sends[0]["target"],
+        json!({"session_id":"session:local","block_id":"block:job"})
+    );
+    assert_eq!(
+        sends[0]["args"],
+        json!({"enter":false,"key":"ctrl+c",
+        "guard":{"host_id":"local","instance_id":"instance:1"}})
+    );
+    assert!(shim.spawned("other").is_empty());
+    assert!(shim.lines("actions").is_empty());
+    serve.close();
 }

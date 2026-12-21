@@ -50,7 +50,10 @@ def main():
     parser.add_argument("--session")
     parser.add_argument("--window")
     parser.add_argument("--block")
-    parser.add_argument("--dashboard", action="store_true", help="open the native dashboard instead of the picker")
+    surface = parser.add_mutually_exclusive_group()
+    for tool in ("dashboard", "health", "jobs", "schedule"):
+        surface.add_argument("--" + tool, dest="surface", action="store_const", const=tool,
+                             help="open the native " + tool + " panel")
     parser.add_argument("--print-url", action="store_true", help="validate the target and print its URL without building or opening the app")
     parser.add_argument("--check-build", action="store_true", help="check that the bundle exists and is current, without contacting Rex or opening a window")
     args = parser.parse_args(sys.argv[2:])
@@ -70,6 +73,16 @@ def main():
         parser.error("the native picker requires macOS 13 or later")
     if args.check_build:
         bundle(macos, parser, build_missing=False)
+        return
+    # Local reports and job history need no workspace or connected Mac app.
+    # Health must still be able to diagnose an absent Rex installation.
+    if args.surface in ("health", "jobs"):
+        url = "interdimux-picker://" + args.surface
+        if args.print_url:
+            print(url)
+        else:
+            app = bundle(macos, parser, build_missing=True)
+            subprocess.run(["/usr/bin/open", "-g", "-a", str(app), url], check=True)
         return
     inherited_server = os.environ.get("REX_SERVER")
     if inherited_server and not inherited_server.startswith("unix:///"):
@@ -136,7 +149,7 @@ def main():
         value = getattr(args, name)
         if value:
             context[name + "_id"] = value
-    host = "dashboard" if args.dashboard else "open"
+    host = args.surface or "open"
     url = "interdimux-picker://" + host + "?" + urlencode(context, quote_via=quote, safe="")
     if args.print_url:
         print(url)

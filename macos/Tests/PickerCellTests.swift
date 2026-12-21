@@ -146,8 +146,84 @@ struct PickerCellTests {
         try check(detached == nil, "Tooltip tracking should release its cell with the view hierarchy")
         try hostFilters()
         try countTransitions()
+        try matchHighlights()
         try cachedText()
-        print("Picker cell checks passed: unchanged reuse, title/path/status freshness, tree branches, resize")
+        print("Picker cell checks passed: reuse, highlighted matches, title/path/status freshness, tree branches, resize")
+    }
+
+    private static func matchHighlights() throws {
+        let tree = PickerTreePosition(depth: 0, ancestorContinuations: [], hasNextSibling: false, hasChildren: false)
+        let cell = PickerCell()
+        func hits(_ field: NSTextFieldCell) -> [NSRange] {
+            let text = field.attributedStringValue
+            var result: [NSRange] = []
+            text.enumerateAttribute(.foregroundColor, in: NSRange(location: 0, length: text.length)) { value, range, _ in
+                if (value as? NSColor) == Palette.match { result.append(range) }
+            }
+            return result
+        }
+        func font(_ field: NSTextFieldCell, _ i: Int) -> NSFont {
+            field.attributedStringValue.attribute(.font, at: i, effectiveRange: nil) as! NSFont
+        }
+        let data = Data(#"{"id":"p","kind":"pane","name":"dev","title":"👩🏽‍💻 test","path":"/tmp/東京","matches":{"name":[0,1,2,1],"title":[0,7,9,2],"path":[5,2]}}"#.utf8)
+        var pane = PickerItem(try JSONSerialization.jsonObject(with: data) as! [String: Any])!
+        cell.configure(pane, tree: tree, separatesGroup: false)
+        let label = cell.accessibilityLabel()
+        try check(hits(cell.primary) == [NSMakeRange(0, 1), NSMakeRange(2, 1), NSMakeRange(8, 7), NSMakeRange(17, 2)],
+                  "Pane and title hits must use their own UTF-16 offsets, skipping the separator")
+        try check(hits(cell.path) == [NSMakeRange(5, 2)] && cell.path.alignment == .right
+                  && cell.path.lineBreakMode == .byTruncatingHead, "Path match changed truncation or alignment")
+        try check(font(cell.primary, 0) == NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+                  && font(cell.primary, 1) == NSFont.systemFont(ofSize: 13.5)
+                  && font(cell.path, 5) == NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold),
+                  "Emphasis must preserve each field’s typeface and size")
+        try check(!cell.configure(pane, tree: tree, separatesGroup: false), "Identical spans should reuse cached text")
+        try check(pane.clearMatches() && !pane.clearMatches() && cell.configure(pane, tree: tree, separatesGroup: false)
+                  && hits(cell.primary).isEmpty && hits(cell.path).isEmpty && cell.accessibilityLabel() == label,
+                  "Clearing a query must remove only the styling")
+
+        let tab = PickerItem(["id": "t", "kind": "window", "title": "tab", "combined": true, "detail": "build",
+                              "host": "dev", "subtitle": "Test Mac", "path": "/tmp",
+                              "matches": ["title": [1, 1], "detail": [2, 2], "path": [0, 1], "subtitle": [5, 3]]])!
+        cell.configure(tab, tree: tree, separatesGroup: false)
+        try check(hits(cell.primary) == [NSMakeRange(1, 1), NSMakeRange(10, 2)] && hits(cell.path) == [NSMakeRange(5, 3)]
+                  && font(cell.path, 5) == NSFont.systemFont(ofSize: 12, weight: .semibold),
+                  "Combined rows must emphasize tab, command and displayed host independently")
+        let folder = PickerItem(["id": "d", "kind": "directory", "title": "repo", "path": "/🍏/acme/repo",
+                                 "matches": ["path": [1, 2, 6, 5], "title": [3, 1]]])!
+        cell.configure(folder, tree: tree, separatesGroup: false)
+        try check(hits(cell.primary) == [NSMakeRange(0, 2), NSMakeRange(3, 1)] && cell.path.stringValue == "/🍏/acme"
+                  && hits(cell.path) == [NSMakeRange(1, 2), NSMakeRange(6, 2)],
+                  "Project path ranges across the final slash must split between identity and parent")
+        var project: [String: Any] = ["id": "d", "kind": "directory", "title": "repo", "path": folder.path,
+                                      "matches": ["path": [1, 2, 6, 5]]]
+        cell.configure(PickerItem(project)!, tree: tree, separatesGroup: false)
+        try check(hits(cell.primary) == [NSMakeRange(0, 2)], "Reusing a path lost its projected basename hits")
+        project["title"] = "Work"
+        cell.configure(PickerItem(project)!, tree: tree, separatesGroup: false)
+        try check(hits(cell.primary).isEmpty && hits(cell.path) == [NSMakeRange(1, 2), NSMakeRange(6, 5)]
+                  && cell.path.stringValue == folder.path, "A new alias must invalidate the previous basename projection")
+        let unicode = PickerItem(["id": "d", "kind": "directory", "title": "café", "path": "/cafe\u{301}",
+                                  "matches": ["path": [0, 1, 4, 2]]])!
+        cell.configure(unicode, tree: tree, separatesGroup: false)
+        try check(hits(cell.primary) == [NSMakeRange(3, 1)] && hits(cell.path) == [NSMakeRange(0, 1)],
+                  "Root projects should retain the slash and map normalized filenames to whole characters")
+        let alias = PickerItem(["id": "d", "kind": "directory", "title": "Work", "path": "/🍏/acme/repo",
+                                "matches": ["path": [9, 4]]])!
+        cell.configure(alias, tree: tree, separatesGroup: false)
+        try check(hits(cell.primary).isEmpty && hits(cell.path) == [NSMakeRange(9, 4)], "Alias inherited a hidden name match")
+
+        var session: [String: Any] = ["id": "s", "kind": "session", "title": "👩🏽‍💻go", "path": "/path",
+                                      "matches": ["title": [-1, 1, 0, 1, 1, Int.max, Int.max, 1, 0, 0, 7, 2],
+                                                  "path": [1, 1, 1]]]
+        cell.configure(PickerItem(session)!, tree: tree, separatesGroup: false)
+        try check(hits(cell.primary) == [NSMakeRange(7, 2)] && hits(cell.path).isEmpty
+                  && font(cell.primary, 7) == NSFont.systemFont(ofSize: 14, weight: .bold),
+                  "Negative, split-grapheme, overflowing, empty and unpaired ranges must be harmless")
+        session["context_only"] = true
+        cell.configure(PickerItem(session)!, tree: tree, separatesGroup: false)
+        try check(hits(cell.primary).isEmpty && cell.alphaValue == 0.9 && cell.primary.textColor == Palette.secondary,
+                  "Unmatched parents must retain their dimmed appearance")
     }
 
     private static func cachedText() throws {
@@ -160,9 +236,9 @@ struct PickerCellTests {
             window.close()
         }
         let tree = PickerTreePosition(depth: 0, ancestorContinuations: [], hasNextSibling: false, hasChildren: false)
-        let item = PickerItem(["id": "test", "kind": "pane", "name": "build",
-                               "title": String(repeating: "東京 👩🏽‍💻 test ", count: 8),
-                               "path": String(repeating: "/長い/path", count: 9)])!
+        var row: [String: Any] = ["id": "test", "kind": "pane", "name": "build",
+                                  "title": String(repeating: "東京 👩🏽‍💻 test ", count: 8),
+                                  "path": String(repeating: "/長い/path", count: 9)]
         let cell = PickerCell(frame: frame)
         window.contentView!.addSubview(cell)
         func bitmap(_ width: CGFloat, reset: Bool = false) -> Data {
@@ -171,13 +247,24 @@ struct PickerCellTests {
                                tree: tree, separatesGroup: false)
             }
             cell.setFrameSize(NSSize(width: width, height: 38))
-            cell.configure(item, tree: tree, separatesGroup: false)
+            cell.configure(PickerItem(row)!, tree: tree, separatesGroup: false)
             cell.layoutSubtreeIfNeeded()
             let image = cell.bitmapImageRepForCachingDisplay(in: cell.bounds)!
             cell.cacheDisplay(in: cell.bounds, to: image)
             return image.representation(using: .png, properties: [:])!
         }
+        let plain = bitmap(900)
+        row["matches"] = ["name": [0, 2], "title": [0, 2], "path": [68, 4]]
+        let first = bitmap(900)
+        let cachedPath = cell.pathLine
+        row["matches"] = ["name": [2, 2], "title": [11, 4], "path": [68, 4]]
+        let movedTitle = bitmap(900)
+        try check(first != movedTitle && cachedPath != nil && cachedPath === cell.pathLine,
+                  "A change to title hits must preserve the shaped path")
+        row["matches"] = ["name": [2, 2], "title": [11, 4], "path": [64, 3]]
         let wide = bitmap(900)
+        try check(plain != first && movedTitle != wide && cachedPath !== cell.pathLine && bitmap(900, reset: true) == wide,
+                  "Moving only path highlights must invalidate the cached path")
         try check(bitmap(510) == bitmap(510, reset: true) && bitmap(900) == wide,
                   "Resizing changed the cached Unicode title or path compared to a fresh layout")
         Palette.apply(background: .white, foreground: .black, accent: .blue)
@@ -202,22 +289,27 @@ struct PickerCellTests {
                       "Host selector must round trip \(label)")
         }
         let view = PickerView(frame: NSRect(x: 0, y: 0, width: 1080, height: 760))
-        view.updateHosts(["Build Mac", "lab"])
+        view.hosts = ["Build Mac", "lab"]
         view.search.stringValue = "h:\"build mac\" cargo"
-        view.syncHostFilter()
         view.layoutSubtreeIfNeeded()
-        try check(view.hostButtons.filter(\.chosen).map(\.title) == ["Build Mac"] && view.scopes[0].inSidebar,
-                  "Wide screens should show the matching host and scope")
-        let first = view.hostButtons[0]
-        view.updateHosts(["Build Mac", "lab"])
-        try check(view.hostButtons[0] === first, "Keystrokes should reuse existing host controls")
-        view.updateHosts(["lab"])
-        try check(!view.hostButtons.contains(where: \.chosen) && view.search.stringValue == "h:\"build mac\" cargo",
+        let menu = view.filterMenu(target: view, action: #selector(NSResponder.cancelOperation(_:)), allowProjects: true)
+        let hosts = menu.item(withTitle: "Host")?.submenu
+        try check(hosts?.item(withTitle: "Build Mac")?.state == .on && menu.item(withTitle: "Tabs")?.keyEquivalent == "3",
+                  "The on-demand menu must show the current host and scope keys")
+        try check(view.scroll.frame.width == 1080 && view.scroll.frame.height > 620,
+                  "Search must use all space below the header without a sidebar")
+        view.hosts = ["lab"]
+        let updated = view.filterMenu(target: view, action: #selector(NSResponder.cancelOperation(_:)), allowProjects: false)
+        try check(updated.item(withTitle: "Host")?.submenu?.items.allSatisfy { $0.state == .off } == true
+                  && updated.item(withTitle: "Projects") == nil && view.search.stringValue == "h:\"build mac\" cargo",
                   "A removed host must not silently broaden the active filter")
         view.setFrameSize(NSSize(width: 720, height: 620))
         view.layoutSubtreeIfNeeded()
-        try check(!view.scopes[0].inSidebar && view.hostButtons.allSatisfy(\.isHidden) && view.scroll.frame.width == 720,
-                  "Compact navigation should return the full width to results")
+        try check(view.scroll.frame.width == 720 && view.scroll.frame.height > 480,
+                  "Compact navigation should retain the full width and height")
+        view.setDirectoryVisible(true)
+        let projects = view.filterMenu(target: view, action: #selector(NSResponder.cancelOperation(_:)), allowProjects: true)
+        try check(projects.item(withTitle: "Host") == nil, "Host filters must stay out of project search")
     }
 
     private static func countTransitions() throws {
@@ -259,11 +351,11 @@ struct PickerCellTests {
         try check(["r:", "l:", "h:NAME", "Tab"].allSatisfy { view.search.toolTip?.contains($0) == true }
                   && view.search.toolTip == view.search.accessibilityHelp(), "Host filters need discoverable help outside Projects")
         view.setSelectionHint(kind: "session")
-        let hints = view.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue.contains("Navigate") }
+        let hints = view.subviews.compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "selectionHint" }
         try check(window.makeFirstResponder(view.table) && hints?.stringValue.contains("Tree") == true,
                   "Focusing the general results table should reveal horizontal tree navigation")
-        try check(window.makeFirstResponder(view.search) && hints?.stringValue.contains("Navigate") == true,
-                  "Returning to search should restore the search navigation hint")
+        try check(window.makeFirstResponder(view.search) && hints?.stringValue.isEmpty == true,
+                  "Returning to search should hide tree navigation")
         view.setSelectionHint(kind: "directory")
         try check(hints?.stringValue.contains("↩ Open project") == true, "All-scope project must describe Enter")
         view.layoutSubtreeIfNeeded()
@@ -275,7 +367,7 @@ struct PickerCellTests {
         view.setSelectionHint(kind: nil)
         try check(hints?.stringValue.isEmpty == true, "No action should be advertised without a selection")
         view.setSelectionHint(kind: "window")
-        try check(hints?.stringValue.contains("↩ Switch") == true, "Normal selection must restore the switch hint")
+        try check(hints?.stringValue.isEmpty == true, "Normal selection should have a quiet footer")
         view.layoutSubtreeIfNeeded()
         for (generation, count) in [100, 7, 70, 0, 12, 12, 1].enumerated() {
             let previousCount = rows.items.count
@@ -307,6 +399,18 @@ struct PickerCellTests {
                           "Hit-tested row target differs from the displayed target")
             }
             if generation == 0 {
+                let screen = NSRect(x: 0, y: 0, width: 1512, height: 919)
+                for directory in [false, true] {
+                    view.setDirectoryVisible(directory)
+                    window.setContentSize(PickerGeometry.panelFrame(in: screen, directory: directory).size)
+                    view.layoutSubtreeIfNeeded()
+                    let viewport = view.table.visibleRect
+                    try check(viewport.width == 1020 && viewport.minY == 0
+                              && viewport.maxY == view.table.rect(ofRow: 16).maxY,
+                              "Expected 17 whole rows in \(viewport), projects: \(directory)")
+                }
+                window.setContentSize(frame.size)
+                view.layoutSubtreeIfNeeded()
                 view.rowShortcuts = [0: 1, 1: 2, 8: 9]
                 let first = rows.cells[0]!, second = rows.cells[1]!
                 try check(first.rowShortcut == "⌃1" && second.rowShortcut == "⌃2" && rows.cells[8]?.rowShortcut == "⌃9",

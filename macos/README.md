@@ -1,8 +1,8 @@
 # Native macOS picker
 
-This optional AppKit app searches and switches Rex sessions, windows, and panes, and supports the core Rex editing actions below. It remains an experimental port. Its integration makes the native picker and dashboard the primary entry points while the terminal picker stays available separately. It refreshes when opened, after mutations, and with **Cmd+R**.
+This AppKit companion lets you jump between Rex tabs, sessions and panes with a fuzzy search. It follows Rex’s theme and refreshes on open, after edits and with **Cmd+R**. The dashboard, setup checks and scheduled sends share the same native panel.
 
-Requires macOS 13+, the Xcode Command Line Tools, Rust 1.80+, Python 3, and a running local Rex app/server. The companion runs on the Mac and can switch to sessions, tabs, and panes on configured remote Rex servers. The existing Rust core still supports Rust 1.74 when built without the optional `macos-picker` feature.
+Requires macOS 13+, the Xcode Command Line Tools, Rust 1.80+, Python 3, and a local Rex app and server for switching. Health and Jobs can open while Rex is offline. The companion runs on the Mac and can switch to sessions, tabs, and panes on configured remote Rex servers. The existing Rust core still supports Rust 1.74 when built without the optional `macos-picker` feature.
 
 ```sh
 ./macos/build.sh
@@ -20,7 +20,7 @@ The build creates `macos/build/Interdimux Picker.app`, containing the AppKit exe
 
 IDs are full Rex IDs, passed as arguments and URL-encoded. A standalone launch can omit the originating pane. The script reads `REX_CLIENT`, `REX_SESSION`, `REX_WINDOW` and `REX_BLOCK` when available. With a pane ID alone, it looks up the current session and tab, including after a tab transfer. An unavailable inherited pane falls back to launching without that origin. An explicit `--block` must resolve within any session or tab you specify unless you supply all three IDs together. `INTERDIMUX_REX_BIN` can select the installed Rex CLI. `--print-url` validates the local app and prints the launch URL without opening a window.
 
-Load this after the existing Interdimux setup in Rex's `init.lua`, then reload the configuration. Keep the terminal integration for its remaining tools; bind its picker to `ctrl+b>w` if desired:
+Load the companion after the existing Interdimux setup in Rex's `init.lua`, then choose **Reload Configuration** in Rex. You can keep `ctrl+b>w` bound to the terminal navigator.
 
 ```lua
 dofile("/opt/tools/interdimux/integrations/rex_macos.lua").setup {
@@ -32,7 +32,11 @@ dofile("/opt/tools/interdimux/integrations/rex_macos.lua").setup {
 
 Adjust the checkout path and key if needed. This registers **Interdimux: Native macOS Picker** and **Interdimux: Native macOS Dashboard** in the command palette. The action validates the local app and hands the bundle a launch URL with the originating pane context, including the host for remote sessions. It checks the bundle's required files without starting Python or walking the source tree on every hotkey. A running picker receives the URL directly: the action starts the bundled `imux macos-poke`, which writes it to the picker's private socket and exits. When no picker answers within 500 ms (not running, quit or crashed), the sender runs `open -g -a` itself, so Launch Services remains the cold-start path. The socket lives in `~/Library/Application Support/interdimux/run`, a directory private to the user, with one file per built bundle. The picker accepts only the user's own processes and checks each line exactly like the URL event. A press that arrives both ways (a stopped picker resumed after the fallback) opens once. A bundle built before this feature lacks the `Contents/Resources/socket-trigger` marker, and the action keeps starting `open` for it. Add `direct_trigger = false` to the `setup` table and reload the configuration to keep the `open` path with any build. When Rex loads the configuration (including **Reload Configuration**, `rex config reload` and `rex config check`), the integration also prewarms the picker: it runs `open -g -a` with `interdimux-picker://prewarm` and `--prewarm`, which starts the picker hidden without taking focus. The picker builds its views and runs one local collection for the sole local Rex app, with no remote discovery, SSH or Automation, so the first press shows cached rows. A running picker ignores it, so a reload changes nothing; a picker you quit is started again. If no single local Rex app is connected yet, the prewarm fails silently and the first press collects as before. A press during the prewarm collection restarts the helper rather than waiting for it. Only a bundle with the `Contents/Resources/prewarm` marker is prewarmed, so an older build is never shown at load. Add `prewarm = false` to the `setup` table to turn it off. After source edits, run `build.sh`, which restarts the picker; `./macos/open.sh --check-build` provides the full development staleness check. The native defaults replace prefix+f and prefix+g; prefix+w is not modified. An explicit prefix+u alias can remain bound to `interdimux_macos`.
 
-Type to search. On wide panels, choose a scope under **Browse** and a machine under **Hosts**. Narrow panels put scopes and the host menu below search. Selecting a host replaces only the host prefix, preserving the rest of the query. The footer follows the selected host, session, tab and pane. The refresh button beside the search field runs **Cmd+R**.
+When both integrations use the same checkout, the companion also handles interactive Rex palette commands for management, agents, projects, Schedule, Jobs and Health on the local Mac. The explicit terminal navigator, CLI callers, non-Mac clients and older bundles keep the terminal path. Loading just the Mac integration registers its own Schedule, Jobs and Health commands.
+
+Type part of a tab name in **Search Rex** and press **Return**. The search field stays in place as the list shrinks. Open **Filters** with **Cmd+/** to choose a scope, search field or host. Choosing a host replaces only the host prefix, preserving the rest of the query. The footer follows the selected host, session, tab and pane. Press **Cmd+R** to refresh.
+
+**See the match.** Type `pblsh` to see which letters matched in **P**u**bl**i**sh**. The picker uses a heavier weight and the theme accent on matching letters. In **Paths**, look for the match in the path or the project name at the start of the row. A result can stay unmarked when only a hidden command or parent name matched. Clearing the search removes the emphasis immediately.
 
 Use **Cmd+1–6** to change scope, **↑/↓** or **Ctrl+P/N** to select, **Enter** to switch, and **Escape** to dismiss. Navigation wraps and skips contextual parents.
 
@@ -49,7 +53,7 @@ defaults write dev.interdimux.picker ControlKAlwaysMoves -bool YES
 
 Set either value to `NO` to restore its default.
 
-**Cmd+F** focuses and selects the search query. **Cmd+Q** hides the picker, like **Cmd+W**, so it stays warm; **Quit Interdimux Picker** at the end of the Actions menu (**Cmd+K**) ends it. The panel grows to 1080 × 760 points within the current screen’s usable area.
+**Cmd+F** focuses and selects the search query. **Cmd+Q** hides the picker, like **Cmd+W**, so it stays warm; **Quit Interdimux Picker** at the end of the Actions menu (**Cmd+K**) ends it. Search uses up to 1020 × 771 points for three to seventeen rows. Preview expands the panel to at most 1352 × 811 points.
 
 Reopening from a known session on the same Rex client immediately shows the cached list. The refresh keeps surviving siblings in place and updates their metadata. With an empty search, the picker selects the previously visited session. The running helper remembers the sessions each client opens the picker from and the sessions it switches to successfully. Sidebar visits between those observations are invisible to the helper. If it is still locating the previous remote session, local rows appear immediately and the picker scrolls the remote selection into view when it arrives. Moving the selection yourself preserves your choice across updates. An early Enter waits for confirmation and cancels if the previous remote session is unavailable. Typing, changing scope, dismissing, or losing focus also cancels a queued Enter. A different client or unknown origin waits for fresh results. **Cmd+R** explicitly reloads the catalog.
 
@@ -90,15 +94,21 @@ The results form an expanded **session → tab → pane** tree, with compact row
 
 Press **Tab** from search to focus the result list. **←** selects the nearest selectable parent and **→** the first selectable child, following the visible tree through dim context rows. Roots and leaves stay selected when there is no target in that direction. While typing in search, **←/→** move the text cursor. **Cmd+F** returns to search. In a narrow list, target names take priority over the path column. The full path is available in the row’s tooltip and accessibility label.
 
-**Prefix+G** opens the native dashboard. Use `./macos/open.sh --dashboard` to open it directly. The header shows workspace counts. Click the waiting-agent count to see which agents need input or approval. Navigate and Manage sit side by side above the Rex terminal tools, and stack on narrow screens. The panel appears before collection finishes, and native tool choices reuse the resident helper. Click a command or press its letter to run it. Use **↑/↓**, **Ctrl+K/J** or **Ctrl+P/N** to move through the commands, **←/→** to move across columns, and **Enter** to run the selection. **Escape** returns to Rex. **Cmd+R** refreshes the counts.
+**Prefix+G** opens the native dashboard. You can also run `./macos/open.sh --dashboard`. Commands work while counts load. Press a letter, or move with **↑/↓**, **Tab/Shift+Tab**, **Ctrl+K/J** or **Ctrl+P/N** and press **Return**. Use **←/→** to jump between groups. **Escape** returns to Rex. **Cmd+R** refreshes the counts.
 
 | Group | Tools and keys |
 | --- | --- |
 | Navigate | **S** Switch · **E** Agents · **J** Next agent · **N** New session |
-| Manage | **R** Rename · **I** Close · **W** Swap · **Z** Zoom · **T** Send |
-| Rex terminal | **A** Schedule · **O** Jobs · **H** Health |
+| Manage | **R** Rename · **I** Close · **W** Swap · **Z** Zoom · **T** Send now |
+| Tools | **A** Schedule · **O** Jobs · **H** Health |
 
-Management choices open a native target picker filtered to the relevant capabilities. Enter performs the chosen operation, with the normal confirmation for Close. Escape or the back button beside search returns to the dashboard. Accepting a switch or project returns to Rex. Schedule, Jobs and Health open their full interfaces in the originating Rex pane. The dashboard validates that pane before launch. When the origin is remote or the pane is unavailable, these commands appear dimmed and keyboard navigation skips them. Dashboard counts cover the full cached workspace, including underlying panes on combined tab rows.
+Management commands open a native picker of eligible targets. Close requires confirmation. Escape or the back button returns to the dashboard. Opening a tool directly skips the dashboard.
+
+- **Schedule** (`./macos/open.sh --schedule`) starts with a local terminal picker. Enter text or a key, press **Return** to choose a time and **Return** again to schedule. **Cmd+Return** submits from either field. The helper verifies the target pane before scheduling. Escape from the draft returns to the same selection. The receipt offers Undo while the job is pending.
+- **Jobs** (`./macos/open.sh --jobs`) searches local job history. Press **Return** to inspect a delivery log. **Cmd+Delete** or **Ctrl+X** asks to cancel a pending job. **Return** keeps the job by default. **Tab**, then **Return** confirms cancellation.
+- **Health** (`./macos/open.sh --health`) checks the local server, Mac app, workspace, settings, temporary files, diagnostics and optional terminal picker. Filter by typing and press **Return** for details.
+
+Health and Jobs run independently of workspace discovery. Both can open from the command line without a connected Rex client. **Cmd+R** refreshes a report or job list. **Escape** steps back. If a scheduled send loses its confirmation, check Jobs before submitting again.
 
 **Actions / Cmd+K** shows the operations available for the selected target. Right-click or Control-click a result to open the same menu for that row:
 
@@ -132,9 +142,9 @@ The search-field menu restricts fuzzy matching to **All fields**, **Names**, **P
 
 **Attention** counts only verified agents waiting for `approve` or `input`, including questions and required user interaction. Completed, idle, working and error-only states are excluded. Combined tab rows count their agent once. Status and capability metadata are computed when collecting the snapshot; typing does not poll Rex, inspect processes, scan directories or capture terminal output.
 
-Remaining port work includes raw filtering parity, native scheduling/jobs/health screens, and automatic live snapshot updates. Those remain available in the terminal picker.
+The terminal picker also supports raw filtering and automatic live snapshot updates.
 
-The transport is `interdimux-picker://open?client_id=…&session_id=…&window_id=…&block_id=…`. For the open trace, the Rex action appends `origin`, `press` and `lua_ms` after those keys; older pickers ignore them, and values in the wrong format are dropped without refusing the trigger. Triggers over 16 KiB are ignored. The app communicates with its bundled helper using JSON over standard input/output. Nucleo searches full metadata on the Mac. Local and remote matches can run concurrently with up to four local and two remote workers. Refreshes reuse unchanged search columns and replace the target IDs, hierarchy, host routes and status. At most 100 rows fit in the results, including parent context. The count beside search excludes contextual parents and indicates when matches are omitted. Keep typing to narrow the results. Nucleo's syntax and ranking are not a promise of complete fzf compatibility, including fzf's OR expressions.
+The transport is `interdimux-picker://open?client_id=…&session_id=…&window_id=…&block_id=…`. For the open trace, the Rex action appends `origin`, `press` and `lua_ms` after those keys; older pickers ignore them, and values in the wrong format are dropped without refusing the trigger. Triggers over 16 KiB are ignored. The app communicates with its bundled helper using JSON over standard input/output. Nucleo searches full metadata on the Mac. Local and remote matches can run concurrently with up to four local and two remote workers. Refreshes reuse unchanged search columns and replace the target IDs, hierarchy, host routes and status. At most 100 rows fit in the results, including parent context. The footer count excludes contextual parents and indicates when matches are omitted. Keep typing to narrow the results. Nucleo's syntax and ranking are not a promise of complete fzf compatibility, including fzf's OR expressions.
 
 ## Validation and performance
 
@@ -155,11 +165,13 @@ python3 macos/test_opening.py
 python3 macos/test_rex_theme.py
 python3 macos/test_theme.py --output /tmp/interdimux-theme-renders
 python3 macos/test_dashboard.py
+python3 macos/test_dashboard_tools.py
 python3 macos/test_picker_cell.py
 python3 macos/test_benchmark_remote_switch.py
 python3 macos/test_trace.py
 python3 macos/test_trigger.py
 python3 macos/render_fixture.py --output /tmp/interdimux-native-render
+python3 macos/render_fixture.py --helper 'macos/build/Interdimux Picker.app/Contents/Helpers/imux' --output /tmp/interdimux-native-render
 lua tests/rex_macos.lua
 python3 macos/benchmark.py --ui --output /tmp/interdimux-macos-benchmark
 ```
@@ -211,6 +223,7 @@ Use the same native views to measure dashboard keyboard selection, count updates
 python3 macos/benchmark_render.py --mode dashboard --runs 6
 python3 macos/benchmark_render.py --mode dashboard --compact --runs 6
 python3 macos/benchmark_render.py --mode preview --runs 6
+python3 macos/benchmark_render.py --mode note --matches --runs 3
 ```
 
 The November 18 comparison used `ee8e63c` as the baseline on an Intel Mac running macOS 26.7.3. After six paired runs during development, three alternating pairs checked the final source with 324 measured queries per build against the same 5,000-item fixture and Rust helper. Native result preparation and layout took **3.13 → 2.86 ms median** and **9.70 → 9.04 ms p95**. Including the helper round trip, queries took **10.26 → 10.08 ms median** and **12.50 → 12.24 ms p95** through native display submission. Picker bitmap drawing took **9.45 → 8.27 ms median** at 1080 × 760. Dashboard drawing took **23.79 → 12.65 ms median** at 940 × 680. A separate 24-pair check measured the first picker frame at **12.51 → 11.71 ms median** and fresh results at **112.34 → 113.62 ms median**. These are offscreen AppKit measurements. Physical input, Launch Services and display presentation are outside the timing interval.

@@ -75,7 +75,12 @@ struct PickerTriggerTelemetry: Equatable {
 
 struct PickerTrigger: Equatable {
     /// `prewarm` (M-809) opens nothing: it warms a picker that has never opened.
-    enum Host: String { case open, dashboard, prewarm }
+    enum Host: String {
+        case open, dashboard, prewarm
+        // Entry points show UI only. Never accept an operation, target, key or
+        // command to execute from a URL.
+        case health, jobs, schedule, attention, rename, close, swap, zoom, send, projects
+    }
     /// The open trace's `transport` values for the two triggers with a caller.
     enum Transport: String {
         case appleEvent = "apple_event"

@@ -67,7 +67,7 @@ pub(super) fn decode_preview_target(request: &Value) -> Result<Target, String> {
     Ok(target)
 }
 
-fn pane_target(selected: &ActionSelection) -> Result<&Target, String> {
+pub(super) fn pane_target(selected: &ActionSelection) -> Result<&Target, String> {
     kind(&selected.target)?;
     let Some(pane) = &selected.pane_target else {
         return Ok(&selected.target);
@@ -110,13 +110,18 @@ pub(super) fn available(selected: &ActionSelection) -> Vec<&'static str> {
     if target_kind != Kind::Session {
         operations.push("swap");
     }
-    if pane_target(selected).is_ok() {
+    if let Ok(pane) = pane_target(selected) {
         operations.extend(["zoom", "split-right", "split-down", "send", "preview"]);
+        // Timed sends must pin the exact local pane the user chose. Never
+        // infer a recipient from the focus of a session or a split tab.
+        if matches!(pane, Target::Rex { block_id: Some(_), .. }) {
+            operations.push("schedule");
+        }
     }
     operations
 }
 
-fn value(request: &Value, label: &str, allow_empty: bool) -> Result<String, String> {
+pub(super) fn value(request: &Value, label: &str, allow_empty: bool) -> Result<String, String> {
     let value = request["value"]
         .as_str()
         .ok_or_else(|| format!("Enter {label}"))?;

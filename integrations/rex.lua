@@ -35,6 +35,11 @@ function M.setup(options)
   assert(type(width) == "number" and width > 0 and width <= 1, "interdimux width must be a fraction from 0 to 1")
   assert(type(height) == "number" and height > 0 and height <= 1, "interdimux height must be a fraction from 0 to 1")
   local jobs = {}
+  -- The Mac companion is loaded after this integration. Let it handle
+  -- interactive palette entries without registering duplicate Rex actions.
+  -- Keep the explicit terminal navigator and non-Mac clients independent.
+  local companion = { root = root }
+  package.loaded["interdimux.rex.companion"] = companion
 
   local function app_context(ctx, arguments)
     -- A configuration action sees its caller's connection. In `rex -C APP
@@ -183,7 +188,11 @@ function M.setup(options)
       description = "Interdimux's shared " .. mode .. " picker",
       keywords = "interdimux imux mux " .. mode,
       args = { client_id = "string?" },
-      run = function(ctx, arguments) launch(app_context(ctx, arguments), mode) end,
+      run = function(ctx, arguments)
+        if mode ~= "switch" and companion.open and (ctx.origin == "key" or ctx.origin == "palette")
+            and companion.open(ctx, arguments, mode) then return end
+        launch(app_context(ctx, arguments), mode)
+      end,
     }
   end
   register("interdimux", "Switch Session, Window or Pane", "switch")

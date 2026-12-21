@@ -426,6 +426,36 @@ impl Store {
             }
         }
     }
+    // Refresh a dead worker under its own lock on both list and detail
+    // reads. Refreshing one detail need not rescan the entire job history.
+    fn current(&self, id: &str) -> Result<Value, String> {
+        let mut record = self.read(id)?;
+        let pid = record["worker_pid"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        if matches!(record["status"].as_str(), Some("scheduled" | "running"))
+            && pid > 0
+            && !worker_alive(&record, pid)
+        {
+            if let Ok(_lock) = Lock::get(&self.directory(id)?) {
+                if let Ok(mut current) = self.read(id) {
+                    if current["status"] == record["status"]
+                        && current["worker_pid"] == record["worker_pid"]
+                        && current["worker_birth"] == record["worker_birth"]
+                        && !worker_alive(&current, pid)
+                    {
+                        current["status"] = json!("interrupted");
+                        current["error"] = json!("The scheduler worker stopped; inspect the pane before scheduling again");
+                        current["finished"] = json!(now());
+                        let _ = self.save(&current);
+                    }
+                    record = current;
+                }
+            }
+        }
+        Ok(record)
+    }
     fn list(&self) -> Result<Vec<Value>, String> {
         let entries = match fs::read_dir(self.jobs()) {
             Ok(entries) => entries,
@@ -440,37 +470,13 @@ impl Store {
             if !valid_id(&id) || !entry.file_type().map_or(false, |kind| kind.is_dir()) {
                 continue;
             }
-            let mut record = match self.read(&id) {
+            let record = match self.current(&id) {
                 Ok(record) => record,
                 Err(error) => {
                     records.push(json!({"id":id,"status":"invalid","error":error}));
                     continue;
                 }
             };
-            let pid = record["worker_pid"]
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .unwrap_or(0);
-            if matches!(record["status"].as_str(), Some("scheduled" | "running"))
-                && pid > 0
-                && !worker_alive(&record, pid)
-            {
-                if let Ok(_lock) = Lock::get(&self.directory(&id)?) {
-                    if let Ok(mut current) = self.read(&id) {
-                        if current["status"] == record["status"]
-                            && current["worker_pid"] == record["worker_pid"]
-                            && current["worker_birth"] == record["worker_birth"]
-                            && !worker_alive(&current, pid)
-                        {
-                            current["status"] = json!("interrupted");
-                            current["error"] = json!("The scheduler worker stopped; inspect the pane before scheduling again");
-                            current["finished"] = json!(now());
-                            let _ = self.save(&current);
-                        }
-                        record = current;
-                    }
-                }
-            }
             records.push(record);
         }
         records.sort_by(|a, b| {
@@ -632,13 +638,17 @@ pub(crate) fn cancel(id: &str) -> Result<Value, String> {
     }
     .cancel(id)
 }
-pub(crate) fn output(id: &str) -> Result<String, String> {
+pub(crate) fn detail(id: &str) -> Result<(Value, String), String> {
     let store = Store {
         root: state_root()?,
     };
-    let record = store.read(id)?;
+    let record = store.current(id)?;
     let path = store.directory(id)?.join("output.log");
-    let mut file = File::open(&path).map_err(|e| e.to_string())?;
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((record, String::new())),
+        Err(error) => return Err(error.to_string()),
+    };
     let size = file.metadata().map_err(|e| e.to_string())?.len();
     file.seek(SeekFrom::Start(size.saturating_sub(65_536)))
         .map_err(|e| e.to_string())?;
@@ -646,12 +656,17 @@ pub(crate) fn output(id: &str) -> Result<String, String> {
     file.take(65_536)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
+    Ok((record, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+pub(crate) fn output(id: &str) -> Result<String, String> {
+    let (record, log) = detail(id)?;
     Ok(format!(
         "{} → {}\n{}\n{}",
         record["when"].as_str().unwrap_or(""),
         record["label"].as_str().unwrap_or(""),
         record["command"].as_str().unwrap_or(""),
-        String::from_utf8_lossy(&bytes)
+        log
     ))
 }
 

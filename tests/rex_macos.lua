@@ -183,6 +183,47 @@ end
 check_action("interdimux_macos", "open")
 check_action("interdimux_macos_dashboard", "dashboard")
 local integration = dofile(root .. "/integrations/rex_macos.lua")
+-- Standalone tools must work without a focused pane, including when there
+-- is no session to inspect. Scheduling still requires a workspace.
+for _, tool in ipairs({ "health", "jobs" }) do
+  local before = block_calls
+  actions["interdimux_macos_" .. tool].run { client_id = "app", origin = "palette" }
+  assert(block_calls == before and strip_telemetry(trigger_url(started)) ==
+    "interdimux-picker://" .. tool .. "?client_id=app")
+end
+assert(not pcall(actions.interdimux_macos_schedule.run, { client_id = "app", origin = "key" }))
+missing_file, started = app .. "/Contents/Resources/native-tools", nil
+local built, message = pcall(actions.interdimux_macos_health.run, { client_id = "app", origin = "palette" })
+assert(not built and tostring(message):find("Rebuild the picker", 1, true) and not started)
+missing_file = nil
+
+-- Use the same registration order as the documented two-module setup.
+-- Reuse the existing actions so Rex shows only one entry per command.
+do
+  local options = { root = root, rex_binary = "/path/to/rex", prewarm = false, key = "ctrl+b>w" }
+  dofile(root .. "/integrations/rex.lua").setup(options)
+  local health = actions.interdimux_health
+  integration.setup { root = root, rex_binary = "/path/to/rex", prewarm = false }
+  assert(actions.interdimux_health == health and bindings["ctrl+b>w"] == "interdimux")
+  expected_session = "session"
+  blocks[2].window_id, blocks[2].block_id = "exact-window", "origin-pane"
+  local origin = { client_id = "app", origin = "palette", session_id = "session", block_id = "origin-pane" }
+  for name, host in pairs({ dashboard = "dashboard", agents = "attention", rename = "rename",
+      kill = "close", swap = "swap", zoom = "zoom", send = "send", dirs = "projects",
+      schedule = "schedule", jobs = "jobs", health = "health" }) do
+    started = nil
+    actions["interdimux_" .. name].run(origin)
+    assert(started and trigger_url(started):find("picker://" .. host .. "?", 1, true),
+      name .. " must launch the native " .. host .. " surface")
+  end
+  local bridge = package.loaded["interdimux.rex.companion"]
+  started = nil
+  assert(not bridge.open(origin, nil, "switch"))
+  assert(not bridge.open({ client_id = "ios", origin = "key" }, nil, "doctor"))
+  missing_file = app .. "/Contents/Resources/native-tools"
+  assert(not bridge.open(origin, nil, "jobs") and not started)
+  missing_file = nil
+end
 local config = { root = root, rex_binary = "/path/to/rex" }
 integration.setup(config)
 local remote_key = { origin = "key", client_id = "app", server = "build", session_id = "session:remote" }

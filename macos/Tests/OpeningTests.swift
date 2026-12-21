@@ -569,13 +569,13 @@ struct OpeningTests {
 
         picker.open(context: originA)
         picker.accept()
-        picker.changeScope(picker.content.scopes[1])
+        picker.changeScope(1)
         deliver(previous: "session:c", current: "session:a")
         deliver(previous: "session:c", current: "session:a", scope: "session")
         try check(activatedTargets().count == 2 && picker.activation == nil,
                   "Changing scope did not cancel the queued opening Enter")
 
-        picker.changeScope(picker.content.scopes[0])
+        picker.changeScope(0)
         deliver(previous: "session:c", current: "session:a")
 
         picker.open(context: originA)
@@ -636,7 +636,7 @@ struct OpeningTests {
         deliver(previous: "session:b", current: "session:a")
         picker.content.search.stringValue = "existing query"
         picker.scope = "window"
-        picker.content.searchField.selectItem(at: 1)
+        picker.content.fieldIndex = 1
         picker.content.table.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
         picker.content.setPreviewVisible(true)
         picker.content.showPreview(title: "Retained preview", detail: "Fixture", text: "Preview remains intact")
@@ -679,7 +679,7 @@ struct OpeningTests {
                       "\(theme.name): retained search/preview colors did not update")
             try check(picker.content === content && picker.items.map(\.id) == identities
                       && content.search.stringValue == "existing query" && picker.scope == "window"
-                      && content.searchField.indexOfSelectedItem == 1 && content.table.selectedRow == 1
+                      && content.fieldIndex == 1 && content.table.selectedRow == 1
                       && content.previewVisible && previewText.string == "Preview remains intact"
                       && dashboard.selectedActionID == dashboardSelection,
                       "\(theme.name): theme switching changed picker navigation or preview state")
@@ -1810,7 +1810,7 @@ struct OpeningTests {
         let directory = makePicker("directory")
         defer { directory.panel.close() }
         press(directory, "origin=key&press=1-1")
-        directory.changeScope(directory.content.scopes[5])
+        directory.changeScope(5)
         reply(directory)
         (raw, parsed) = records(directory, 1)
         try check(parsed.count == 1 && parsed[0]["outcome"] as? String == "directory" && number(parsed[0], "round_trip_ms") != nil,
@@ -2004,23 +2004,92 @@ struct OpeningTests {
         defer { picker.panel.close() }
         picker.open(context: ["client_id": "client:home", "origin_server": "lab", "origin_session_id": "session:remote"], dashboard: true)
         let dashboard = picker.ensureDashboard()
-        try check(dashboard.choose(key: "h") && picker.deferredDashboardAction == .health,
-                  "A handoff selected before collection should wait for its origin")
-        func deliver(available: Bool) {
-            picker.receive(["id": picker.pending, "type": "results",
-                            "dashboard": ["terminal_tools_available": available], "rows": []])
-        }
-        deliver(available: false)
-        try check(picker.deferredDashboardAction == nil && picker.dashboardRequest == nil
+        try check(dashboard.choose(key: "h") && picker.toolView?.route == .health
+                  && picker.toolsBackend.requests.last?.fields["operation"] as? String == "health"
                   && !picker.backend.requests.contains { $0.type == "dashboard_action" },
-                  "A pending terminal handoff from a remote origin dispatched against the local Rex server")
-        picker.open(context: ["client_id": "client:home", "session_id": "session:local",
-                              "window_id": "window:local", "block_id": "block:local"], dashboard: true)
-        try check(dashboard.choose(key: "o") && picker.deferredDashboardAction == .jobs,
-                  "Reopening must reconsider the new origin's capabilities")
-        deliver(available: true)
-        try check(picker.backend.requests.last?.fields["operation"] as? String == "jobs",
-                  "A valid terminal handoff must run once the original pane is validated")
+                  "Health must open immediately, even while the remote-origin dashboard is loading")
+        let oldRequest = picker.toolRequest!
+        picker.receive(["id": picker.pending, "type": "results", "dashboard": ["sessions": 2], "rows": []])
+        try check(picker.panel.contentView === picker.toolView, "A late workspace reply replaced Health")
+        picker.toolView?.goBack()
+        try check(picker.panel.contentView === dashboard && picker.toolView == nil, "Escape should return to the dashboard")
+        try check(dashboard.choose(key: "o") && picker.toolView?.route == .jobs, "Jobs did not open")
+        picker.toolsBackend.onMessage?(["id": oldRequest, "type": "error", "message": "Obsolete health response"])
+        try check(picker.toolView?.isBusy == true, "A late reply reached a different tool")
+        picker.toolsBackend.onMessage?(["id": picker.toolRequest!, "operation": "jobs", "type": "action_done", "jobs": []])
+        try check(picker.toolView?.isBusy == false && !picker.command("a"), "Text editing must stay with the native tool")
+        picker.toolView?.goBack()
+        try check(dashboard.choose(key: "a") && picker.targetRoute == .schedule &&
+                  picker.backend.requests.last?.fields["action_filter"] as? String == "schedule",
+                  "Schedule should start by picking a local terminal")
+        let row: [String: Any] = ["kind": "window", "id": "window:one", "title": "Build", "combined": true,
+                                  "pane_id": "block:one", "actions": ["schedule"]]
+        picker.receive(["id": picker.pending, "type": "results", "action_filter": "schedule",
+                        "rows": [row], "preferred_id": "window:one"])
+        picker.accept()
+        try check(picker.toolView?.route == .schedule && picker.toolView?.isDraft == true
+                  && picker.dashboardRequest == nil, "Choosing the target must not enqueue anything")
+        picker.toolView?.goBack()
+        try check(!picker.dashboardVisible && picker.targetRoute == .schedule && picker.selectedItem?.id == "window:one",
+                  "Backing out of the draft must preserve the target")
+        picker.accept()
+        func submitDraft() throws {
+            func inputs(_ view: NSView) -> [NSTextField] {
+                if let field = view as? NSTextField, field.isEditable { return [field] }
+                return view.subviews.flatMap(inputs)
+            }
+            guard let form = picker.toolView else { throw TestFailure(description: "Missing form") }
+            let fields = inputs(form).filter { !$0.isHiddenOrHasHiddenAncestor }
+            try check(fields.count == 2, "Expected command and time fields")
+            fields[0].stringValue = "test"
+            fields[1].stringValue = "5m"
+            let enter = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                timestamp: 0, windowNumber: picker.panel.windowNumber, context: nil,
+                characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+            try check(picker.shortcut(enter) && form.isMutating, "Command-Return did not submit the form")
+        }
+        try submitDraft()
+        try check(picker.backend.requests.last?.type == "dashboard_action"
+                  && picker.backend.requests.last?.fields["pane_id"] as? String == "block:one",
+                  "Scheduling must target the original pane on the same connection")
+        picker.receive(["id": picker.dashboardRequest!, "type": "error", "message": "Terminal changed"])
+        try check(picker.toolView?.isDraft == true && picker.dashboardRequest == nil, "Validation lost the form")
+        picker.toolView?.goBack()
+        picker.dismiss()
+        try check(picker.panel.contentView === dashboard, "Escape from the target list must return to the dashboard")
+        let count = picker.backend.requests.count
+        for route in ["health", "jobs"] {
+            picker.handle(PickerTrigger.parse("interdimux-picker://" + route + "?client_id=client%3Aone", transport: .socket)!)
+            try check(picker.toolView?.route.rawValue == route && picker.backend.requests.count == count,
+                      "Direct tool must avoid a workspace collection")
+            picker.toolView?.goBack()
+            try check(!picker.projectSearchVisible && picker.toolView == nil, "Direct tool dismissal reopened the dashboard")
+        }
+        for route in ["attention", "projects", "rename", "close", "swap", "zoom", "send", "schedule"] {
+            picker.handle(PickerTrigger.parse("interdimux-picker://" + route + "?client_id=client%3Aone", transport: .socket)!)
+            try check(picker.panel.contentView === picker.content && picker.targetRoute?.rawValue == route
+                      && picker.backend.requests.last?.type == "open" && picker.content.dashboardButton.isHidden,
+                      "Direct \(route) must open a picker without submitting an action")
+            if route != "schedule" {
+                picker.dismiss()
+                try check(!picker.projectSearchVisible, "Escape should close direct \(route)")
+            }
+        }
+        picker.receive(["id": picker.pending, "type": "results", "rows": [row]])
+        picker.receive(["id": picker.pending, "type": "results", "action_filter": "schedule",
+                        "rows": [row], "preferred_id": "window:one"])
+        picker.accept()
+        try submitDraft()
+        var refocused = 0
+        picker.activateOrigin = { _ in refocused += 1 }
+        picker.panelIsKey = { false }
+        picker.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: picker.panel))
+        try check(picker.toolView?.isMutating == true, "Focus loss interrupted a pending schedule")
+        picker.receive(["id": picker.dashboardRequest!, "type": "action_done", "operation": "schedule",
+                        "job": ["id": "test", "status": "scheduled"]])
+        try check(!picker.projectSearchVisible && picker.toolView == nil && refocused == 0,
+                  "Completed schedule left a floating panel or stole focus")
+        print("Native tool handoffs passed")
     }
 
     private static func keyboardShortcuts() throws {
@@ -2069,11 +2138,13 @@ struct OpeningTests {
             view.search.stringValue = text
             picker.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: view.search))
         }
-        func results(_ query: String, kind: String = "window", id: Int? = nil, stale: Bool = false, matched: Int = 1) {
-            let rows: [[String: Any]] = [
+        func results(_ query: String, kind: String = "window", id: Int? = nil, stale: Bool = false, matched: Int = 1,
+                     highlight: [Int]? = nil) {
+            var rows: [[String: Any]] = [
                 ["id": "session:parent", "title": "Session", "kind": "session", "context_only": true, "host": "Build Mac"],
                 ["id": "chosen", "title": "Latest", "kind": kind, "parent_id": "session:parent", "stale": stale, "host": "Build Mac"]
             ]
+            if let highlight { rows[1]["matches"] = ["title": highlight] }
             picker.receive(["id": id ?? picker.pending, "type": "results", "query": query,
                             "scope": picker.scope, "rows": rows, "preferred_id": "chosen", "remote_hosts": ["Build Mac"],
                             "shown_matches": 1, "matched": matched])
@@ -2082,6 +2153,28 @@ struct OpeningTests {
             picker.backend.requests.compactMap { $0.type == "activate" ? $0.fields["target_id"] as? String : nil }
         }
         picker.open(context: context)
+        results("")
+        edit("lt")
+        results("lt", highlight: [0, 1, 2, 1])
+        let previous = picker.pending
+        func marks() -> [NSRange] { picker.items[1].matchRanges(for: "title", in: "Latest") }
+        try check(marks().count == 2 && picker.selectedItem?.id == "chosen",
+                  "A match-only change must update the old row and keep the preferred selection")
+        edit("late")
+        results("late", highlight: [0, 4])
+        results("lt", id: previous, highlight: [0, 1, 2, 1])
+        try check(marks() == [NSRange(location: 0, length: 4)], "A stale query replaced the current highlights")
+        picker.clearSearch()
+        // The highlight clears synchronously. Activation still has to wait
+        // for the pending query, even though the row stays selected.
+        try check(marks().isEmpty && view.table.selectedRow == 1 && picker.selectedItem == nil,
+                  "Clearing must remove emphasis before the helper responds")
+        results("")
+        edit("r: lt")
+        results("r: lt", highlight: [0, 1, 2, 1])
+        edit("r: ")
+        try check(marks().isEmpty, "A host-only query must remove earlier title matches")
+        edit("")
         results("")
         picker.open(context: context)
         try check(picker.openingFrameHadRows, "Expected cached opening")
@@ -2119,7 +2212,7 @@ struct OpeningTests {
             picker.targetRoute = nil
             switch reason {
             case "edit": edit("edited")
-            case "scope": picker.changeScope(view.scopes[2])
+            case "scope": picker.changeScope(2)
             case "field": picker.changeSearchField()
             case "navigation": picker.move(1)
             case "focus": picker.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: picker.panel))
@@ -2137,12 +2230,35 @@ struct OpeningTests {
         results("r: cargo", matched: 120)
         try check(view.status.stringValue == "Build Mac   ›   Session   ›   Latest" && view.count.stringValue == "1 of 120 matches",
                   "Truncating results lost the host, parent or result count")
-        view.hostButtons.last?.performClick(nil)
-        try check(view.search.stringValue == "h:\"Build Mac\" cargo" && view.hostButtons.last?.chosen == true,
-                  "Clicking a named host must replace the prefix while keeping the search")
-        view.hostButtons[0].performClick(nil)
+        var host = "Build Mac"
+        picker.popUpActions = { menu, _ in
+            if let item = menu.item(withTitle: "Host")?.submenu?.item(withTitle: host) {
+                picker.chooseFilter(item)
+            }
+        }
+        try check(picker.command("/") && view.search.stringValue == "h:\"Build Mac\" cargo",
+                  "Choosing a named host must replace the prefix while keeping the search")
+        host = "All hosts"
+        view.filters.performClick(nil)
         try check(view.search.stringValue == "cargo" && picker.backend.requests.last?.fields["query"] as? String == "cargo",
                   "All hosts should remove just the host selector")
+        picker.popUpActions = { menu, _ in
+            if let item = menu.item(withTitle: "Search in")?.submenu?.item(withTitle: "Paths") {
+                picker.chooseFilter(item)
+            }
+        }
+        try check(picker.command("/") && picker.searchField == "path" && picker.command("3")
+                  && picker.scope == "window" && view.scopeIndex == 2 && view.search.stringValue == "cargo",
+                  "The optional menu and Command-3 should preserve search text and field")
+        picker.panelIsKey = { false }
+        picker.acceptOpeningWhenReady = true
+        picker.pendingRemotePrevious = .activate
+        var cancelled = false
+        picker.popUpActions = { _, _ in
+            cancelled = !picker.acceptOpeningWhenReady && picker.pendingRemotePrevious == nil
+        }
+        try check(picker.command("/") && cancelled && !picker.projectSearchVisible,
+                  "Opening Filters must cancel queued switches, and clicking away must dismiss the picker")
         print("Rapid Return and host selectors passed")
     }
 
@@ -2329,7 +2445,7 @@ struct OpeningTests {
         arrow(123)
         try check(content.table.selectedRow == 1, "An outstanding query cannot navigate obsolete results")
         content.search.stringValue = ""
-        picker.changeScope(content.scopes[2])
+        picker.changeScope(2)
         picker.receive(["id": picker.pending, "type": "results", "scope": "window", "rows": [rows[1]]])
         try check(content.count.stringValue == "1 tab", "Tab scope must name its single match")
     }
@@ -3312,7 +3428,7 @@ struct OpeningTests {
         picker.receive(["id": picker.pending, "type": "results", "query": "tab", "rows": rows, "preferred_id": "remote-tab"])
         select(2)
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.12))
-        picker.changeScope(picker.content.scopes[2])
+        picker.changeScope(2)
         picker.receive(["id": picker.pending, "type": "results", "query": "tab", "scope": "window", "rows": rows,
                         "preferred_id": "remote-tab"])
         select(6)
@@ -3655,7 +3771,7 @@ struct OpeningTests {
         for (index, scope, target) in [(2, "window", hostTab), (3, "pane", hostPane)] {
             picker.open(context: local)
             results([a, b])
-            picker.changeScope(picker.content.scopes[index])
+            picker.changeScope(index)
             results([], scope: scope)
             try check(picker.content.emptyDetail.stringValue == picker.remoteEmptyHint,
                       "The \(scope) scope omitted its remote loading hint")
@@ -3774,7 +3890,7 @@ struct OpeningTests {
 
         beginMiss()
         let scopedWork = picker.projectSearchWork!
-        picker.changeScope(picker.content.scopes[1])
+        picker.changeScope(1)
         let scopedCount = picker.backend.requests.count
         scopedWork.perform()
         deliver(needed: true)
@@ -3783,7 +3899,7 @@ struct OpeningTests {
 
         beginMiss()
         let fieldWork = picker.projectSearchWork!
-        picker.content.searchField.selectItem(at: 3)
+        picker.content.fieldIndex = 3
         picker.changeSearchField()
         let fieldCount = picker.backend.requests.count
         fieldWork.perform()

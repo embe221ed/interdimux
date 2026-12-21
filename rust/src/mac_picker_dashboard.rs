@@ -1,38 +1,10 @@
 //! Native dashboard totals and its small, explicit backend action surface.
-use super::Candidate;
+use super::{actions, health, Candidate, Picker};
+use crate::jobs;
 use crate::model::{Snapshot, Target};
 use crate::rex::{self, RexContext};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-
-const TERMINAL_TOOL: &str = r#"
-local args = rex.args
-local allowed = { interdimux_schedule = true, interdimux_jobs = true, interdimux_health = true }
-if not allowed[args.action] then error('Unsupported dashboard tool', 0) end
--- Attaching returns the current view and is also required for client.action.
--- Never substitute the active tab or focused block for a stale saved origin.
-local attached, attach_error = rex.call('session.attach', { session_id = args.session_id })
-if not attached then error(attach_error, 0) end
-local found = false
-for _, window in ipairs(attached.view and attached.view.windows or {}) do
-  if window.window_id == args.window_id then
-    for _, layer in ipairs(window.layers or {}) do
-      for _, block in ipairs(layer.blocks or {}) do
-        if block.block_id == args.block_id then found = true end
-      end
-    end
-  end
-end
-if not found then error('The original Rex pane moved or closed; reopen the dashboard from a focused pane', 0) end
--- The custom action's caller is this short-lived CLI, so explicitly supply
--- the persistent app client to the existing integration's app_context guard.
-local result, action_error = rex.call('client.action', {
-  action = args.action, args = { client_id = args.client_id }, origin = 'api',
-  session_id = args.session_id, block_id = args.block_id,
-})
-if not result then error(action_error, 0) end
-return { started = true }
-"#;
 
 pub(super) fn counts(rows: &[Candidate], attention: usize) -> Value {
     let panes = rows
@@ -50,95 +22,150 @@ pub(super) fn counts(rows: &[Candidate], attention: usize) -> Value {
     })
 }
 
-pub(super) fn origin(context: &RexContext, snapshot: &Snapshot) -> Result<Target, String> {
-    let target = Target::Rex {
-        session_id: context.session_id.clone(),
-        window_id: Some(context.window_id.clone()),
-        block_id: Some(context.block_id.clone()),
-    };
-    if context.client_id.is_empty()
-        || context.session_id.is_empty()
-        || context.window_id.is_empty()
-        || context.block_id.is_empty()
-        || !snapshot
-            .sessions
-            .iter()
-            .any(|session| session.key == context.session_id)
-        || !snapshot.windows.iter().any(|window| {
-            window.key == context.window_id && window.session_key == context.session_id
-        })
-        || !snapshot.panes.iter().any(|pane| {
-            pane.target == target
-                && pane.key == context.block_id
-                && pane.window_key == context.window_id
-                && pane.session_key == context.session_id
-        })
-    {
-        return Err(
-            "Open the dashboard from a focused Rex pane to use Schedule, Jobs, or Health".into(),
-        );
-    }
-    Ok(target)
-}
-
-pub(super) fn run(
+fn next_agent(
     context: &RexContext,
     snapshot: &Snapshot,
-    operation: &str,
+    activate: impl FnOnce(&Target) -> Result<(), String>,
 ) -> Result<Value, String> {
-    run_with(context, snapshot, operation, &mut |operation, target| {
-        if operation == "activate" {
-            return rex::activate(context, target);
-        }
-        let Target::Rex {
-            session_id,
-            window_id: Some(window_id),
-            block_id: Some(block_id),
-        } = target
-        else {
-            return Err("The original Rex pane is unavailable".into());
-        };
-        rex::run_script(
-            context,
-            TERMINAL_TOOL,
-            None,
-            &json!({
-                "action":operation,"client_id":context.client_id,
-                "session_id":session_id,"window_id":window_id,"block_id":block_id,
-            }),
-        )?;
-        Ok(())
+    let states = crate::native_agents::states(crate::native_agents::DEFAULT_ATTENTION)?;
+    let agents = crate::native_agents::collect(snapshot, &states);
+    if let Some(agent) = crate::native_agents::next(&agents, &context.block_id) {
+        activate(&agent.target)?;
+        return Ok(
+            json!({"close_picker":true,"message":"Opened the next agent needing attention"}),
+        );
+    }
+    Ok(json!({"message":"No agent needs attention"}))
+}
+
+/// Only fields used for display cross the app boundary. Worker identity,
+/// connection details and the guarded delivery payload stay in the job store.
+fn job(record: &Value) -> Value {
+    json!({
+        "id":record["id"], "status":record["status"], "when":record["when"],
+        "label":record["label"], "command":record["command"], "error":record["error"],
+        "backend":record["descriptor"]["backend"], "created":record["created"],
+        "due":record["due"], "finished":record["finished"]
     })
 }
 
-fn run_with(
-    context: &RexContext,
-    snapshot: &Snapshot,
-    operation: &str,
-    dispatch: &mut impl FnMut(&str, &Target) -> Result<(), String>,
-) -> Result<Value, String> {
-    if operation == "next-agent" {
-        let states = crate::native_agents::states(crate::native_agents::DEFAULT_ATTENTION)?;
-        let agents = crate::native_agents::collect(snapshot, &states);
-        if let Some(agent) = crate::native_agents::next(&agents, &context.block_id) {
-            dispatch("activate", &agent.target)?;
-            return Ok(
-                json!({"close_picker":true,"refresh":false,"message":"Opened the next agent needing attention"}),
+fn job_list() -> Result<Value, String> {
+    let mut list = Vec::new();
+    let mut bytes = 0;
+    for record in jobs::list()? {
+        let row = job(&record);
+        bytes += row.to_string().len() + 1;
+        // Leave space for the envelope and optional cancelled job within
+        // AppKit's 8 MiB line limit. Never let a large history break the pipe.
+        if bytes > 7 * 1024 * 1024 {
+            return Err(
+                "The job history is too large to display. Review it with imux jobs list.".into(),
             );
         }
-        return Ok(
-            json!({"close_picker":false,"refresh":false,"message":"No agent needs attention"}),
+        list.push(row);
+    }
+    Ok(Value::Array(list))
+}
+
+fn job_id(request: &Value) -> Result<&str, String> {
+    request["job_id"]
+        .as_str()
+        .ok_or_else(|| "Choose a scheduled command.".into())
+}
+
+fn schedule(picker: &Picker, context: &RexContext, request: &Value) -> Result<Value, String> {
+    let selected = picker
+        .action_selection(request.get("target_id"))?
+        .ok_or("Choose a local terminal pane.")?;
+    let target = actions::pane_target(&selected)?;
+    let Target::Rex {
+        session_id,
+        block_id: Some(block_id),
+        ..
+    } = target
+    else {
+        return Err("Choose one terminal pane to schedule a command.".into());
+    };
+    // A window ID can survive a change of its sole pane while a form is open.
+    if request["pane_id"] != *block_id {
+        return Err("The selected pane changed. Choose the destination again.".into());
+    }
+    let command = actions::value(request, "a command or key", false)?;
+    let when = request["when"].as_str().ok_or("Enter a time or delay.")?;
+    jobs::resolve_time(when)?;
+    // The existing Rex operation verifies the pane still belongs to the
+    // selected session and tab, is a live terminal and isn't the picker.
+    let descriptor = rex::action(context, "schedule-target", Some(target), &json!({}))?;
+    if descriptor["backend"] != "rex"
+        || descriptor["target"]["session_id"] != *session_id
+        || descriptor["target"]["block_id"] != *block_id
+        || !descriptor["guard"]["instance_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        || picker
+            .local_host_id
+            .as_ref()
+            .is_some_and(|host| descriptor["guard"]["host_id"] != *host)
+    {
+        return Err(
+            "Rex could not verify the selected terminal. Refresh and choose it again.".into(),
         );
     }
-    let (action, title) = match operation {
-        "schedule" => ("interdimux_schedule", "Schedule"),
-        "jobs" => ("interdimux_jobs", "Jobs"),
-        "health" => ("interdimux_health", "Health"),
-        _ => return Err("Dashboard action must be next-agent, schedule, jobs, or health".into()),
+    let record = jobs::schedule(&descriptor, when, &command)?;
+    Ok(json!({"job":job(&record),"message":"Command scheduled"}))
+}
+
+pub(super) fn run(picker: &Picker, id: u64, request: &Value) -> Result<Value, String> {
+    let operation = request["operation"]
+        .as_str()
+        .ok_or("Choose a dashboard action")?;
+    let mut response = match operation {
+        "health" => {
+            let context = picker.context.as_ref().unwrap_or(&picker.defaults);
+            json!({"checks":health::checks(context, &request["context"]), "message":"Checks complete"})
+        }
+        "jobs" => json!({"jobs":job_list()?, "message":"Jobs updated"}),
+        "job-output" => {
+            let id = job_id(request)?;
+            let (record, output) = jobs::detail(id)?;
+            json!({"job_id":id, "job":job(&record), "output":output, "message":"Job updated"})
+        }
+        "cancel-job" => {
+            let id = job_id(request)?;
+            if request["confirmed"] != true {
+                return Err("Confirm cancellation before continuing.".into());
+            }
+            let record = jobs::cancel(id)?;
+            let mut answer =
+                json!({"job_id":id, "job":job(&record), "message":"Scheduled command cancelled"});
+            // A subsequent read failure cannot undo the committed cancellation.
+            if let Ok(jobs) = job_list() {
+                answer["jobs"] = jobs;
+            }
+            answer
+        }
+        "schedule" | "next-agent" => {
+            if !picker.opened {
+                return Err("Open the picker first".into());
+            }
+            let context = picker.context.as_ref().ok_or("Open the picker first")?;
+            if operation == "schedule" {
+                schedule(picker, context, request)?
+            } else {
+                let snapshot = picker.snapshot.as_ref().ok_or("Refresh the picker first")?;
+                next_agent(context, snapshot, |target| rex::activate(context, target))?
+            }
+        }
+        _ => return Err("Unknown dashboard action".into()),
     };
-    let target = origin(context, snapshot)?;
-    dispatch(action, &target)?;
-    Ok(json!({"close_picker":true,"refresh":false,"message":format!("Opened {title} in Rex")}))
+    response["id"] = json!(id);
+    response["type"] = json!("action_done");
+    response["operation"] = json!(operation);
+    response["refresh"] = json!(false);
+    if response["close_picker"] != true {
+        response["close_picker"] = json!(false);
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -236,91 +263,86 @@ mod tests {
     fn dashboard_next_agent_uses_shared_attention_order_and_exact_pane() {
         let (context, snapshot) = fixture();
         let mut seen = Vec::new();
-        let response = run_with(&context, &snapshot, "next-agent", &mut |op, target| {
-            seen.push((op.to_owned(), target.clone()));
+        let response = next_agent(&context, &snapshot, |target| {
+            seen.push(target.clone());
             Ok(())
         })
         .unwrap();
         assert_eq!(response["close_picker"], true);
-        assert_eq!(
-            seen,
-            vec![("activate".into(), snapshot.panes[1].target.clone())]
-        );
+        assert_eq!(seen, vec![snapshot.panes[1].target.clone()]);
         let mut context = context;
         context.block_id = "block:second".into();
-        run_with(&context, &snapshot, "next-agent", &mut |_, target| {
+        next_agent(&context, &snapshot, |target| {
             assert_eq!(target, &snapshot.panes[0].target);
             Ok(())
         })
         .unwrap();
-        let response = run_with(&context, &Snapshot::default(), "next-agent", &mut |_, _| {
+        let response = next_agent(&context, &Snapshot::default(), |_| {
             panic!("empty attention must never switch")
         })
         .unwrap();
-        assert_eq!(response["close_picker"], false);
-        assert_eq!(response["refresh"], false);
+        assert_eq!(response["message"], "No agent needs attention");
     }
 
     #[test]
-    fn dashboard_terminal_tools_are_allowlisted_and_require_exact_origin() {
-        let (context, mut snapshot) = fixture();
-        for (operation, expected) in [
-            ("schedule", "interdimux_schedule"),
-            ("jobs", "interdimux_jobs"),
-            ("health", "interdimux_health"),
-        ] {
-            let response = run_with(&context, &snapshot, operation, &mut |op, target| {
-                assert_eq!(op, expected);
-                assert_eq!(target, &snapshot.panes[0].target);
-                Ok(())
-            })
-            .unwrap();
-            assert_eq!(response["close_picker"], true);
-            assert_eq!(response["refresh"], false);
-        }
+    fn only_explicit_dashboard_operations_can_dispatch() {
+        let picker = Picker::new(None, super::super::empty_context());
         for operation in [
-            "interdimux_kill",
+            "interdimux_schedule",
+            "client.action",
+            "activate",
+            "send",
             "close",
-            "health; rm -rf /",
             "",
-            "client.config.reload",
         ] {
-            assert!(run_with(&context, &snapshot, operation, &mut |_, _| panic!(
-                "unknown operation dispatched"
-            ))
+            let error = run(&picker, 1, &json!({"operation":operation})).unwrap_err();
+            assert!(error.contains("Unknown"), "{error}");
+        }
+        for operation in ["schedule", "next-agent"] {
+            assert!(run(&picker, 1, &json!({"operation":operation}))
+                .unwrap_err()
+                .contains("Open"));
+        }
+        for operation in ["job-output", "cancel-job"] {
+            assert!(run(
+                &picker,
+                1,
+                &json!({"operation":operation,"job_id":"../bad","confirmed":true})
+            )
             .is_err());
         }
-        let mut unknown = context.clone();
-        unknown.block_id.clear();
-        assert!(run_with(&unknown, &snapshot, "jobs", &mut |_, _| panic!(
-            "unknown origin dispatched"
-        ))
-        .is_err());
-        snapshot.panes[0].window_key = "window:moved".into();
-        assert!(
-            run_with(&context, &snapshot, "schedule", &mut |_, _| panic!(
-                "moved origin dispatched"
-            ))
-            .is_err()
+        let (context, snapshot) = fixture();
+        assert_eq!(
+            next_agent(&context, &snapshot, |_| Err("disconnected".into())).unwrap_err(),
+            "disconnected"
         );
-        snapshot.panes.remove(0);
-        assert!(run_with(&context, &snapshot, "health", &mut |_, _| panic!(
-            "closed origin dispatched"
-        ))
-        .is_err());
     }
 
     #[test]
-    fn dashboard_action_failure_keeps_picker_open_via_error() {
+    fn only_exact_panes_and_combined_tabs_support_scheduling() {
         let (context, snapshot) = fixture();
-        for operation in ["next-agent", "health"] {
-            assert_eq!(
-                run_with(&context, &snapshot, operation, &mut |_, _| Err(
-                    "disconnected".into()
-                ))
-                .unwrap_err(),
-                "disconnected"
-            );
-        }
+        let mut picker = Picker::new(None, context);
+        picker
+            .replace(super::super::snapshot_rows(&snapshot))
+            .unwrap();
+        let mut request = json!({"type":"query","query":"","action_filter":"schedule","id":1});
+        picker.opened = true;
+        let result = picker.request(&request);
+        assert_eq!(result["matched"], 3, "{result}");
+        assert_eq!(result["rows"][0]["context_only"], true);
+        assert_eq!(result["rows"][1]["context_only"], true);
+        assert_eq!(result["rows"][2]["pane_id"], "block:first");
+        assert!(result["rows"][2]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|op| op == "schedule"));
+        request = json!({"operation":"schedule","target_id":"window:one","pane_id":"block:first",
+                         "value":"echo content", "when":"5m"});
+        let error = schedule(&picker, &picker.defaults, &request).unwrap_err();
+        assert!(error.contains("one terminal"), "{error}");
+        request["target_id"] = json!("block:second");
+        let error = schedule(&picker, &picker.defaults, &request).unwrap_err();
+        assert!(error.contains("changed"), "{error}");
     }
 }

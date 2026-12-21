@@ -2004,63 +2004,32 @@ fn context_footer(
         .join(" · ")
 }
 
-/// Expensive checks are deliberately confined to the explicit Health action.
-pub(crate) fn health_report(adapter: &impl Adapter, snapshot: &Snapshot) -> Vec<String> {
-    let mut lines = vec![
-        format!("Backend: {}", adapter.backend_name()),
-        format!(
-            "{} sessions · {} windows · {} panes",
-            snapshot.sessions.len(),
-            snapshot.windows.len(),
-            snapshot.panes.len()
-        ),
-    ];
-    let fzf = std::env::var("INTERDIMUX_FZF_BIN").unwrap_or_else(|_| "fzf".into());
-    match Command::new(&fzf).arg("--version").output() {
-        Ok(output) if output.status.success() => {
-            let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            let mut parts = version.split_whitespace().next().unwrap_or("").split('.');
-            let major = parts
-                .next()
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(0);
-            let minor = parts
-                .next()
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(0);
-            lines.push(format!(
-                "{}: fzf {version} {}",
-                if major > 0 || minor >= 74 {
-                    "OK"
-                } else {
-                    "ERROR"
-                },
-                if major > 0 || minor >= 74 {
-                    "supports persistent/raw picker controls"
-                } else {
-                    "requires version 0.74 or newer"
-                }
-            ));
-        }
-        Ok(output) => lines.push(format!("ERROR: {fzf} --version exited {}", output.status)),
-        Err(error) => lines.push(format!("ERROR: cannot execute {fzf}: {error}")),
-    }
+// The terminal and AppKit reports use the same local setup checks.
+pub(crate) fn supported_fzf(version: &str) -> bool {
+    let mut parts = version.split_whitespace().next().unwrap_or("").split('.');
+    let major = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let minor = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    major > 0 || minor >= 74
+}
+
+pub(crate) fn check_temporary_files() -> std::io::Result<()> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let probe = std::env::temp_dir().join(format!("imux-health-{}-{stamp}", std::process::id()));
-    match fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&probe)
-    {
-        Ok(_) => {
-            let _ = fs::remove_file(probe);
-            lines.push("OK: private temporary files are writable".into());
-        }
-        Err(e) => lines.push(format!("ERROR: cannot create temporary files: {e}")),
-    }
+    fs::OpenOptions::new().create_new(true).write(true).open(&probe)?;
+    fs::remove_file(probe)
+}
+
+pub(crate) fn configuration_issues() -> Vec<String> {
+    let mut lines = Vec::new();
     for (key, values) in [
         ("INTERDIMUX_ORDER", &["mru", "index"][..]),
         ("INTERDIMUX_RAW", &["on", "off"]),
@@ -2095,6 +2064,47 @@ pub(crate) fn health_report(adapter: &impl Adapter, snapshot: &Snapshot) -> Vec<
         Err(e) => lines.push(format!("ERROR: {e}")),
         _ => {}
     }
+    lines
+}
+
+/// Expensive checks are deliberately confined to the explicit Health action.
+pub(crate) fn health_report(adapter: &impl Adapter, snapshot: &Snapshot) -> Vec<String> {
+    let mut lines = vec![
+        format!("Backend: {}", adapter.backend_name()),
+        format!(
+            "{} sessions · {} windows · {} panes",
+            snapshot.sessions.len(),
+            snapshot.windows.len(),
+            snapshot.panes.len()
+        ),
+    ];
+    let fzf = std::env::var("INTERDIMUX_FZF_BIN").unwrap_or_else(|_| "fzf".into());
+    match Command::new(&fzf).arg("--version").output() {
+        Ok(output) if output.status.success() => {
+            let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            let supported = supported_fzf(&version);
+            lines.push(format!(
+                "{}: fzf {version} {}",
+                if supported {
+                    "OK"
+                } else {
+                    "ERROR"
+                },
+                if supported {
+                    "supports persistent/raw picker controls"
+                } else {
+                    "requires version 0.74 or newer"
+                }
+            ));
+        }
+        Ok(output) => lines.push(format!("ERROR: {fzf} --version exited {}", output.status)),
+        Err(error) => lines.push(format!("ERROR: cannot execute {fzf}: {error}")),
+    }
+    match check_temporary_files() {
+        Ok(()) => lines.push("OK: private temporary files are writable".into()),
+        Err(e) => lines.push(format!("ERROR: cannot create temporary files: {e}")),
+    }
+    lines.extend(configuration_issues());
     match adapter.action("health", None, &json!({})) {
         Ok(value) => {
             if let Some(native) = value["lines"].as_array() {

@@ -12,8 +12,18 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     private var previewRequest: (id: Int, request: PickerPreviewRequest)?
     private var previewReady = false
     private var previewFailed = false
-    private let content = PickerView(frame: NSRect(x: 0, y: 0, width: 1080, height: 760))
+    private let content = PickerView(frame: NSRect(origin: .zero, size: PickerGeometry.searchSize))
     private var dashboard: DashboardView?
+    // Health and Jobs also work if workspace discovery is slow or unavailable.
+    // Keep diagnostic work off the query pipe. Schedule requires the exact
+    // target from the live picker, so it uses the original helper.
+    private let toolsBackend = PickerBackend()
+    private var toolView: DashboardToolsView?
+    private var toolLostFocus = false
+    private var toolRequest: Int?
+    private var toolRoute: DashboardRoute?
+    private var directRoute = false
+    private var filterChoice: PickerView.FilterChoice?
     private var dashboardVisible = false
     private var dashboardOrigin = false
     private var dashboardSummary = DashboardSummary()
@@ -62,7 +72,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     private var directoriesLoaded = false
     private var directoryBase: String?
     private var directoryDeep = false
-    private var searchField: String { content.searchField.selectedItem?.representedObject as? String ?? "all" }
+    private var searchField: String { PickerView.fields[content.fieldIndex].1 }
     private var pending = 0
     private var displayedRequest = -1
     private var displayedSearch: PickerSearchIdentity?
@@ -294,17 +304,14 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
                 NSMenu.popUpContextMenu(menu, with: event, for: self.content.table)
             }
         }
-        content.refresh.target = self
-        content.refresh.action = #selector(userRefresh)
-        content.onHostSelected = { [weak self] filter in self?.selectHost(filter) }
+        content.filters.target = self
+        content.filters.action = #selector(showFilters)
         content.clear.target = self
         content.clear.action = #selector(clearSearch)
         content.actions.target = self
         content.actions.action = #selector(showActions)
         content.dashboardButton.target = self
         content.dashboardButton.action = #selector(returnToDashboard)
-        content.searchField.target = self
-        content.searchField.action = #selector(changeSearchField)
         content.previewButton.target = self
         content.previewButton.action = #selector(togglePreview)
         content.directoryUp.target = self
@@ -313,7 +320,23 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         content.directoryHome.action = #selector(browseRecent)
         content.directoryDeep.target = self
         content.directoryDeep.action = #selector(searchDeeper)
-        for button in content.scopes { button.target = self; button.action = #selector(changeScope(_:)) }
+        toolsBackend.onMessage = { [weak self] message in
+            guard let self, let id = (message["id"] as? NSNumber)?.intValue, id == self.toolRequest else { return }
+            self.toolRequest = nil
+            if self.directRoute {
+                self.trace.reply(id: id, message: message)
+                self.trace.finish(message["type"] as? String == "action_done" ? .rows : .error, reply: id)
+            }
+            self.toolView?.receive(message)
+            self.finishToolIfInactive()
+        }
+        toolsBackend.onFailure = { [weak self] message, _ in
+            guard let self, self.toolRequest != nil else { return }
+            self.toolRequest = nil
+            if self.directRoute { self.trace.finish(.error) }
+            self.toolView?.showError(message)
+            self.finishToolIfInactive()
+        }
         refreshTheme()
         appearanceObservation = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
             DispatchQueue.main.async { self?.refreshTheme() }
@@ -350,6 +373,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         panel.attachedSheet?.appearance = panel.appearance
         content.refreshTheme()
         dashboard?.refreshTheme()
+        toolView?.refreshTheme()
         if let editor = content.search.currentEditor() as? NSTextView {
             editor.textColor = Palette.text
             editor.insertionPointColor = Palette.accent
@@ -393,14 +417,15 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     func handle(_ trigger: PickerTrigger, arrival: PickerOpenTracer.Arrival? = nil, arrivedAt: TimeInterval? = nil) {
         if trigger.host == .prewarm { prewarm(); return }
         let transport = trigger.transport.rawValue
-        let surface = trigger.host == .dashboard ? "dashboard" : "picker"
+        let initial = DashboardRoute(rawValue: trigger.host.rawValue)
+        let surface = trigger.host == .dashboard || initial != nil ? "dashboard" : "picker"
         let arrival = arrival ?? trace.arrive(transport: transport, origin: trigger.telemetry.origin, at: arrivedAt)
         guard pressFilter.admit(press: trigger.telemetry.press, at: pressClock()) else {
             trace.duplicate(transport: transport, surface: surface, telemetry: trigger.telemetry, arrival: arrival)
             return
         }
         trace.trigger(transport: transport, surface: surface, telemetry: trigger.telemetry, arrival: arrival) {
-            open(context: trigger.context, dashboard: trigger.host == .dashboard)
+            open(context: trigger.context, dashboard: surface == "dashboard", initial: initial)
         }
     }
 
@@ -485,8 +510,11 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
 
     /// False when an activation, action, dashboard request or dialog refuses it.
     @discardableResult
-    func open(context supplied: [String: String], dashboard showDashboard: Bool = false) -> Bool {
+    func open(context supplied: [String: String], dashboard showDashboard: Bool = false, initial: DashboardRoute? = nil) -> Bool {
         guard activation == nil, actionRequest == nil, dashboardRequest == nil, !presentingDialog else { return false }
+        guard toolView?.isMutating != true else { return false }
+        clearTool()
+        directRoute = initial != nil
         if prewarmRequest != nil { abandonPrewarm() }
         abandonSwitch()
         restorePanelInput()
@@ -522,28 +550,35 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         } else if !panel.isVisible {
             originApplication = nil
         }
-        checkAutomation()
+        let standalone = initial == .health || initial == .jobs
+        if !standalone { checkAutomation() }
         // Collect while AppKit prepares the opening frame, rather than
         // starting the request only after layout and presentation finish.
         var startupError: String?
         do {
-            try backend.start()
-            pending = backend.send("open", fields: ["context": context, "native_catalog": true, "native_lookup": true])
-            trace.sent(request: pending, sentNS: backend.lastSentNS)
-            nativeCatalogOrigin = pending
-            openingRequest = pending
+            if standalone {
+                loading = false
+                pending = -1
+                abandonNativeCatalog()
+            } else {
+                try backend.start()
+                pending = backend.send("open", fields: ["context": context, "native_catalog": true, "native_lookup": true])
+                trace.sent(request: pending, sentNS: backend.lastSentNS)
+                nativeCatalogOrigin = pending
+                openingRequest = pending
+            }
         } catch { startupError = "Could not start the search helper: \(error.localizedDescription)" }
         scope = "all"
         directoriesLoaded = false
         if directoryBase != nil || directoryDeep { content.setDirectoryLocation(path: nil, deep: false) }
         directoryBase = nil
         directoryDeep = false
-        content.searchField.selectItem(at: 0)
+        content.fieldIndex = 0
         content.setDirectoryVisible(false)
         swapSource = nil
         content.search.stringValue = ""
         content.clear.isHidden = true
-        for button in content.scopes { button.chosen = button.tag == 0 }
+        content.scopeIndex = 0
         // The catalog order does not depend on the origin or MRU. Reuse its
         // rows and tree immediately; only the preferred selection changes.
         let originSessionID = supplied["origin_session_id"] ?? supplied["session_id"]
@@ -554,8 +589,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         let focus = originServer == nil ? (tab: supplied["window_id"], pane: supplied["block_id"]) : cachedRemoteFocus(
             session: currentSessionRow, window: supplied["origin_window_id"], block: supplied["origin_block_id"])
         items = reuseOpening ? openingItems : []
-        if !reuseOpening { content.updateHosts([]) }
-        content.resetNavigation()
+        if !reuseOpening { content.hosts = [] }
         for index in items.indices {
             let focusedID: String?
             switch items[index].kind {
@@ -588,7 +622,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
                 content.scroll.reflectScrolledClipView(content.scroll.contentView)
             }
         }
-        openingRefresh = true
+        openingRefresh = !standalone
         updateSelectionHint()
         updateRowShortcuts()
         content.count.stringValue = items.isEmpty ? "" : "\(openingTotal) \(openingTotal == 1 ? "result" : "results")"
@@ -605,19 +639,20 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         }
         if showDashboard {
             let view = ensureDashboard()
-            var firstSummary = reuseOpening ? dashboardSummary : DashboardSummary()
-            firstSummary.terminalToolsAvailable = nil
-            view.updateSummary(firstSummary)
+            view.updateSummary(reuseOpening ? dashboardSummary : DashboardSummary())
             view.resetSelection()
             view.setLoading(true)
             view.setStatus("Refreshing your workspace…")
         }
-        presentSurface()
+        if let initial { chooseDashboard(initial.rawValue) }
+        else { presentSurface() }
         // A hidden application can keep its windows hidden at the order-front.
         if isAppHidden() { unhideApp() }
         panel.makeKeyAndOrderFront(nil)
-        if showDashboard { panel.makeFirstResponder(ensureDashboard()) }
-        else { focusSearch() }
+        if toolView == nil {
+            if dashboardVisible { panel.makeFirstResponder(ensureDashboard()) }
+            else { focusSearch() }
+        }
         if openBenchmarkOutput != nil {
             panel.contentView?.layoutSubtreeIfNeeded()
             panel.displayIfNeeded()
@@ -672,7 +707,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
 
     private func ensureDashboard() -> DashboardView {
         if let dashboard { return dashboard }
-        let view = DashboardView(frame: NSRect(x: 0, y: 0, width: 940, height: 680))
+        let view = DashboardView(frame: NSRect(origin: .zero, size: DashboardGeometry.size))
         view.onChoose = { [weak self] in self?.chooseDashboard($0) }
         view.onCancel = { [weak self] in self?.dismiss() }
         dashboard = view
@@ -680,21 +715,113 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     private func presentSurface() {
-        let view: NSView = dashboardVisible ? ensureDashboard() : content
+        let view: NSView = toolView ?? (dashboardVisible ? ensureDashboard() : content)
         if panel.contentView !== view { panel.contentView = view }
-        panel.title = dashboardVisible ? "Interdimux Dashboard" : "Interdimux Picker"
+        panel.title = toolRoute?.title ?? (dashboardVisible ? "Interdimux Dashboard" : "Interdimux Picker")
         let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main
         if let visible = screen?.visibleFrame {
-            let frame = dashboardVisible ? DashboardGeometry.panelFrame(in: visible) : PickerGeometry.panelFrame(in: visible)
+            let frame: NSRect
+            if let toolRoute { frame = DashboardToolsView.panelFrame(in: visible, route: toolRoute) }
+            else if dashboardVisible { frame = DashboardGeometry.panelFrame(in: visible) }
+            else { frame = searchFrame(in: visible) }
             if panel.frame != frame { panel.setFrame(frame, display: false) }
         }
     }
 
+    private func searchFrame(in visible: NSRect) -> NSRect {
+        PickerGeometry.panelFrame(in: visible, rows: items.count, preview: content.previewVisible, directory: scope == "directory")
+    }
+
+    private func resizeSearch() {
+        guard !dashboardVisible, panel.contentView === content, projectSearchVisible,
+              let visible = panel.screen?.visibleFrame else { return }
+        let size = searchFrame(in: visible).size
+        guard size != panel.frame.size else { return }
+        let x = min(max(panel.frame.midX - size.width / 2, visible.minX), visible.maxX - size.width)
+        let y = min(max(panel.frame.maxY - size.height, visible.minY), visible.maxY - size.height)
+        panel.setFrame(NSRect(origin: NSPoint(x: x, y: y), size: size), display: false)
+        content.layoutSubtreeIfNeeded()
+    }
+
+    private func showTool(_ route: DashboardRoute, target: PickerItem? = nil) {
+        guard toolView == nil else { return }
+        cancelOpeningSelection()
+        cancelProjectSearch()
+        stopPreview()
+        let label = target == nil ? nil : PickerView.location(in: items, row: content.table.selectedRow)
+        let view = DashboardToolsView(frame: panel.frame, route: route, targetID: target?.id,
+                                      targetLabel: label, paneID: target?.paneID)
+        toolRoute = route
+        toolView = view
+        dashboardVisible = true
+        view.onBack = { [weak self, weak view] in
+            guard let self, let view, self.toolView === view, !view.isMutating else { return }
+            let resumeTarget = route == .schedule && view.isDraft
+            self.clearTool()
+            if resumeTarget {
+                self.dashboardVisible = false
+                self.presentSurface()
+                self.focusSearch()
+                self.updatePreviewSelection(settled: true)
+            } else if self.directRoute { self.dismiss(returnToDashboard: false) }
+            else if self.targetRoute == .schedule { self.returnToDashboard() }
+            else {
+                self.presentSurface()
+                self.panel.makeFirstResponder(self.ensureDashboard())
+            }
+        }
+        view.onRequest = { [weak self, weak view] fields in
+            guard let self, let view, self.toolView === view, self.toolRequest == nil,
+                  self.dashboardRequest == nil else { return }
+            if route == .schedule {
+                guard self.backend.isRunning else {
+                    view.receive(["type": "error", "message": "Return to search and refresh before scheduling."])
+                    return
+                }
+                self.dashboardRequest = self.backend.send("dashboard_action", fields: fields)
+            } else {
+                do {
+                    try self.toolsBackend.start()
+                    var request = fields
+                    if route == .health { request["context"] = self.context }
+                    let id = self.toolsBackend.send("dashboard_action", fields: request)
+                    self.toolRequest = id
+                    if self.directRoute {
+                        self.trace.sent(request: id, sentNS: self.toolsBackend.lastSentNS)
+                    }
+                } catch { view.showError(error.localizedDescription) }
+            }
+        }
+        presentSurface()
+        view.start()
+    }
+
+    private func clearTool() {
+        guard toolView != nil else { return }
+        toolLostFocus = false
+        toolView = nil
+        toolRoute = nil
+        toolRequest = nil
+        toolsBackend.stop()
+    }
+
+    // Let an in-flight write finish once. If the user went to another app,
+    // leave the result in Jobs without pulling focus back to Rex.
+    private func finishToolIfInactive() {
+        guard toolLostFocus else { return }
+        toolLostFocus = false
+        if !panelIsKey() { dismiss(returnToDashboard: false, focusHandedOff: true) }
+    }
+
     private func chooseDashboard(_ value: String) {
-        guard dashboardVisible, let route = DashboardRoute(rawValue: value),
+        guard dashboardVisible, toolView == nil, let route = DashboardRoute(rawValue: value),
               dashboardRequest == nil, deferredDashboardAction == nil,
               activation == nil, actionRequest == nil, !presentingDialog else { return }
-        if route.isExternalAction {
+        if route == .health || route == .jobs {
+            showTool(route)
+            return
+        }
+        if route == .nextAgent {
             if loading {
                 deferredDashboardAction = route
                 dashboard?.setStatus("\(route.title) · waiting for workspace…")
@@ -705,12 +832,12 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         dashboardOrigin = true
         targetRoute = route
         displayedSearch = nil
-        content.setDashboardRoute(route.title)
+        content.setDashboardRoute(route.title, showBack: !directRoute)
         presentSurface()
         updateTable()
         content.table.deselectAll(nil)
-        content.status.stringValue = "\(route.title) · choose a target · esc returns to dashboard"
-        changeScope(content.scopes[route.scope])
+        content.status.stringValue = "Choose a target for \(route.title.lowercased())"
+        changeScope(route.scope)
         focusSearch()
     }
 
@@ -718,12 +845,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         guard !loading, dashboardRequest == nil else { return }
         cancelProjectSearch()
         deferredDashboardAction = nil
-        if route != .nextAgent && dashboardSummary.terminalToolsAvailable == false {
-            dashboard?.setStatus("Open the dashboard from a local Rex pane to use " + route.title + ".")
-            return
-        }
         dashboard?.setLoading(true)
-        dashboard?.setStatus(route == .nextAgent ? "Finding the next agent…" : "Opening \(route.title)…")
+        dashboard?.setStatus("Finding the next agent…")
         dashboardRequest = backend.send("dashboard_action", fields: ["operation": route.rawValue])
     }
 
@@ -736,15 +859,15 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         dashboardVisible = true
         displayedSearch = nil
         content.setDashboardRoute(nil)
+        content.setDirectoryVisible(false)
         content.search.stringValue = ""
         content.clear.isHidden = true
-        content.searchField.selectItem(at: 0)
+        content.fieldIndex = 0
         scope = "all"
-        for button in content.scopes { button.chosen = button.tag == 0 }
+        content.scopeIndex = 0
         let view = ensureDashboard()
         view.updateSummary(dashboardSummary)
         view.setLoading(loading)
-        view.setStatus(loading ? "Refreshing your workspace…" : "Choose a tool or press its key")
         presentSurface()
         panel.makeFirstResponder(view)
         query()
@@ -836,6 +959,11 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         let route = PickerResponseRouting.route(id: id, actionRequest: actionRequest, activation: activation, pending: pending, dashboardRequest: dashboardRequest)
         if route == .dashboardAction {
             dashboardRequest = nil
+            if let toolView {
+                toolView.receive(message)
+                finishToolIfInactive()
+                return
+            }
             dashboard?.setLoading(false)
             guard type == "action_done" else {
                 showError(message["message"] as? String ?? "Could not open that tool.")
@@ -926,7 +1054,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         if !remoteReply { remoteResultsNeeded = false }
         let queuedReturn = !remoteReply && pendingReturn?.request == id ? pendingReturn : nil
         if !remoteReply { pendingReturn = nil }
-        content.updateHosts(message["remote_hosts"] as? [String] ?? [])
+        content.hosts = message["remote_hosts"] as? [String] ?? []
         let wasLoading = loading
         let wasOpening = openingRefresh
         let openingReply = openingRequest == id
@@ -986,7 +1114,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             }
             items = updated
             if structureChanged { tree = PickerTreeLayout.positions(for: items) }
-            if !dashboardVisible { updateTable() }
+            if !dashboardVisible { resizeSearch(); updateTable() }
         }
         if !remoteReply { displayedRequest = id }
         let search = PickerSearchIdentity(query: resultQuery, scope: resultScope, field: resultField, actionFilter: resultAction,
@@ -1024,7 +1152,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             openingSessionID = context["origin_session_id"] ?? context["session_id"]
             openingServer = context["origin_server"]?.lowercased()
         }
-        content.scopes[4].waiting = attention
+        content.waiting = attention
         let resultNoun: String
         switch scope {
         case "session": resultNoun = "session"
@@ -1048,7 +1176,8 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         if let source = swapSource {
             status = "Swap \(source.title) with…    Esc to cancel"
         } else if let operation = targetRoute?.operation {
-            status = "\(operation.capitalized) selected item    Esc to go back"
+            let escape = directRoute ? "Esc to dismiss" : "Esc to go back"
+            status = operation == "schedule" ? "Select a local terminal, then press Return" : "\(operation.capitalized) selected item    \(escape)"
         }
         let notice = swapSource == nil && targetRoute == nil ? openingNotice : nil
         if let notice { status = notice }
@@ -1059,7 +1188,6 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         if content.status.textColor !== statusColor { content.status.textColor = statusColor }
         if dashboardVisible {
             dashboard?.setLoading(false)
-            dashboard?.setStatus("Choose a tool or press its key")
         }
         content.empty.isHidden = !items.isEmpty
         if items.isEmpty {
@@ -1342,10 +1470,22 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         query()
     }
 
+    // Keep the current selection while the replacement rows are in flight.
+    // The query may also have been cleared by a host filter or a swap.
+    private func clearInactiveMatches() {
+        let query = content.search.stringValue
+        guard query.isEmpty || PickerHostFilter.split(query).text.allSatisfy(\.isWhitespace) else { return }
+        var changed = false
+        for index in items.indices {
+            if items[index].clearMatches() { changed = true }
+        }
+        if changed && !dashboardVisible { updateTable() }
+    }
+
     func query() {
-        content.syncHostFilter()
         cancelProjectSearch()
         cancelOpeningSelection()
+        clearInactiveMatches()
         // Reset at dispatch, not only at receipt: A → B → A while requests
         // are pending must still choose the best result for the edited query.
         if displayedSearch != activeSearch {
@@ -1454,21 +1594,23 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         searchEdited()
     }
 
-    @objc func changeScope(_ sender: NSButton) {
+    func changeScope(_ index: Int) {
         guard actionRequest == nil, activation == nil, !presentingDialog else { return }
         cancelProjectSearch()
         cancelOpeningSelection()
-        if targetRoute?.operation != nil && sender.tag == 5 {
-            content.status.stringValue = "Choose a live target, or press Escape to return to the dashboard."
+        if targetRoute?.operation != nil && index == 5 {
+            content.status.stringValue = directRoute ? "Choose a live target, or press Escape to dismiss." :
+                "Choose a live target, or press Escape to return to the dashboard."
             return
         }
-        guard swapSource == nil || sender.tag != 5 else {
+        guard swapSource == nil || index != 5 else {
             content.status.stringValue = "Choose a swap destination, or press Escape to cancel the swap."
             return
         }
-        scope = ["all", "session", "window", "pane", "attention", "directory"][sender.tag]
+        scope = ["all", "session", "window", "pane", "attention", "directory"][index]
         content.setDirectoryVisible(scope == "directory")
-        for button in content.scopes { button.chosen = button.tag == sender.tag }
+        content.scopeIndex = index
+        resizeSearch()
         panel.makeFirstResponder(content.search)
         if scope == "directory" && !directoriesLoaded { loadDirectories() }
         else { query() }
@@ -1485,10 +1627,15 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         cancelProjectSearch()
         stopPreview()
         if clearQuery || extra["reload"] as? Bool != true { displayedSearch = nil }
-        if clearQuery { content.search.stringValue = ""; content.clear.isHidden = true }
+        if clearQuery {
+            content.search.stringValue = ""
+            content.clear.isHidden = true
+            clearInactiveMatches()
+        }
         scope = "directory"
         content.setDirectoryVisible(true)
-        for button in content.scopes { button.chosen = button.tag == 5 }
+        content.scopeIndex = 5
+        resizeSearch()
         loading = true
         startedAt = ProcessInfo.processInfo.systemUptime
         content.status.stringValue = extra["deep"] as? Bool == true ? "Searching project directories…" : "Loading project directories…"
@@ -1510,16 +1657,22 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
 
     func command(_ key: String) -> Bool {
         guard !presentingDialog else { return false }
+        if let toolView {
+            if key == "w" || key == "q" { dismiss(returnToDashboard: false); return true }
+            if key == "r" { toolView.refresh(); return true }
+            return false
+        }
         if dashboardVisible {
             if key == "r" { userRefresh(); return true }
             if key == "w" || key == "q" { dismiss(returnToDashboard: false); return true }
             return false
         }
-        if let number = Int(key), (1...6).contains(number) { changeScope(content.scopes[number - 1]); return true }
+        if let number = Int(key), (1...6).contains(number) { changeScope(number - 1); return true }
         if key == "r" {
             userRefresh()
             return true
         }
+        if key == "/" { showFilters(); return true }
         if key == "k" { showActions(); return true }
         if key == "f" { panel.makeFirstResponder(content.search); content.search.selectText(nil); return true }
         let actions = ["e": "rename", "s": "swap", "t": "send", "n": "new-window", "o": "project", "p": "preview"]
@@ -1586,6 +1739,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     }
 
     func shortcut(_ event: NSEvent) -> Bool {
+        if let toolView { return toolView.shortcut(event) }
         if dashboardVisible { return false }
         guard !presentingDialog,
               (content.search.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return false }
@@ -1634,6 +1788,32 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height), in: button)
     }
 
+    @objc func showFilters() {
+        guard !presentingDialog, activation == nil, actionRequest == nil, !dashboardVisible,
+              (content.search.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
+        cancelOpeningSelection()
+        filterChoice = nil
+        let menu = content.filterMenu(target: self, action: #selector(chooseFilter(_:)),
+                                      allowProjects: targetRoute?.operation == nil && swapSource == nil)
+        presentingDialog = true
+        popUpActions(menu, content.filters)
+        presentingDialog = false
+        switch filterChoice {
+        case .scope(let index): changeScope(index)
+        case .field(let index): content.fieldIndex = index; changeSearchField()
+        case .host(let filter): selectHost(filter)
+        case nil:
+            if !panelIsKey() { dismissInactivePanel() }
+        }
+        filterChoice = nil
+        if queryDeferred && panel.isVisible { query() }
+        updateRemoteSessions()
+    }
+
+    @objc func chooseFilter(_ item: NSMenuItem) {
+        filterChoice = item.representedObject as? PickerView.FilterChoice
+    }
+
     @objc func showActions() {
         trackActionsMenu(includeQuit: true) { popUpActions($0, content.actions) }
     }
@@ -1651,7 +1831,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     /// a row's context menu acts on that row only, so it has none.
     private func trackActionsMenu(includeQuit: Bool = false, _ track: (NSMenu) -> Void) {
         guard !presentingDialog, actionRequest == nil, activation == nil else { return }
-        pendingReturn = nil
+        cancelOpeningSelection()
         if projectSearchWork != nil { queryDeferred = true }
         cancelProjectSearch()
         let selected = selectedItem
@@ -1709,12 +1889,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             // (say, the opening rows arriving) never discards it.
             if choice == "quit" || selected?.id == selectedItem?.id { performAction(choice) }
         }
-        else if !panel.isKeyWindow {
-            projectSearchVisible = false
-            cancelProjectSearch()
-            stopRemoteUpdates()
-            stopPreview(); panel.orderOut(nil)
-        }
+        else if !panelIsKey() { dismissInactivePanel() }
         else { updatePreviewSelection() }
         if queryDeferred && panel.isVisible { query() }
         updateRemoteSessions()
@@ -1731,11 +1906,11 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         guard swapSource == nil else { showError("Choose a swap destination, or press Escape to cancel the swap."); return }
         if operation == "refresh" { userRefresh(); return }
         if operation == "preview" { togglePreview(); return }
-        if operation == "directories" { changeScope(content.scopes[5]); return }
+        if operation == "directories" { changeScope(5); return }
         if operation == "browse-directory" { browseSelectedDirectory(); return }
         if operation == "parent-directory" { browseParent(); return }
         if operation == "deep-directories" { searchDeeper(); return }
-        if operation == "attention" { changeScope(content.scopes[4]); return }
+        if operation == "attention" { changeScope(4); return }
         if operation == "project" {
             guard !loading else { return }
             presentingDialog = true
@@ -1796,7 +1971,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
             displayedSearch = nil
             content.search.stringValue = ""
             content.clear.isHidden = true
-            changeScope(content.scopes[item.kind == "window" ? 2 : 3])
+            changeScope(item.kind == "window" ? 2 : 3)
         default:
             sendAction(operation, target: item)
         }
@@ -1807,7 +1982,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         displayedSearch = nil
         content.search.stringValue = ""
         content.clear.isHidden = true
-        changeScope(content.scopes[targetRoute?.scope ?? 0])
+        changeScope(targetRoute?.scope ?? 0)
     }
 
     func endDialog() {
@@ -1823,17 +1998,14 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         loading = busy
         content.search.isEnabled = !busy
         content.clear.isEnabled = !busy
-        content.refresh.isEnabled = !busy
-        content.enableHostFilters(!busy)
+        content.filters.isEnabled = !busy
         content.table.isEnabled = !busy
         content.actions.isEnabled = !busy
-        content.searchField.isEnabled = !busy
         content.previewButton.isEnabled = !busy
         content.directoryHome.isEnabled = !busy
         content.directoryUp.isEnabled = !busy && canBrowseParent
         content.directoryDeep.isEnabled = !busy
-        for button in content.scopes { button.isEnabled = !busy }
-        if !busy && panel != nil && panel.isVisible && !presentingDialog {
+        if !busy && panel != nil && panel.isVisible && !presentingDialog && toolView == nil {
             if dashboardVisible { panel.makeFirstResponder(ensureDashboard()) }
             else { panel.makeFirstResponder(content.search) }
         }
@@ -1931,6 +2103,12 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
                 return
             }
             sendAction("swap", target: source, extra: ["destination_id": destination.id])
+            return
+        }
+        if targetRoute == .schedule {
+            guard let item = selectedItem, item.host == nil, !item.stale, item.paneID != nil,
+                  item.actions.contains("schedule") else { return }
+            showTool(.schedule, target: item)
             return
         }
         if let operation = targetRoute?.operation {
@@ -2068,6 +2246,12 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     private func helperFailed(_ message: String, unsentRequest: Int? = nil) {
         // Nothing else is in flight before the first open: fail the prewarm silently.
         if prewarmRequest != nil { finishPrewarm(nil); return }
+        if let toolView, toolRoute == .schedule {
+            dashboardRequest = nil
+            toolView.showError(message)
+            finishToolIfInactive()
+            return
+        }
         guard activation != nil, let target = switchTarget else { showError(message); return }
         let delivered = unsentRequest == nil || unsentRequest != switchRequest
         let hidden = switchHidden
@@ -2119,6 +2303,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
         let visible = !content.previewVisible
         stopPreview()
         content.setPreviewVisible(visible)
+        resizeSearch()
         if visible { updatePreviewSelection(settled: true) }
         panel.makeFirstResponder(content.search)
     }
@@ -2310,7 +2495,10 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
     func dismiss(returnToDashboard: Bool = true, focusHandedOff: Bool = false) {
         if activation != nil || actionRequest != nil || dashboardRequest != nil || presentingDialog { return }
         if swapSource != nil { cancelSwap(); return }
-        if returnToDashboard && dashboardOrigin { self.returnToDashboard(); return }
+        if toolView?.isMutating == true { return }
+        if let toolView, returnToDashboard { toolView.goBack(); return }
+        clearTool()
+        if returnToDashboard && dashboardOrigin && !directRoute { self.returnToDashboard(); return }
         trace.finish(.dismissed)
         projectSearchVisible = false
         cancelProjectSearch()
@@ -2366,8 +2554,17 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
                 panel.ignoresMouseEvents = true
             }
         }
+        if toolView?.isMutating == true {
+            toolLostFocus = true
+            return
+        }
+        dismissInactivePanel()
+    }
+
+    private func dismissInactivePanel() {
         // Clicking another app dismisses without stealing focus back from it.
-        if !benchmarking && openBenchmarkOutput == nil && activation == nil && actionRequest == nil && dashboardRequest == nil && !presentingDialog {
+        if !benchmarking && openBenchmarkOutput == nil && activation == nil && actionRequest == nil && dashboardRequest == nil && !presentingDialog && toolView?.isMutating != true {
+            clearTool()
             trace.finish(.dismissed)
             projectSearchVisible = false
             cancelProjectSearch()
@@ -2412,6 +2609,7 @@ final class PickerApplication: NSObject, NSApplicationDelegate, NSTableViewDataS
 
     func applicationWillTerminate(_ notification: Notification) {
         // Senders fall back to `open` from here on.
+        toolsBackend.stop()
         triggerListener?.stop()
         triggerListener = nil
         terminationSignal?.cancel()

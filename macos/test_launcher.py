@@ -91,6 +91,14 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(len(queries), 1)
         self.assertFalse(calls)
 
+    def test_native_tool_surfaces(self):
+        for surface in ("health", "jobs"):
+            status, out, _, queries, calls = self.launch(["--" + surface, "--print-url"], clients=[])
+            self.assertEqual((status, out.strip(), queries, calls), (0, "interdimux-picker://" + surface, [], []))
+        status, out, _, queries, calls = self.launch(["--schedule", "--print-url"])
+        self.assertEqual((status, urlsplit(out.strip()).netloc, len(queries), calls), (0, "schedule", 1, []))
+        self.assertNotEqual(self.launch(["--jobs", "--schedule"])[0], 0)
+
     def test_dashboard_launch_uses_same_bundle_and_local_guard(self):
         bundle = self.built()
         status, _, _, _, calls = self.launch(["--dashboard"])

@@ -21,8 +21,10 @@ struct DashboardTests {
             "s": "switch", "e": "attention", "j": "next-agent", "n": "projects", "r": "rename", "i": "close",
             "w": "swap", "z": "zoom", "t": "send", "a": "schedule", "o": "jobs", "h": "health"
         ], "Dashboard keys diverged from the terminal dashboard")
-        try check(Set(actions.filter(\.terminal).map(\.id)) == Set(["schedule", "jobs", "health"]),
-                  "Only the three terminal handoffs should be marked Terminal")
+        try check(actions.filter { $0.group == "Tools" }.map(\.id) == ["schedule", "jobs", "health"],
+                  "Native dashboard tools must be grouped in keyboard order")
+        try check(DashboardCatalog.groups.flatMap { name in actions.filter { $0.group == name } } == actions,
+                  "Visual order and keyboard order must agree")
         try check(DashboardSummary(counts: ["sessions": 3, "windows": 8, "panes": 12, "attention": -1]) == DashboardSummary(sessions: 3, tabs: 8, panes: 12, attention: 0),
                   "Summary decoding must accept window counts and clamp invalid negative counts")
         for screen in [NSRect(x: 0, y: 25, width: 1512, height: 919), NSRect(x: -1280, y: -720, width: 1280, height: 695), NSRect(x: 0, y: 0, width: 720, height: 480)] {
@@ -94,30 +96,25 @@ struct DashboardTests {
         key("q", code: 12)
         key("\u{1b}", code: 53)
         try check(cancelled == 2, "Escape and q should dismiss")
-        let beforeUnavailable = choices.count
+        // A stale summary from a previous helper must never disable a native tool.
         view.updateSummary(DashboardSummary(counts: ["terminal_tools_available": 0]))
-        for key in ["a", "o", "h"] {
-            try check(view.choose(key: key) && choices.count == beforeUnavailable,
-                      "Unavailable terminal key dispatched an action")
+        for tool in actions.filter({ $0.group == "Tools" }) {
+            try check(view.choose(key: tool.key) && choices.last == tool.id,
+                      "Native tool must work without a terminal origin")
         }
-        view.resetSelection()
-        view.moveSelection(-1)
-        try check(view.selectedActionID == "send", "Navigation must skip unavailable terminal handoffs")
-        view.updateSummary(DashboardSummary(counts: ["terminal_tools_available": 1]))
-        try check(view.choose(key: "h") && choices.last == "health", "A local origin must restore terminal tools")
-        try check(Set(actions.filter { $0.group == "Rex terminal" }.map(\.id)) == Set(actions.filter(\.terminal).map(\.id)),
-                  "Every external handoff must be grouped under Rex terminal")
         view.layoutSubtreeIfNeeded()
         view.resetSelection()
         hardwareKey(124, flags: arrowFlags)
-        try check(view.selectedActionID == "rename", "Right should move across to the command in the same row")
+        try check(view.selectedActionID == "rename", "Right should jump to Manage")
         hardwareKey(123, flags: arrowFlags)
-        try check(view.selectedActionID == "switch", "Left should return to the same row in Navigate")
-        _ = view.choose(key: "a")
+        try check(view.selectedActionID == "switch", "Left should jump to Navigate")
+        hardwareKey(123, flags: arrowFlags)
+        try check(view.selectedActionID == "schedule", "Left must wrap to Tools")
+        view.moveSelection(1)
+        view.updateSummary(DashboardSummary())
+        try check(view.selectedActionID == "jobs", "A summary refresh must preserve the selected tool")
         hardwareKey(124, flags: arrowFlags)
-        try check(view.selectedActionID == "jobs", "Right must move to the next terminal tool")
-        view.updateSummary(DashboardSummary(counts: ["terminal_tools_available": 0]))
-        try check(view.selectedActionID == "switch", "Losing access should restore the first enabled item")
+        try check(view.selectedActionID == "switch", "Right must wrap from Tools to Navigate")
         let smallFrame = NSRect(x: 0, y: 0, width: 520, height: 480)
         let smallWindow = NSWindow(contentRect: smallFrame, styleMask: .borderless, backing: .buffered, defer: false)
         smallWindow.isReleasedWhenClosed = false
@@ -135,29 +132,47 @@ struct DashboardTests {
                   "A queued action click must leave dashboard letter navigation available")
         let footer = smallDashboard.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue.contains("↩") }!
         try check(contains(smallDashboard.bounds, footer.frame) && footer.fittingSize.width <= footer.frame.width
-                  && footer.stringValue.contains("esc  Close"), "All compact footer shortcuts must remain visible")
-        try check(health.accessibilityLabel()?.contains("opens in Rex terminal") == true,
-                  "External handoffs must be explained to VoiceOver")
+                  && footer.stringValue.contains("esc Close"), "All compact footer shortcuts must remain visible")
+        let error = "Rex disconnected. Reconnect in Rex, then refresh with ⌘R."
+        smallDashboard.setStatus(error, isError: true)
+        smallDashboard.layoutSubtreeIfNeeded()
+        let status = smallDashboard.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == error }!
+        try check(footer.isHidden && status.fittingSize.width <= status.frame.width, "Hints must give way to recovery instructions")
+        smallDashboard.setLoading(false)
+        smallDashboard.layoutSubtreeIfNeeded()
+        try check(!footer.isHidden && !status.frame.intersects(footer.frame), "Restore hints after a successful reload")
+        try check(health.accessibilityLabel()?.contains("Check Rex and Interdimux setup, key h") == true,
+                  "VoiceOver should explain the native tool and its direct keyboard shortcut")
         let attention = descendants(smallDashboard).compactMap { $0 as? NSButton }.first { $0.accessibilityIdentifier() == "dashboard-attention-summary" }!
         smallDashboard.onChoose = { choices.append($0) }
         smallDashboard.updateSummary(DashboardSummary(sessions: 1, tabs: 2, panes: 2, attention: 1))
+        let inventory = smallDashboard.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue.hasPrefix("This Mac") }!
+        try check(inventory.stringValue.contains("1 session   ·   2 tabs   ·   2 panes")
+                  && inventory.fittingSize.width <= inventory.frame.width, "Dashboard counts should identify their local scope")
         try check(attention.accessibilityRole() == .button && attention.accessibilityLabel()?.contains("1 agent waiting") == true,
                   "Announce the attention count as an accessible action")
+        let hover = NSEvent.enterExitEvent(with: .mouseEntered, location: .zero, modifierFlags: [],
+                                           timestamp: 0, windowNumber: 0, context: nil,
+                                           eventNumber: 0, trackingNumber: 0, userData: nil)!
+        let first = descendants(smallDashboard).first { $0.accessibilityIdentifier() == "switch" }!
+        first.mouseEntered(with: hover)
+        try check(smallDashboard.selectedActionID == "health", "Pointer hover must not steal keyboard selection")
+        first.mouseExited(with: hover)
         attention.performClick(nil)
         try check(choices.last == "attention", "The attention summary must open the matching agent list")
         smallDashboard.updateSummary(DashboardSummary(sessions: 1, tabs: 2, panes: 2, attention: 0))
         try check(attention.accessibilityLabel()?.contains("No agents waiting") == true, "Clear stale attention counts")
         smallWindow.setContentSize(NSSize(width: 680, height: 560))
         smallDashboard.layoutSubtreeIfNeeded()
-        try check(scroll.documentVisibleRect.contains(scroll.documentView!.bounds), "All tools must fit the compact two-column panel")
+        try check(scroll.documentVisibleRect.contains(scroll.documentView!.bounds), "All tools must fit a 560pt-high palette")
         smallWindow.close()
 
         if CommandLine.arguments.count > 1 {
             let output = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
             for (name, size, loading) in [
-                ("dashboard-default", NSSize(width: 840, height: 546), false),
-                ("dashboard-light", NSSize(width: 840, height: 546), false),
+                ("dashboard", DashboardGeometry.size, false),
+                ("dashboard-light", DashboardGeometry.size, false),
                 ("dashboard-wide", NSSize(width: 940, height: 680), false),
                 ("dashboard-compact", NSSize(width: 680, height: 560), false),
                 ("dashboard-narrow", NSSize(width: 520, height: 480), false),

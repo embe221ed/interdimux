@@ -33,7 +33,7 @@ struct NavigationTests {
         precondition(DashboardRoute.swap.scope == 2 && DashboardRoute.zoom.scope == 3)
         precondition(DashboardRoute.projects.operation == nil && DashboardRoute.projects.scope == 5)
         precondition(DashboardRoute.attention.scope == 4)
-        precondition(DashboardRoute.allCases.filter(\.isExternalAction).map(\.rawValue) == ["next-agent", "schedule", "jobs", "health"])
+        precondition(DashboardRoute.schedule.operation == "schedule" && DashboardRoute.schedule.scope == 0)
         print("Navigation checks passed: bidirectional wrap, contextual rows, empty/single/unselected results, dashboard routes")
     }
 }

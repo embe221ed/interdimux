@@ -74,7 +74,7 @@ function M.setup(options)
   -- Rex supplies the calling connection's ID. A later key or palette action
   -- from that connection proves it is still live; a new ID is checked afresh.
   local last_app_caller
-  local function local_app_id(ctx, arguments)
+  local function local_app_id(ctx, arguments, optional)
     local override = arguments and arguments.client_id
     local client_id = override or ctx.client_id
     local interactive = not override and (ctx.origin == "key" or ctx.origin == "palette")
@@ -92,20 +92,24 @@ function M.setup(options)
       end
     end
     if last_app_caller == client_id then last_app_caller = nil end
+    if optional then return nil end
     error("The native picker requires a local macOS Rex app. CLI callers must pass client_id=<local app ID> (-C is not action context).", 0)
   end
 
-  local function launch(ctx, arguments, host)
+  local function launch(ctx, arguments, host, verified_id)
     -- os.clock is undocumented in Rex's config Lua but measured as a wall
     -- clock there, so this action's own time (lua_ms) is best effort.
     local clock = type(os.clock) == "function" and os.clock or nil
     local started = clock and clock()
-    if not ctx.session_id or (not ctx.server and not ctx.block_id) then
+    local standalone = host == "health" or host == "jobs"
+    if not standalone and (not ctx.session_id or (not ctx.server and not ctx.block_id)) then
       error("Open the native picker from a focused Rex pane", 0)
     end
-    local client_id = local_app_id(ctx, arguments)
+    local client_id = verified_id or local_app_id(ctx, arguments)
     local url = "interdimux-picker://" .. host .. "?client_id=" .. encode(client_id)
-    if ctx.server then
+    if standalone then
+      if ctx.session_id and not ctx.server then url = url .. "&session_id=" .. encode(ctx.session_id) end
+    elseif ctx.server then
       url = url .. "&origin_server=" .. encode(ctx.server) .. "&origin_session_id=" .. encode(ctx.session_id)
       -- Rex may supply only the session when invoked from a remote palette.
       if ctx.block_id then url = url .. "&origin_block_id=" .. encode(ctx.block_id) end
@@ -134,6 +138,9 @@ function M.setup(options)
       if not readable(app .. "/Contents/" .. file) then
         error("Build the native picker first: " .. root .. "/macos/build.sh", 0)
       end
+    end
+    if not verified_id and (standalone or host == "schedule") and not readable(app .. "/Contents/Resources/native-tools") then
+      error("Rebuild the picker for native tools: " .. root .. "/macos/build.sh", 0)
     end
     -- A bundle built with the socket trigger hands the URL to its resident
     -- picker through `imux macos-poke`, which runs the same `open` itself
@@ -179,6 +186,28 @@ function M.setup(options)
   end
   register("interdimux_macos", "Native macOS Picker", "Search and switch sessions, tabs and panes", "open")
   register("interdimux_macos_dashboard", "Native macOS Dashboard", "Open Interdimux actions and tools", "dashboard")
+
+  -- Use the same entry points for the Rex palette and the AppKit dashboard.
+  -- Older bundles have no direct tool URLs. Keep their actions usable until
+  -- the picker is rebuilt, and preserve the terminal path for non-Mac apps.
+  local companion = package.loaded["interdimux.rex.companion"]
+  if companion and companion.root == root then
+    local routes = { dashboard = "dashboard", agents = "attention", rename = "rename", kill = "close",
+      swap = "swap", zoom = "zoom", send = "send", dirs = "projects",
+      schedule = "schedule", jobs = "jobs", doctor = "health" }
+    companion.open = function(ctx, arguments, mode)
+      local host = routes[mode]
+      if not host or not readable(app .. "/Contents/Resources/native-tools") then return false end
+      local client_id = local_app_id(ctx, arguments, true)
+      if not client_id then return false end
+      launch(ctx, arguments, host, client_id)
+      return true
+    end
+  else
+    register("interdimux_macos_schedule", "Schedule", "Send text or a key to a local pane later", "schedule")
+    register("interdimux_macos_jobs", "Jobs", "Inspect or cancel scheduled sends", "jobs")
+    register("interdimux_macos_health", "Health", "Check Rex and Interdimux setup", "health")
+  end
 
   -- The app has a different client ID on each server. The helper names the
   -- destination, then a PID-targeted Apple Event asks this Mac's own connection

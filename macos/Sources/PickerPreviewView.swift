@@ -1,14 +1,27 @@
 import AppKit
 
 enum PickerGeometry {
-    static func panelFrame(in visible: NSRect) -> NSRect {
-        let width = max(0, min(1080, visible.width - 48))
-        let height = max(0, min(760, visible.height - 60))
-        let marginY = min(30, max(0, visible.height / 2))
-        let centeredY = visible.midY - height / 2
-        let preferredY = centeredY + min(45, max(0, visible.height * 0.04))
-        let y = min(max(visible.minY + marginY, preferredY), visible.maxY - marginY - height)
-        return NSRect(x: visible.midX - width / 2, y: y, width: width, height: height)
+    static let rowHeight: CGFloat = 38
+    static let directoryBarHeight: CGFloat = 40
+    static let maximumRows = 17
+    // Search header and divider, list insets, footer divider and footer.
+    private static let fixedHeight: CGFloat = 67 + 1 + 16 + 1 + 40
+    static let searchSize = NSSize(width: 1020, height: fixedHeight + CGFloat(maximumRows) * rowHeight)
+
+    // Anchor the search field. Only the bottom edge follows the result count.
+    // Preview has its own wider frame so it doesn't steal the result column.
+    static func panelFrame(in visible: NSRect, rows: Int = maximumRows, preview: Bool = false,
+                           directory: Bool = false) -> NSRect {
+        let width = max(0, min(preview ? 1352 : searchSize.width, visible.width - 48))
+        let maximum = max(0, min(searchSize.height + directoryBarHeight, visible.height - 60))
+        // Keep enough room for the empty-state message without growing the
+        // panel when the final match disappears.
+        let target = fixedHeight + rowHeight * CGFloat(min(maximumRows, max(3, rows)))
+            + (directory ? directoryBarHeight : 0)
+        let height = preview ? maximum : min(target, maximum)
+        let top = min(visible.maxY - min(30, visible.height / 2),
+                      visible.midY + maximum / 2 + min(42, visible.height * 0.045))
+        return NSRect(x: visible.midX - width / 2, y: top - height, width: width, height: height)
     }
 
     static func contentFrames(in bounds: NSRect, preview: Bool) -> (list: NSRect, preview: NSRect) {

@@ -121,6 +121,8 @@ elif 'switch-client' not in args:
                 del environment[name]
         environment.update({
             'TERM': 'xterm-256color',
+            # Keep the deliberate missing-fzf error out of the user's Health report.
+            'XDG_STATE_HOME': str(root / 'state'),
             'PATH': str(root) + os.pathsep + os.environ.get('PATH', '/usr/bin:/bin'),
             'INTERDIMUX_FZF_BIN': str(root / 'missing-fzf') if fail else fzf,
             'INTERDIMUX_REX_BIN': str(root / 'rex'),

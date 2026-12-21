@@ -84,6 +84,8 @@ touch "$bundle/Contents/Resources/socket-trigger"
 # picker accepts interdimux-picker://prewarm and --prewarm and stays hidden.
 # Older bundles lack it, so loading the configuration never shows them.
 touch "$bundle/Contents/Resources/prewarm"
+# The shared Rex palette can route directly to each native tool.
+touch "$bundle/Contents/Resources/native-tools"
 
 # Find this bundle's resident picker before the swap. A picker launched from
 # the new bundle in between is then not a candidate, so it is not stopped.

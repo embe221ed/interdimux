@@ -26,12 +26,17 @@ mod actions;
 mod dashboard;
 #[path = "mac_picker_directories.rs"]
 mod directories;
+#[path = "mac_picker_health.rs"]
+mod health;
 #[path = "mac_picker_index.rs"]
 mod index;
+#[path = "mac_picker_matches.rs"]
+mod matches;
+use matches::{Field::{Detail, Hidden, Name, Path as RowPath, Subtitle, Title}, Mapping};
 #[path = "mac_picker_remote.rs"]
 mod remote;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SearchField {
     #[default]
     All,
@@ -158,6 +163,7 @@ struct Candidate {
     // Only value()/preview output renders a safe display copy.
     path: String,
     current: bool,
+    mapping: Mapping,
     search: String,
     name_search: String,
     command_search: String,
@@ -504,7 +510,6 @@ struct Picker {
     // True until this process has served its first successful open (cold helper).
     first_open: bool,
     dashboard: Value,
-    terminal_tools_available: bool,
     action_filter: String,
 }
 
@@ -568,7 +573,6 @@ impl Picker {
             open_timing_ms: json!({}),
             first_open: true,
             dashboard: dashboard::counts(&[], 0),
-            terminal_tools_available: false,
             action_filter: String::new(),
         }
     }
@@ -598,7 +602,6 @@ impl Picker {
         self.allow_create = true;
         self.pending_create = None;
         self.open_timing_ms = json!({});
-        self.terminal_tools_available = false;
         if let Some(path) = &self.fixture {
             let rows = read_fixture(path)?;
             self.directories.fixture_catalog = rows
@@ -685,7 +688,6 @@ impl Picker {
                 }
             }
             self.context = Some(context);
-            self.update_terminal_tools();
             self.prefill_clients();
         }
         self.opened = true;
@@ -746,7 +748,6 @@ impl Picker {
             self.directories.loaded = false;
             self.preferred_session_id = previous_session(&snapshot);
             self.snapshot = Some(snapshot);
-            self.update_terminal_tools();
         }
         Ok(())
     }
@@ -879,14 +880,6 @@ impl Picker {
         // its create token before the frontend can send Enter or re-query.
         self.pending_create = None;
         Ok(true)
-    }
-
-    fn update_terminal_tools(&mut self) {
-        self.terminal_tools_available = self
-            .context
-            .as_ref()
-            .zip(self.snapshot.as_ref())
-            .is_some_and(|(context, snapshot)| dashboard::origin(context, snapshot).is_ok());
     }
 
     fn update_lazy_projects(&mut self) -> Result<(), String> {
@@ -1140,12 +1133,23 @@ impl Picker {
         let mut stack = siblings(roots);
         let mut rows = Vec::with_capacity(MAX_ROWS - remaining);
         let mut shown_matches = 0;
+        let mut highlights = matches::Highlights::new(&mut self.ranking_matcher, self.search_field);
         while let Some(index) = stack.pop() {
             let context_only = ranks[index] == usize::MAX;
             if !context_only {
                 shown_matches += 1;
             }
-            rows.push(self.rows[index].value(context_only));
+            let row = &self.rows[index];
+            let mut value = row.value(context_only);
+            if !context_only && !empty_query {
+                let (matcher, offset) = if index < self.local_len {
+                    (&self.matcher, 0)
+                } else {
+                    (self.remote_matcher.as_ref().expect("indexed remote row"), self.local_len)
+                };
+                highlights.apply(index, offset, matcher, row, &mut value);
+            }
+            rows.push(value);
             stack.extend(siblings(&self.hierarchy.children[index]));
         }
         if matched == 0 && host == HostFilter::Any
@@ -1176,8 +1180,6 @@ impl Picker {
                 self.pending_create = Some((target_id, self.query.clone()));
             }
         }
-        let mut dashboard = self.dashboard.clone();
-        dashboard["terminal_tools_available"] = json!(self.terminal_tools_available);
         let mut response = json!({"id":id,"type":"results","total":total,
             "matched":matched,"shown_matches":shown_matches,"preferred_id":preferred_id,
             "attention_count":self.attention_count,
@@ -1192,7 +1194,7 @@ impl Picker {
             "elapsed_ms":started.elapsed().as_secs_f64()*1000.0});
         // Move the assembled row objects into the envelope without copying their fields.
         response["rows"] = Value::Array(rows);
-        response["dashboard"] = dashboard;
+        response["dashboard"] = self.dashboard.clone();
         if !self.remote_hosts.is_empty() {
             response["remote_hosts"] = json!(self.remote_hosts);
         }
@@ -1367,12 +1369,21 @@ impl Picker {
                 "text":text.lines().take(lines as usize).collect::<Vec<_>>().join("\n")}),
             );
         }
+        // Health and the local job store must work even when opening the
+        // workspace failed. Schedule and navigation still require a live catalog.
+        if operation == "dashboard_action" {
+            self.pending_create = None;
+            if self.fixture.is_some() {
+                return Err("Fixture mode never performs Rex dashboard actions".into());
+            }
+            return dashboard::run(self, id, request);
+        }
         if !self.opened {
             return Err("Open the picker first".into());
         }
         if matches!(
             operation,
-            "query" | "load_projects" | "refresh" | "directories" | "action" | "dashboard_action"
+            "query" | "load_projects" | "refresh" | "directories" | "action"
         ) {
             // Even a rejected new query invalidates the prior create choice.
             self.pending_create = None;
@@ -1438,26 +1449,6 @@ impl Picker {
                 let changed = self.update_remote_sessions(reply)?;
                 Ok(json!({"id":id,"type":operation,"pending":self.include_remote && self.remote_catalog.pending(),"changed":changed}))
             }
-            "dashboard_action" => {
-                if self.fixture.is_some() {
-                    return Err("Fixture mode never performs Rex dashboard actions".into());
-                }
-                let operation = request["operation"]
-                    .as_str()
-                    .ok_or("Choose a dashboard action")?;
-                let mut response = dashboard::run(
-                    self.context.as_ref().ok_or("Open the picker first")?,
-                    self.snapshot.as_ref().ok_or("Refresh the picker first")?,
-                    operation,
-                )?;
-                let response_object = response
-                    .as_object_mut()
-                    .ok_or("Invalid dashboard response")?;
-                response_object.insert("id".into(), json!(id));
-                response_object.insert("type".into(), json!("action_done"));
-                response_object.insert("operation".into(), json!(operation));
-                Ok(response)
-            }
             "query" | "load_projects" => {
                 let query = request["query"].as_str().ok_or("query must be a string")?;
                 if query.len() > MAX_QUERY {
@@ -1483,10 +1474,10 @@ impl Picker {
                     .unwrap_or("");
                 if !matches!(
                     action_filter,
-                    "" | "rename" | "close" | "swap" | "zoom" | "send"
+                    "" | "rename" | "close" | "swap" | "zoom" | "send" | "schedule"
                 ) {
                     return Err(
-                        "action_filter must be empty, rename, close, swap, zoom, or send".into(),
+                        "action_filter must be empty, rename, close, swap, zoom, send, or schedule".into(),
                     );
                 }
                 let allow_create = request
@@ -1864,6 +1855,7 @@ fn collapse_single_panes(mut rows: Vec<Candidate>, tree: &Hierarchy) -> Vec<Cand
                 detail.push(value);
             }
         }
+        Mapping::combine(window, pane, &detail);
         window.detail = detail.join(" · ");
         window.search.push(' ');
         window.search.push_str(&pane.search);
@@ -1939,6 +1931,7 @@ fn append_remote_rows(rows: &mut Vec<Candidate>, session: &remote::RemoteSession
     let host = clean(&session.info.host);
     let label = clean(&session.info.label);
     let root_id = session.info.row_id();
+    let mut mapping = Mapping::default();
     rows.push(Candidate {
         id: root_id.clone(),
         kind: "session".into(),
@@ -1946,8 +1939,9 @@ fn append_remote_rows(rows: &mut Vec<Candidate>, session: &remote::RemoteSession
         name: label.clone(),
         subtitle: host.clone(),
         current: origin.is_some(),
-        search: format!("{label} {host}"),
-        name_search: label.clone(),
+        search: mapping.join(SearchField::All, &[(Title, &label), (Subtitle, &host)]),
+        name_search: mapping.join(SearchField::Name, &[(Title, &label)]),
+        mapping,
         target: Some(Target::Rex { session_id: session.info.session_id.clone(), window_id: None, block_id: None }),
         remote_session: Some(route.clone()),
         remote_stale: session.stale,
@@ -1981,6 +1975,8 @@ fn append_remote_rows(rows: &mut Vec<Candidate>, session: &remote::RemoteSession
         });
         let command = clean(command);
         let detail = clean(if active_title.trim().is_empty() { &command } else { active_title });
+        let mut mapping = Mapping::default();
+        let command_field = if command == title { Title } else if command == detail { Detail } else { Hidden };
         rows.push(Candidate {
             id: window_id.clone(),
             parent_id: Some(root_id.clone()),
@@ -1991,9 +1987,12 @@ fn append_remote_rows(rows: &mut Vec<Candidate>, session: &remote::RemoteSession
             detail: detail.clone(),
             path: path.to_owned(),
             current,
-            search: format!("{title} {detail} {raw_label} {label} {host} {command} {}", clean(path)),
-            name_search: format!("{title} {detail} {raw_label} {label}"),
-            command_search: command,
+            search: mapping.join(SearchField::All, &[(Title, &title), (Detail, &detail), (Hidden, &raw_label),
+                (Hidden, &label), (Hidden, &host), (command_field, &command), (RowPath, &clean(path))]),
+            name_search: mapping.join(SearchField::Name, &[(Title, &title), (Detail, &detail),
+                (Hidden, &raw_label), (Hidden, &label)]),
+            command_search: mapping.join(SearchField::Command, &[(command_field, &command)]),
+            mapping,
             target: Some(Target::Rex {
                 session_id: session.info.session_id.clone(), window_id: Some(window.window_id.clone()), block_id: None,
             }),
@@ -2019,6 +2018,8 @@ fn append_remote_rows(rows: &mut Vec<Candidate>, session: &remote::RemoteSession
             };
             let pane_title = if active_title.trim().is_empty() { name.clone() } else { clean(active_title) };
             let focused = current && origin_block.map_or(pane.focused, |id| id == pane.block_id);
+            let mut mapping = Mapping::default();
+            let command_field = if command == name { Name } else if command == pane_title { Title } else { Detail };
             rows.push(Candidate {
                 id: pane_id.clone(),
                 parent_id: Some(window_id.clone()),
@@ -2029,9 +2030,12 @@ fn append_remote_rows(rows: &mut Vec<Candidate>, session: &remote::RemoteSession
                 detail: command.clone(),
                 path: path.to_owned(),
                 current: focused,
-                search: format!("{pane_title} {name} {raw_label} {title} {label} {host} {command} {}", clean(path)),
-                name_search: format!("{pane_title} {name} {raw_label} {title} {label}"),
-                command_search: format!("{command} {pane_title}"),
+                search: mapping.join(SearchField::All, &[(Title, &pane_title), (Name, &name), (Hidden, &raw_label),
+                    (Hidden, &title), (Hidden, &label), (Hidden, &host), (command_field, &command), (RowPath, &clean(path))]),
+                name_search: mapping.join(SearchField::Name, &[(Title, &pane_title), (Name, &name),
+                    (Hidden, &raw_label), (Hidden, &title), (Hidden, &label)]),
+                command_search: mapping.join(SearchField::Command, &[(command_field, &command), (Title, &pane_title)]),
+                mapping,
                 target: Some(Target::Rex {
                     session_id: session.info.session_id.clone(),
                     window_id: Some(window.window_id.clone()),
@@ -2095,6 +2099,7 @@ fn snapshot_rows_timed(snapshot: &Snapshot, timing: &mut Value) -> Vec<Candidate
     let mut rows =
         Vec::with_capacity(snapshot.sessions.len() + snapshot.windows.len() + snapshot.panes.len());
     for (rank, session) in snapshot.sessions.iter().enumerate() {
+        let mut mapping = Mapping::default();
         rows.push((
             rank,
             Candidate {
@@ -2111,8 +2116,9 @@ fn snapshot_rows_timed(snapshot: &Snapshot, timing: &mut Value) -> Vec<Candidate
                 detail: String::new(),
                 path: session.path.clone(),
                 current: snapshot.current.session_key == session.key,
-                search: format!("{} {}", session.name, session.path),
-                name_search: session.name.clone(),
+                search: mapping.join(SearchField::All, &[(Title, &session.name), (RowPath, &session.path)]),
+                name_search: mapping.join(SearchField::Name, &[(Title, &session.name)]),
+                mapping,
                 command_search: String::new(),
                 target: Some(session.target.clone()),
                 pane_target: None,
@@ -2129,6 +2135,7 @@ fn snapshot_rows_timed(snapshot: &Snapshot, timing: &mut Value) -> Vec<Candidate
         let (rank, session) = sessions
             .get(window.session_key.as_str())
             .copied().unwrap_or((usize::MAX, ""));
+        let mut mapping = Mapping::default();
         rows.push((
             rank,
             Candidate {
@@ -2141,9 +2148,11 @@ fn snapshot_rows_timed(snapshot: &Snapshot, timing: &mut Value) -> Vec<Candidate
                 detail: String::new(),
                 path: window.path.clone(),
                 current: snapshot.current.window_key == window.key,
-                search: format!("{} {} {} {}", window.name, session, window.cmd, window.path),
-                name_search: format!("{} {session}", window.name),
+                search: mapping.join(SearchField::All, &[(Title, &window.name), (Hidden, session),
+                    (Detail, &window.cmd), (RowPath, &window.path)]),
+                name_search: mapping.join(SearchField::Name, &[(Title, &window.name), (Hidden, session)]),
                 command_search: window.cmd.clone(),
+                mapping,
                 target: Some(window.target.clone()),
                 pane_target: None,
                 pane_id: None,
@@ -2175,6 +2184,10 @@ fn snapshot_rows_timed(snapshot: &Snapshot, timing: &mut Value) -> Vec<Candidate
             &pane.cmd
         };
         let agent = agents.get(&pane.key);
+        let mut mapping = Mapping::default();
+        let agent_name = agent.map_or("", |a| a.name.as_str());
+        let state = agent.map_or("", |a| a.state.as_str());
+        let command_field = if command == pane.name { Name } else if command == title { Title } else { Detail };
         rows.push((
             rank,
             Candidate {
@@ -2187,20 +2200,13 @@ fn snapshot_rows_timed(snapshot: &Snapshot, timing: &mut Value) -> Vec<Candidate
                 detail: command.to_owned(),
                 path: pane.path.clone(),
                 current: snapshot.current.pane_key == pane.key,
-                search: format!(
-                    "{title} {} {session} {window} {command} {} {} {}",
-                    pane.name,
-                    pane.path,
-                    agent.map_or("", |a| a.name.as_str()),
-                    agent.map_or("", |a| a.state.as_str())
-                ),
+                search: mapping.join(SearchField::All, &[(Title, title), (Name, &pane.name), (Hidden, session),
+                    (Hidden, window), (command_field, command), (RowPath, &pane.path), (Hidden, agent_name), (Hidden, state)]),
                 target: Some(pane.target.clone()),
-                name_search: format!("{title} {} {session} {window}", pane.name),
-                command_search: format!(
-                    "{command} {title} {} {}",
-                    agent.map_or("", |a| a.name.as_str()),
-                    agent.map_or("", |a| a.state.as_str())
-                ),
+                name_search: mapping.join(SearchField::Name, &[(Title, title), (Name, &pane.name), (Hidden, session), (Hidden, window)]),
+                command_search: mapping.join(SearchField::Command, &[(command_field, command), (Title, title),
+                    (Hidden, agent_name), (Hidden, state)]),
+                mapping,
                 pane_target: None,
                 pane_id: Some(pane.key.clone()),
                 combined: false,
@@ -2218,9 +2224,9 @@ fn snapshot_rows_timed(snapshot: &Snapshot, timing: &mut Value) -> Vec<Candidate
             clean_in_place(&mut row.title);
             clean_in_place(&mut row.subtitle);
             clean_in_place(&mut row.detail);
-            clean_in_place(&mut row.search);
-            clean_in_place(&mut row.name_search);
-            clean_in_place(&mut row.command_search);
+            row.mapping.clean_column(SearchField::All, &mut row.search);
+            row.mapping.clean_column(SearchField::Name, &mut row.name_search);
+            row.mapping.clean_column(SearchField::Command, &mut row.command_search);
             row
         })
         .collect();
@@ -2278,40 +2284,41 @@ fn read_fixture(path: &PathBuf) -> Result<Vec<Candidate>, String> {
             _ => return Err("Fixture agent_state must be a known state or null".into()),
         };
         let agent_name = value["agent_name"].as_str().map(clean);
-        let search = value["search"].as_str().map(clean).unwrap_or_else(|| {
-            format!(
-                "{title} {} {subtitle} {detail} {path} {} {} {}",
-                value["name"].as_str().unwrap_or(""),
-                value["command"].as_str().unwrap_or(""),
-                agent_name.as_deref().unwrap_or(""),
-                agent_state.as_deref().unwrap_or("")
-            )
-        });
+        let mut mapping = Mapping::default();
+        let name = clean(value["name"].as_str().unwrap_or(""));
+        let explicit = |text: &str| {
+            if text == title { Title } else if text == name { Name }
+            else if text == detail { Detail } else if text == path { RowPath } else { Hidden }
+        };
+        let command = clean(value["command"].as_str().unwrap_or(""));
+        let search = if let Some(text) = value["search"].as_str() {
+            mapping.join(SearchField::All, &[(explicit(text), &clean(text))])
+        } else {
+            mapping.join(SearchField::All, &[(Title, &title), (Name, value["name"].as_str().unwrap_or("")),
+                (Hidden, &subtitle), (Detail, &detail), (RowPath, &path), (explicit(&command), value["command"].as_str().unwrap_or("")),
+                (Hidden, agent_name.as_deref().unwrap_or("")), (Hidden, agent_state.as_deref().unwrap_or(""))])
+        };
+        let name_search = if let Some(text) = value["search_name"].as_str() {
+            mapping.join(SearchField::Name, &[(explicit(text), &clean(text))])
+        } else {
+            mapping.join(SearchField::Name, &[(Title, value["title"].as_str().unwrap_or("")), (Name, value["name"].as_str().unwrap_or(""))])
+        };
+        let cmd = if value["command"].is_string() { &command } else if detail.is_empty() { &subtitle } else { &detail };
+        let command_search = mapping.join(SearchField::Command, &[(explicit(cmd), cmd)]);
         rows.push(Candidate {
             id: id.into(),
             parent_id,
             kind: kind.into(),
-            name: clean(value["name"].as_str().unwrap_or(&title)),
+            name: if value["name"].is_string() { name } else { title.clone() },
             title,
             subtitle,
             detail,
             path,
             current: value["current"].as_bool().unwrap_or(false),
             search,
-            name_search: value["search_name"].as_str().map(clean).unwrap_or_else(|| {
-                format!(
-                    "{} {}",
-                    value["title"].as_str().unwrap_or(""),
-                    value["name"].as_str().unwrap_or("")
-                )
-            }),
-            command_search: value["command"].as_str().map(clean).unwrap_or_else(|| {
-                if value["detail"].as_str().unwrap_or("").is_empty() {
-                    clean(value["subtitle"].as_str().unwrap_or(""))
-                } else {
-                    clean(value["detail"].as_str().unwrap_or(""))
-                }
-            }),
+            name_search,
+            command_search,
+            mapping,
             target: None,
             pane_target: None,
             pane_id: (kind == "pane").then(|| id.to_owned()),
@@ -2458,6 +2465,74 @@ mod tests {
             .iter()
             .map(|row| row["id"].as_str().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn mac_picker_match_positions_follow_the_ranked_field_and_query() {
+        let fixture = Fixture::new(json!([
+            {"id":"s","kind":"session","title":"Release"},
+            {"id":"w","kind":"window","parent_id":"s","title":"Publish packages",
+                "command":"unlisted","path":"/srv/publish"},
+        ]));
+        let mut picker = fixture.picker();
+        picker.request(&json!({"id":1,"type":"open"}));
+        let search = |picker: &mut Picker, query: &str, field: &str| picker.request(
+            &json!({"id":2,"type":"query","query":query,"scope":"window","search_field":field})
+        );
+        for (text, field, expected) in [
+            ("l: pblsh", "name", json!({"title":[0,1,2,2,5,2]})),
+            ("'bl 'ubl", "name", json!({"title":[1,3]})),
+            ("publish", "path", json!({"path":[5,7]})),
+            ("srv packages", "all", json!({"title":[8,8],"path":[1,3]})),
+            ("unlisted", "command", Value::Null),
+            ("unlisted", "all", Value::Null),
+            ("!absent", "name", Value::Null),
+            ("l:", "all", Value::Null),
+            ("", "all", Value::Null),
+        ] {
+            let result = search(&mut picker, text, field);
+            assert_eq!(result_ids(&result), ["s","w"], "{text}");
+            assert_eq!(result["preferred_id"], "w", "{text}");
+            assert!(result["rows"][0].get("matches").is_none());
+            assert_eq!(result["rows"][1]["matches"], expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn mac_picker_match_positions_use_whole_graphemes_in_utf16() {
+        let fixture = Fixture::new(json!([
+            {"id":"s","kind":"session","title":"👩🏽‍💻 東京 e\u{301}clair"},
+            {"id":"d","kind":"directory","title":"東京","name":"東京","path":"/src/東京"}
+        ]));
+        let mut picker = fixture.picker();
+        picker.request(&json!({"id":1,"type":"open"}));
+        for (text, expected) in [
+            ("東京", json!([8,2])), ("ecl", json!([11,4])), ("👩", json!([0,7])),
+        ] {
+            let result = query(&mut picker, text, "session");
+            assert_eq!(result["rows"][0]["matches"]["title"], expected, "{text}");
+        }
+        let project = query(&mut picker, "東京", "directory");
+        assert_eq!(project["rows"][0]["matches"], json!({"title":[0,2]}));
+    }
+
+    #[test]
+    fn mac_picker_match_positions_follow_escaped_paths_in_both_columns() {
+        let mut picker = Picker::new(None, empty_context());
+        let mut row = Candidate {
+            id: "s".into(), kind: "session".into(), title: "Work".into(),
+            path: "/src/\n\u{85}/東京".into(), ..Candidate::default()
+        };
+        row.search = row.mapping.join(SearchField::All, &[(Hidden, "a\u{85}b"), (RowPath, &row.path)]);
+        row.mapping.clean_column(SearchField::All, &mut row.search);
+        picker.replace(vec![row]).unwrap();
+        picker.opened = true;
+        for field in ["all", "path"] {
+            let result = picker.request(&json!({"id":2,"type":"query","query":"東京","search_field":field}));
+            let row = &result["rows"][0];
+            assert_eq!(row["path"], r"/src/\n\u{85}/東京");
+            assert_eq!(row["matches"], json!({"path":[14,2]}), "{field}");
+        }
     }
 
     #[test]
@@ -2634,6 +2709,7 @@ mod tests {
             if stage == 1 {
                 let renamed = query(&mut picker, "renamed-host", "session");
                 assert_eq!(renamed["rows"][0]["id"], "remote:h:s");
+                assert_eq!(renamed["rows"][0]["matches"], json!({"subtitle":[0,12]}));
                 assert_eq!(renamed["rows"][0]["stale"], true);
             }
         }
@@ -2950,11 +3026,13 @@ mod tests {
         assert_eq!(editor["detail"], "Editing project metadata");
         assert_eq!(editor["path"], "/home/dev/project");
         assert_eq!(editor["host"], "devbox");
+        assert!(editor.get("matches").is_none(), "only the old window label matched");
         assert_eq!(query(&mut picker, "deadbeef", "window")["rows"][1]["title"], "Window deadbeef");
 
         let command = picker.request(&json!({"id":3,"type":"query","query":"nvim","scope":"pane","search_field":"command"}));
         assert_eq!(command["matched"], 1);
         assert_eq!(command["rows"][1]["block_id"], "block:editor");
+        assert_eq!(command["rows"][1]["matches"], json!({"title":[0,4]}));
     }
 
     #[test]
@@ -2972,12 +3050,12 @@ mod tests {
         let mut picker = fixture.picker();
         let opened = picker.request(&json!({"id":1,"type":"open"}));
         assert_eq!(opened["rows"].as_array().unwrap().len(), MAX_ROWS);
-        let expected = json!({"sessions":1,"tabs":150,"panes":150,"attention":30,"projects":1,"terminal_tools_available":false});
+        let expected = json!({"sessions":1,"tabs":150,"panes":150,"attention":30,"projects":1});
         assert_eq!(opened["dashboard"], expected);
         let filtered = query(&mut picker, "^no-match$", "attention");
         assert_eq!(filtered["matched"], 0);
         assert_eq!(filtered["dashboard"], expected);
-        for operation in ["next-agent", "schedule", "jobs", "health"] {
+        for operation in ["next-agent", "schedule", "jobs", "job-output", "cancel-job", "health"] {
             let denied =
                 picker.request(&json!({"id":3,"type":"dashboard_action","operation":operation}));
             assert_eq!(denied["type"], "error");
@@ -2987,7 +3065,7 @@ mod tests {
         let refreshed = picker.request(&json!({"id":4,"type":"refresh"}));
         assert_eq!(
             refreshed["dashboard"],
-            json!({"sessions":0,"tabs":0,"panes":0,"attention":0,"projects":0,"terminal_tools_available":false})
+            json!({"sessions":0,"tabs":0,"panes":0,"attention":0,"projects":0})
         );
     }
 
@@ -3001,7 +3079,7 @@ mod tests {
         ]));
         let mut picker = fixture.picker();
         picker.request(&json!({"id":1,"type":"open"}));
-        for action in ["rename", "close", "swap", "zoom", "send"] {
+        for action in ["rename", "close", "swap", "zoom", "schedule", "send"] {
             let result = picker.request(&json!({"id":2,"type":"query","query":"needle","scope":"all","action_filter":action}));
             assert_eq!(result["action_filter"], action);
             assert_eq!(result["matched"], 1);
@@ -3500,8 +3578,15 @@ mod tests {
             assert_eq!(scoped["preferred_id"], "w");
             assert_eq!(scoped["rows"][1]["context_only"], false);
         }
-        for needle in ["日本語", "task-42", "deep/review"] {
-            assert_eq!(query(&mut picker, needle, "pane")["preferred_id"], "w");
+        for (needle, expected) in [
+            ("日本語", json!({"detail":[9,3]})),
+            ("task-42", json!({"detail":[37,7]})),
+            ("deep/review", json!({"path":[11,11]})),
+            ("approve", Value::Null),
+        ] {
+            let result = query(&mut picker, needle, "pane");
+            assert_eq!(result["preferred_id"], "w");
+            assert_eq!(result["rows"][1]["matches"], expected, "{needle}");
         }
         for operation in ["close", "send", "create-session", "preview"] {
             let denied = picker.request(&json!({"id":9,"type":"action","operation":operation,
@@ -3952,6 +4037,12 @@ mod tests {
         let action = combined.action_selection().unwrap();
         assert_eq!(Some(action.target), combined.target);
         assert_eq!(action.pane_target.as_ref(), combined.activation_target());
+        picker.opened = true;
+        let split = query(&mut picker, "second", "pane");
+        assert_eq!(split["preferred_id"], "block:a2");
+        assert_eq!(split["rows"][2]["matches"], json!({"name":[0,6]}));
+        let parent = query(&mut picker, "old", "window");
+        assert!(parent["rows"].as_array().unwrap().iter().all(|row| row.get("matches").is_none()));
     }
 
     #[test]

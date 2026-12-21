@@ -244,7 +244,17 @@ struct TriggerTests {
         try check(ignored?.context == ["client_id": "app"] && ignored?.telemetry == PickerTriggerTelemetry(),
                   "Unknown keys, empty values and hostile telemetry must be dropped, not refuse the trigger")
 
+        // A trigger can navigate to a tool, never fill in or submit an action.
+        for transport in [PickerTrigger.Transport.appleEvent, .socket] {
+            for name in ["schedule", "jobs", "health", "rename", "close", "swap", "zoom", "send", "attention", "projects"] {
+                let url = "interdimux-picker://\(name)?client_id=app&target_id=1&value=hello&when=now&confirm=true"
+                let trigger = PickerTrigger.parse(url, transport: transport)
+                try check(trigger?.host.rawValue == name && trigger?.context == ["client_id": "app"],
+                          "Tool URLs are for navigation only: \(name)")
+            }
+        }
         for rejected in ["https://open?client_id=app", "interdimux://open?client_id=app", "interdimux-picker://quit",
+                         "interdimux-picker://cancel-job", "interdimux-picker://job-output",
                          "interdimux-picker://PREWARM", "interdimux-picker://OPEN?client_id=app", "interdimux-picker:open",
                          "", "not a url"] {
             try check(previousParse(rejected) == nil && PickerTrigger.parse(rejected, transport: .socket) == nil,

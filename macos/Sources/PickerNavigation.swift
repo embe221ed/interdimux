@@ -42,7 +42,7 @@ enum DashboardRoute: String, CaseIterable {
 
     var operation: String? {
         switch self {
-        case .rename, .close, .swap, .zoom, .send: return rawValue
+        case .rename, .close, .swap, .zoom, .send, .schedule: return rawValue
         default: return nil
         }
     }
@@ -55,7 +55,6 @@ enum DashboardRoute: String, CaseIterable {
         default: return 0
         }
     }
-    var isExternalAction: Bool { [.nextAgent, .schedule, .jobs, .health].contains(self) }
     var title: String {
         switch self {
         case .switch: return "Switch"

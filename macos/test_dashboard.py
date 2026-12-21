@@ -13,7 +13,10 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="interdimux-dashboard-tests-") as directory:
         binary = Path(directory) / "dashboard-tests"
-        sources = sorted(path for path in (root / "Sources").glob("*.swift") if path.name != "main.swift")
+        sources = [root / "Sources" / name for name in (
+            "Backend.swift", "TreeLayout.swift", "PickerNavigation.swift", "PickerView.swift",
+            "PickerPreviewView.swift", "DashboardModel.swift", "DashboardView.swift",
+        )]
         subprocess.run(["xcrun", "swiftc", *map(str, sources), str(root / "Tests/DashboardTests.swift"),
                         "-framework", "AppKit", "-o", str(binary)], check=True)
         subprocess.run([str(binary), *([str(args.capture.resolve())] if args.capture else [])], check=True, timeout=20)

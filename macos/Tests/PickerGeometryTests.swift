@@ -40,7 +40,10 @@ struct PickerGeometryTests {
             let frame = PickerGeometry.panelFrame(in: screen)
             try check(contains(screen, frame), "Panel escapes visible screen: \(screen) -> \(frame)")
             try check(frame.width >= 0 && frame.height >= 0, "Panel has a negative dimension")
-            try check(frame.width <= 1080 && frame.height <= 760, "Panel exceeds preferred size")
+            try check(frame.width <= 1020 && frame.height <= 771, "Panel exceeds preferred size")
+            let expanded = PickerGeometry.panelFrame(in: screen, preview: true, directory: true)
+            try check(contains(screen, expanded) && expanded.maxY == frame.maxY,
+                      "Preview must fit the screen without moving the search field")
             try check(abs(frame.midX - screen.midX) < 0.001, "Panel is not horizontally centered")
             if screen.width >= 48 {
                 try check(frame.minX >= screen.minX + 24 && frame.maxX <= screen.maxX - 24,
@@ -51,12 +54,25 @@ struct PickerGeometryTests {
                           "Upward placement consumes the screen margin")
             }
         }
-        try check(PickerGeometry.panelFrame(in: screens[0]).size == NSSize(width: 1080, height: 760),
-                  "Large screens should use the requested 1080 × 760 panel")
+        try check(PickerGeometry.panelFrame(in: screens[0]).size == NSSize(width: 1020, height: 771),
+                  "Large screens should fit 17 complete rows")
+        let small = PickerGeometry.panelFrame(in: screens[0], rows: 1)
+        let many = PickerGeometry.panelFrame(in: screens[0], rows: 100)
+        let preview = PickerGeometry.panelFrame(in: screens[0], rows: 1, preview: true)
+        let projects = PickerGeometry.panelFrame(in: screens[0], rows: 17, directory: true)
+        try check(many == PickerGeometry.panelFrame(in: screens[0], rows: 17)
+                  && many.height - PickerGeometry.panelFrame(in: screens[0], rows: 12).height == 5 * 38
+                  && projects.height == 811 && projects.maxY == many.maxY
+                  && preview.size == NSSize(width: 1352, height: 811),
+                  "Search, projects and preview should preserve the extra five rows")
+        try check(small.height == 239 && small == PickerGeometry.panelFrame(in: screens[0], rows: 0),
+                  "An empty search must not expand the last few matches")
+        try check(small.maxY == many.maxY && small.height < many.height && preview.maxY == many.maxY
+                  && preview.width > many.width, "Search field must remain anchored as results and preview change")
 
         // At the minimum supported panel width, opening the preview must leave
         // enough room for the deepest tree identity. Hiding restores all width.
-        for width: CGFloat in [0, 200, 321, 500, 672, 720, 1080] {
+        for width: CGFloat in [0, 200, 321, 500, 672, 720, 1020, 1080, 1352] {
             let bounds = NSRect(x: 0, y: 0, width: width, height: 520)
             let hidden = PickerGeometry.contentFrames(in: bounds, preview: false)
             try check(hidden.list == bounds && hidden.preview == .zero, "Hidden preview consumes list width")

@@ -29,6 +29,7 @@ private struct Scenario {
     let preview: Bool
     var empty = false
     var light = false
+    var search: [String: Any]?
 }
 
 @main
@@ -45,24 +46,49 @@ struct RenderFixture {
         let json = try JSONSerialization.jsonObject(with: Data(contentsOf: fixture)) as! [String: Any]
         let values = json["rows"] as! [[String: Any]]
         let items = values.compactMap(PickerItem.init)
-        let wide = NSSize(width: 1080, height: 760)
+        let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let wide = PickerGeometry.panelFrame(in: screen, rows: items.count).size
+        let projects = items.filter { $0.kind == "directory" }
+        let projectSize = PickerGeometry.panelFrame(in: screen, rows: projects.count, directory: true).size
+        let previewSize = PickerGeometry.panelFrame(in: screen, preview: true).size
         let narrow = NSSize(width: 720, height: 620)
         let darkPalette = (Palette.background.usingColorSpace(.sRGB)!, Palette.text.usingColorSpace(.sRGB)!, Palette.accent.usingColorSpace(.sRGB)!)
         let lightPalette = (NSColor(srgbRed: 0.98, green: 0.97, blue: 0.94, alpha: 1),
                             NSColor(srgbRed: 0.15, green: 0.16, blue: 0.17, alpha: 1),
                             NSColor(srgbRed: 0.60, green: 0.24, blue: 0.08, alpha: 1))
-        let scenarios = [
+        var scenarios = [
             Scenario(name: "wide-tree", size: wide, projects: false, preview: false),
-            Scenario(name: "wide-tree-preview", size: wide, projects: false, preview: true),
-            Scenario(name: "wide-projects", size: wide, projects: true, preview: false),
-            Scenario(name: "wide-projects-preview", size: wide, projects: true, preview: true),
+            Scenario(name: "wide-tree-preview", size: previewSize, projects: false, preview: true),
+            Scenario(name: "wide-projects", size: projectSize, projects: true, preview: false),
+            Scenario(name: "wide-projects-preview", size: previewSize, projects: true, preview: true),
             Scenario(name: "narrow-tree-preview", size: narrow, projects: false, preview: true),
             Scenario(name: "narrow-projects-preview", size: narrow, projects: true, preview: true),
             Scenario(name: "narrow-empty-preview", size: narrow, projects: true, preview: true, empty: true),
             Scenario(name: "wide-tree-light", size: wide, projects: false, preview: false, light: true)
         ]
+        if let searches = json["searches"] as? [String: [String: Any]] {
+            for name in ["quick-jump", "match-path", "match-unicode"] {
+                guard let response = searches[name], let rows = response["rows"] as? [[String: Any]] else { continue }
+                let size = PickerGeometry.panelFrame(in: screen, rows: rows.count).size
+                for light in [false, true] {
+                    scenarios.append(Scenario(name: light ? name + "-light" : name, size: size, projects: false,
+                                              preview: false, light: light, search: response))
+                }
+            }
+        } else {
+            // Keep the original static sample available without a compiled helper.
+            var branch = values.filter { ["session:remote", "window:release"].contains($0["id"] as? String ?? "") }
+            if branch.count == 2, branch.last?["title"] as? String == "Publish packages" {
+                branch[0]["context_only"] = true
+                let size = PickerGeometry.panelFrame(in: screen, rows: branch.count).size
+                scenarios.append(Scenario(name: "quick-jump", size: size, projects: false, preview: false,
+                                          search: ["query": "pblsh", "matched": 1, "total": items.count, "rows": branch]))
+            }
+        }
         for scenario in scenarios {
-            let rows = FixtureRows(scenario.empty ? [] : items.filter { ($0.kind == "directory") == scenario.projects })
+            let search = scenario.search
+            let results = (search?["rows"] as? [[String: Any]])?.compactMap(PickerItem.init)
+            let rows = FixtureRows(results ?? (scenario.empty ? [] : scenario.projects ? projects : items))
             let frame = NSRect(origin: .zero, size: scenario.size)
             // No orderFront, activation or app run loop: bitmap rendering uses
             // the same AppKit view tree without presenting a desktop window.
@@ -79,18 +105,24 @@ struct RenderFixture {
             content.empty.isHidden = !scenario.empty
             content.emptyTitle.stringValue = "No matching projects"
             content.emptyDetail.stringValue = "Try Deep search or open another folder with ⌘O."
-            content.search.stringValue = scenario.empty ? "not-a-real-project" : ""
-            content.clear.isHidden = !scenario.empty
-            content.updateHosts(Array(Set(items.compactMap(\.host))).sorted())
-            content.count.stringValue = "\(rows.items.count) \(scenario.projects ? "projects" : "results")"
-
-            for (index, scope) in content.scopes.enumerated() { scope.chosen = index == (scenario.projects ? 5 : 0) }
+            content.search.stringValue = search?["query"] as? String ?? (scenario.empty ? "not-a-real-project" : "")
+            content.clear.isHidden = content.search.stringValue.isEmpty
+            content.hosts = Array(Set((items + rows.items).compactMap(\.host))).sorted()
+            if let matched = search?["matched"] as? Int, let total = search?["total"] as? Int {
+                content.count.stringValue = "\(matched) of \(total)"
+            } else {
+                content.count.stringValue = "\(rows.items.count) \(scenario.projects ? "projects" : "results")"
+            }
+            content.scopeIndex = scenario.projects ? 5 : search?["scope"] as? String == "window" ? 2 : 0
+            content.fieldIndex = PickerView.fields.firstIndex { $0.1 == search?["search_field"] as? String } ?? 0
             let attentionCount = items.filter(\.attention).count
-            content.scopes[4].waiting = attentionCount
+            content.waiting = attentionCount
             content.setDirectoryVisible(scenario.projects)
             content.setDirectoryLocation(path: scenario.projects ? "/Users/fixture/projects/company/platform/services/customer-experience" : nil, deep: false)
             content.setPreviewVisible(scenario.preview)
-            let selected = min(scenario.preview || scenario.projects ? 2 : 9, max(0, rows.items.count - 1))
+            let selected = search == nil ? min(scenario.preview || scenario.projects ? 2 : 9, max(0, rows.items.count - 1))
+                : rows.items.firstIndex { $0.id == search?["preferred_id"] as? String && !$0.contextOnly }
+                    ?? rows.items.firstIndex { !$0.contextOnly } ?? 0
             content.status.stringValue = scenario.empty ? "⌘O Open folder"
                 : scenario.projects ? "↩ Open project     ⌘→ Browse folder" : PickerView.location(in: rows.items, row: selected)
             if let item = rows.items.indices.contains(selected) ? rows.items[selected] : nil {

@@ -28,7 +28,11 @@ def main():
     parser.add_argument("--mode", choices=["reload", "note", "dashboard", "preview"], default="reload")
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--compact", action="store_true", help="Use a 680 × 560 picker or dashboard window.")
+    parser.add_argument("--matches", action="store_true",
+                        help="Alternate rv and rvi highlights on the same 100 results at 1020 × 771.")
     args = parser.parse_args()
+    if args.matches and (args.compact or args.mode not in ("note", "reload")):
+        parser.error("--matches requires a full-size note or reload picker")
     if args.compact and args.mode == "preview":
         parser.error("preview mode uses the preview column width")
     if args.runs < 1:
@@ -59,6 +63,8 @@ def main():
         command = [str(binary), args.mode]
         if args.compact:
             command.append("--compact")
+        if args.matches:
+            command.append("--matches")
         reports = []
         for _ in range(args.runs):
             result = subprocess.run(command, check=True, timeout=30, capture_output=True, text=True)

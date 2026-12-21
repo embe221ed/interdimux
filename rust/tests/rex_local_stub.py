@@ -20,6 +20,8 @@ Never contacts a server. Control files live in $IMUX_TEST_ROOT:
   exit_empty   exists: the server reports exit_empty
   no_app       exists: client.list has no app client
   local_tab    exists: include a tab with two panes for activation tests
+  job_tab      exists: include a single-pane tab for the scheduling tests
+  new_host     exists: the live recipient is now on a different physical server
   two_apps     exists: client.list has two local macOS app clients
   call_stall   seconds a `call` sleeps before replying
   call_error   exists: a `call` returns this in-band error text
@@ -102,6 +104,9 @@ def snapshot():
     if os.path.exists(path("local_tab")):
         windows.append({"window_id": "window:tab", "label": "Editor", "layers": [
             {"blocks": [{"block_id": "block:left"}, {"block_id": "block:right"}]}]})
+    if os.path.exists(path("job_tab")):
+        windows.append({"window_id": "window:job", "label": "Build", "layers": [
+            {"blocks": [{"block_id": "block:job"}]}]})
     return {"version": 1, "host_id": "local", "local_host_id": "local",
             "instance_id": text("instance", "instance:1"),
             "sessions": [{"session_id": "session:local", "label": "Local workspace"}],
@@ -196,10 +201,23 @@ def resident():
 
 def main():
     argv = sys.argv[1:]
+    if argv == ["--version"]:
+        emit("rex test stub")
+        return 0
     if "-e" in argv:
         script = argv[argv.index("-e") + 1]
         if "imux-local-connection" in script:
             return resident()
+        if "session.list" in script and "server.status" in script:
+            assert "client.action" not in script and "session.attach" not in script
+            log("spawns", f"health {os.getpid()}")
+            if text("mode") == "eof":
+                print("Rex disconnected", file=sys.stderr)
+                return 1
+            args = json.loads(argv[argv.index("--args") + 1])
+            emit({"instance_id": "instance:1", "api_revision": 31,
+                  "clients": clients(), "sessions": 1, "origin": args["session_id"] == "session:local"})
+            return 0
         log("spawns", f"other {os.getpid()}")
         return 1
     if "do" in argv and "-" in argv:
@@ -207,6 +225,19 @@ def main():
         source = sys.stdin.read()
         if "return {clients=clients,snapshot=" in source:
             emit({"clients": clients(), "snapshot": snapshot()})
+        elif "local request = rex.args.request" in source and os.path.exists(path("job_tab")):
+            request = json.loads(argv[argv.index("--args") + 1])["request"]
+            log("job-requests", json.dumps(request))
+            if request["operation"] == "schedule-target":
+                assert request["target"] == {"session_id": "session:local", "window_id": "window:job",
+                                             "block_id": "block:job"}
+                host = "new" if os.path.exists(path("new_host")) else "local"
+                emit({"backend": "rex", "label": "Local / Build / Shell",
+                      "target": {"session_id": "session:local", "block_id": "block:job"},
+                      "guard": {"host_id": host, "instance_id": "instance:1"}})
+            else:
+                assert request["operation"] == "job-send"
+                emit({"sent": 1})
         elif "client.perform" in source:
             args = json.loads(argv[argv.index("--args") + 1])
             assert args["check_client"] and "--session" not in argv

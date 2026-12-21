@@ -41,6 +41,9 @@ struct PickerItem: Equatable {
     let detail: String
     let agentState: String?
     let attention: Bool
+    // Include query-dependent spans in synthesized equality. Two replies can
+    // have identical visible text but highlight different letters.
+    private var matches: [String: [Int]]?
     // Only the selected row queries this tiny list; allocating a hash table
     // for every search result costs more than its occasional linear lookup.
     let actions: [String]
@@ -67,7 +70,34 @@ struct PickerItem: Equatable {
         detail = value["detail"] as? String ?? ""
         agentState = value["agent_state"] as? String
         attention = value["attention"] as? Bool ?? false
+        matches = contextOnly ? nil : value["matches"] as? [String: [Int]]
         actions = value["actions"] as? [String] ?? []
+    }
+
+    @discardableResult
+    mutating func clearMatches() -> Bool {
+        guard matches != nil else { return false }
+        matches = nil
+        return true
+    }
+
+    func hasSameMatches(for field: String, as previous: PickerItem) -> Bool {
+        matches?[field] == previous.matches?[field]
+    }
+
+    // The helper sends UTF-16 location/length pairs in each original field.
+    // Validate only the fields displayed by a visible cell.
+    func matchRanges(for field: String, in text: String) -> [NSRange] {
+        guard let pairs = matches?[field], !pairs.isEmpty, pairs.count.isMultiple(of: 2) else { return [] }
+        let source = text as NSString
+        var ranges: [NSRange] = []
+        for i in stride(from: 0, to: pairs.count, by: 2) {
+            let start = pairs[i], length = pairs[i + 1]
+            guard start >= 0, length > 0, start <= source.length, length <= source.length - start else { continue }
+            let range = NSRange(location: start, length: length)
+            if source.rangeOfComposedCharacterSequences(for: range) == range { ranges.append(range) }
+        }
+        return ranges
     }
 
     var symbol: String {

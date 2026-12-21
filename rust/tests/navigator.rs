@@ -59,6 +59,8 @@ impl Fixture {
             .env_remove("TMUX")
             .env_remove("TMUX_PANE")
             .env_remove("INTERDIMUX_CLIENT")
+            // The deliberately stale target belongs only in this test's Health report.
+            .env("XDG_STATE_HOME", self.dir.join("state"))
             .env("INTERDIMUX_ORDER", "index")
             .env("INTERDIMUX_COLS", "160")
             .env("INTERDIMUX_FZF_BIN", self.dir.join("fzf"));

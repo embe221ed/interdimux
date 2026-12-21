@@ -5,7 +5,6 @@ private final class DashboardDocument: NSView {
 }
 
 private final class DashboardAttentionButton: NSButton {
-    // Keep this action's hit target and header layout stable as counts change.
     private var caption = "Agents"
     private var hasWaitingAgents = false
     private static let style: NSParagraphStyle = {
@@ -31,15 +30,22 @@ private final class DashboardAttentionButton: NSButton {
 
     override func draw(_ dirtyRect: NSRect) {
         let tint = hasWaitingAgents || isHighlighted ? Palette.accent : Palette.secondary
-        let arrowX = bounds.maxX - 5
+        let arrowX = bounds.maxX - 10
         let arrow = NSBezierPath()
         arrow.move(to: NSPoint(x: arrowX - 3, y: bounds.midY - 3))
         arrow.line(to: NSPoint(x: arrowX, y: bounds.midY))
         arrow.line(to: NSPoint(x: arrowX - 3, y: bounds.midY + 3))
         arrow.lineWidth = 1.3
+        arrow.lineJoinStyle = .round
+        if hasWaitingAgents || isHighlighted {
+            let width = min(bounds.width, ceil((caption as NSString).size(withAttributes: [.font: Self.textFont]).width) + 32)
+            tint.withAlphaComponent(isHighlighted ? 0.21 : 0.11).setFill()
+            NSBezierPath(roundedRect: NSRect(x: bounds.maxX - width, y: 1, width: width, height: bounds.height - 2),
+                         xRadius: 13, yRadius: 13).fill()
+        }
         tint.setStroke()
         arrow.stroke()
-        (caption as NSString).draw(in: NSRect(x: 0, y: bounds.midY - 8, width: max(0, arrowX - 9), height: 17),
+        (caption as NSString).draw(in: NSRect(x: 0, y: bounds.midY - 8, width: max(0, arrowX - 10), height: 17),
                                    withAttributes: [.font: Self.textFont, .foregroundColor: tint, .paragraphStyle: Self.style])
     }
 }
@@ -48,7 +54,6 @@ private final class DashboardActionButton: NSButton {
     let descriptor: DashboardAction
     private let symbol = NSImageView()
     private var tracking: NSTrackingArea?
-    var detail: String { didSet { if oldValue != detail { needsDisplay = true; updateDescription() } } }
     var chosen = false { didSet {
         if oldValue != chosen {
             state = chosen ? .on : .off
@@ -56,8 +61,7 @@ private final class DashboardActionButton: NSButton {
             needsDisplay = true
         }
     } }
-    var hovered = false { didSet { if oldValue != hovered { needsDisplay = true } } }
-    var onHover: (() -> Void)?
+    private var hovered = false { didSet { if oldValue != hovered { needsDisplay = true } } }
     override var isFlipped: Bool { true }
 
     private static let textStyle: NSParagraphStyle = {
@@ -70,38 +74,33 @@ private final class DashboardActionButton: NSButton {
         style.alignment = .center
         return style
     }()
-    private static let keyFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
+    private static let keyFont = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .medium)
     private static let titleFont = NSFont.systemFont(ofSize: 14, weight: .medium)
-    private static let detailFont = NSFont.systemFont(ofSize: 11.5)
+    private static let detailFont = NSFont.systemFont(ofSize: 12.5)
     private let shortcut: NSString
 
     init(_ descriptor: DashboardAction) {
         shortcut = descriptor.key.uppercased() as NSString
         self.descriptor = descriptor
-        detail = descriptor.detail
         super.init(frame: .zero)
         isBordered = false
         refusesFirstResponder = true
         focusRingType = .none
         title = descriptor.title
         setButtonType(.momentaryChange)
-        symbol.image = NSImage(systemSymbolName: descriptor.symbol, accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 15, weight: .regular))
+        symbol.image = NSImage(systemSymbolName: descriptor.symbol, accessibilityDescription: nil)?.withSymbolConfiguration(.init(pointSize: 14, weight: .regular))
         symbol.contentTintColor = Palette.secondary
         addSubview(symbol)
         setAccessibilityIdentifier(descriptor.id)
-        updateDescription()
+        setAccessibilityLabel("\(descriptor.title), \(descriptor.detail), key \(descriptor.key)")
+        toolTip = "\(descriptor.detail) (\(descriptor.key.uppercased()))"
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    private func updateDescription() {
-        setAccessibilityLabel("\(descriptor.title), \(detail), key \(descriptor.key)\(descriptor.terminal ? ", opens in Rex terminal" : "")")
-        toolTip = "\(detail) · \(descriptor.key.uppercased())\(descriptor.terminal ? " · Opens in Rex terminal" : "")"
-    }
-
     override func layout() {
         super.layout()
-        symbol.frame = NSRect(x: 10, y: (bounds.height - 18) / 2, width: 18, height: 18)
+        symbol.frame = NSRect(x: 12, y: floor((bounds.height - 18) / 2), width: 18, height: 18)
     }
 
     override func updateTrackingAreas() {
@@ -112,42 +111,50 @@ private final class DashboardActionButton: NSButton {
         tracking = area
     }
 
-    override func mouseEntered(with event: NSEvent) { hovered = true; onHover?() }
+    // The panel can appear under a stationary pointer. Keyboard selection
+    // stays where the user left it until a click or navigation key.
+    override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }
 
     override func draw(_ dirtyRect: NSRect) {
         let mid = bounds.midY
         if chosen || hovered || isHighlighted {
-            Palette.accent.withAlphaComponent(isHighlighted ? 0.20 : chosen ? 0.13 : 0.06).setFill()
-            NSBezierPath(roundedRect: bounds.insetBy(dx: 0, dy: 2), xRadius: 7, yRadius: 7).fill()
+            let tint = chosen || isHighlighted ? Palette.accent : Palette.text
+            tint.withAlphaComponent(isHighlighted ? 0.21 : chosen ? 0.14 : 0.055).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 0, dy: 1), xRadius: 9, yRadius: 9).fill()
         }
-        let keyRect = NSRect(x: max(0, bounds.width - 31), y: mid - 10, width: 22, height: 20)
-        (chosen ? Palette.accent : Palette.text).withAlphaComponent(chosen ? 0.16 : 0.075).setFill()
-        NSBezierPath(roundedRect: keyRect, xRadius: 4, yRadius: 4).fill()
-        shortcut.draw(in: keyRect.offsetBy(dx: 0, dy: 2), withAttributes: [
-            .font: Self.keyFont, .foregroundColor: chosen ? Palette.accent : Palette.secondary,
+        let key = NSRect(x: max(0, bounds.width - 34), y: floor(mid - 10), width: 22, height: 20)
+        if chosen || hovered {
+            (chosen ? Palette.accent : Palette.text).withAlphaComponent(chosen ? 0.17 : 0.09).setFill()
+            NSBezierPath(roundedRect: key, xRadius: 5, yRadius: 5).fill()
+        }
+        shortcut.draw(in: key.offsetBy(dx: 0, dy: 2), withAttributes: [
+            .font: Self.keyFont, .foregroundColor: chosen ? Palette.text : Palette.secondary,
             .paragraphStyle: Self.keyStyle
         ])
-        let textWidth = max(0, keyRect.minX - 44)
-        (descriptor.title as NSString).draw(in: NSRect(x: 38, y: mid - 16, width: textWidth, height: 18), withAttributes: [
-            .font: Self.titleFont, .foregroundColor: Palette.text, .paragraphStyle: Self.textStyle
-        ])
-        (detail as NSString).draw(in: NSRect(x: 38, y: mid + 2, width: textWidth, height: 16), withAttributes: [
-            .font: Self.detailFont, .foregroundColor: Palette.secondary, .paragraphStyle: Self.textStyle
-        ])
+        let showDetail = bounds.width >= 390
+        let detailX = min(186, max(144, floor(bounds.width * 0.26)))
+        let titleWidth = max(0, (showDetail ? detailX : key.minX) - 48)
+        (descriptor.title as NSString).draw(in: NSRect(x: 40, y: floor(mid - 9), width: titleWidth, height: 19),
+            withAttributes: [.font: Self.titleFont, .foregroundColor: Palette.text, .paragraphStyle: Self.textStyle])
+        if showDetail {
+            let frame = NSRect(x: detailX, y: floor(mid - 8), width: max(0, key.minX - detailX - 12), height: 17)
+            (descriptor.detail as NSString).draw(in: frame, withAttributes: [
+                .font: Self.detailFont, .foregroundColor: Palette.secondary, .paragraphStyle: Self.textStyle
+            ])
+        }
     }
 }
 
 private final class DashboardGroup: NSView {
     let heading: NSTextField
     let buttons: [DashboardActionButton]
-    var horizontal = false { didSet { if oldValue != horizontal { needsLayout = true } } }
-    var rowHeight: CGFloat = 48 { didSet { if oldValue != rowHeight { needsLayout = true } } }
+    var rowHeight: CGFloat = 35 { didSet { if oldValue != rowHeight { needsLayout = true } } }
     override var isFlipped: Bool { true }
 
     init(title: String, buttons: [DashboardActionButton]) {
         self.buttons = buttons
-        heading = label(title, size: 12, weight: .semibold, color: Palette.secondary)
+        heading = label(title, size: 11.5, weight: .semibold, color: Palette.secondary)
         super.init(frame: .zero)
         heading.translatesAutoresizingMaskIntoConstraints = true
         addSubview(heading)
@@ -161,30 +168,23 @@ private final class DashboardGroup: NSView {
 
     override func layout() {
         super.layout()
-        heading.frame = NSRect(x: 8, y: 3, width: max(0, bounds.width - 16), height: 17)
-        let column = horizontal ? bounds.width / CGFloat(buttons.count) : bounds.width
+        heading.frame = NSRect(x: 12, y: 3, width: max(0, bounds.width - 24), height: 17)
         for (index, button) in buttons.enumerated() {
-            let x = horizontal ? column * CGFloat(index) : 0
-            let y = DashboardGeometry.headingHeight + (horizontal ? 0 : rowHeight * CGFloat(index))
-            button.frame = NSRect(x: x, y: y, width: column, height: rowHeight)
+            let y = DashboardGeometry.headingHeight + rowHeight * CGFloat(index)
+            button.frame = NSRect(x: 0, y: y, width: bounds.width, height: rowHeight)
         }
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        Palette.line.setFill()
-        NSRect(x: 8, y: DashboardGeometry.headingHeight - 5, width: max(0, bounds.width - 16), height: 1).fill()
     }
 }
 
 final class DashboardView: NSView {
     var onChoose: ((String) -> Void)?
     var onCancel: (() -> Void)?
-    private let brandIcon = icon("square.stack.3d.up.fill", size: 24, color: Palette.accent)
-    private let title = label("Workspace", size: 23, weight: .semibold)
-    private let inventory = label("Rex sessions, tabs and panes", size: 12, color: Palette.secondary)
+    private let brandIcon = icon("square.grid.2x2", size: 19, color: Palette.accent)
+    private let title = label("Workspace", size: 19, weight: .semibold)
+    private let inventory = label("This Mac", size: 12, color: Palette.secondary)
     private let attention = DashboardAttentionButton()
-    private let status = label("Choose a tool or press its key", size: 11, color: Palette.secondary)
-    private let shortcuts = label("", size: 11, color: Palette.secondary)
+    private let status = label("", size: 12, color: Palette.secondary)
+    private let shortcuts = label("", size: 11.5, color: Palette.secondary)
     private let scroll = NSScrollView()
     private let document = DashboardDocument()
     private var buttons: [DashboardActionButton] = []
@@ -198,13 +198,13 @@ final class DashboardView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.cornerRadius = 16
+        layer?.cornerRadius = 21
         layer?.masksToBounds = true
         layer?.backgroundColor = Palette.background.cgColor
         layer?.borderColor = Palette.border.cgColor
         layer?.borderWidth = 1
         brandIcon.wantsLayer = true
-        brandIcon.layer?.cornerRadius = 9
+        brandIcon.layer?.cornerRadius = 10
         brandIcon.layer?.backgroundColor = Palette.accent.withAlphaComponent(0.10).cgColor
         attention.isBordered = false
         attention.refusesFirstResponder = true
@@ -214,7 +214,7 @@ final class DashboardView: NSView {
         attention.action = #selector(chooseAttention)
         shortcuts.alignment = .right
         attention.setAccessibilityIdentifier("dashboard-attention-summary")
-        attention.toolTip = "Show agents needing attention"
+        attention.toolTip = "Show agents needing attention (E)"
         for view in [brandIcon, title, inventory, attention, status, shortcuts, scroll] {
             view.translatesAutoresizingMaskIntoConstraints = true
             addSubview(view)
@@ -224,10 +224,6 @@ final class DashboardView: NSView {
             button.tag = index
             button.target = self
             button.action = #selector(chooseButton(_:))
-            button.onHover = { [weak self] in
-                guard let self, self.buttons[index].isEnabled else { return }
-                self.select(index)
-            }
             buttons.append(button)
         }
         for name in DashboardCatalog.groups {
@@ -243,6 +239,7 @@ final class DashboardView: NSView {
         scroll.automaticallyAdjustsContentInsets = false
         setAccessibilityLabel("Interdimux dashboard")
         buttons[0].chosen = true
+        setLoading(false)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -256,45 +253,40 @@ final class DashboardView: NSView {
 
     override func layout() {
         super.layout()
-        let margin: CGFloat = 26
-        let header: CGFloat = bounds.height < 510 ? 78 : 88
-        brandIcon.frame = NSRect(x: margin, y: (header - 42) / 2, width: 42, height: 42)
-        let textX = brandIcon.frame.maxX + 12
-        let attentionWidth = min(160, bounds.width * 0.36)
+        let margin: CGFloat = bounds.width >= 450 ? 22 : 14
+        let header = DashboardGeometry.header, footer = DashboardGeometry.footer
+        let iconWidth: CGFloat = bounds.width >= 430 ? 38 : 0
+        brandIcon.isHidden = iconWidth == 0
+        brandIcon.frame = NSRect(x: margin, y: (header - iconWidth) / 2, width: iconWidth, height: iconWidth)
+        let textX = brandIcon.frame.maxX + (iconWidth > 0 ? 12 : 0)
+        let attentionWidth = min(155, bounds.width * 0.37)
         attention.frame = NSRect(x: bounds.width - margin - attentionWidth, y: (header - 28) / 2,
                                  width: attentionWidth, height: 28)
         let textWidth = max(0, attention.frame.minX - textX - 6)
-        title.frame = NSRect(x: textX, y: header / 2 - 24, width: textWidth, height: 29)
-        inventory.frame = NSRect(x: textX + 1, y: header / 2 + 5, width: textWidth, height: 17)
-        let footer: CGFloat = 41
-        let top = header + 12
-        scroll.frame = NSRect(x: 0, y: top, width: bounds.width, height: max(0, bounds.height - top - footer - 8))
-        // All twelve actions fit a compact two-column panel. Small single-column
-        // windows keep full-size rows and scroll the focused item into view.
-        let wide = scroll.contentSize.width >= DashboardGeometry.horizontalThreshold
-        let rowHeight = wide ? min(58, max(38, floor((scroll.contentSize.height - 76) / 6))) : 46
+        title.frame = NSRect(x: textX, y: header / 2 - 22, width: textWidth, height: 25)
+        inventory.frame = NSRect(x: textX + 1, y: header / 2 + 3, width: textWidth, height: 17)
+        scroll.frame = NSRect(x: 0, y: header + 6, width: bounds.width, height: max(0, bounds.height - header - footer - 12))
+        let rowHeight = DashboardGeometry.rowHeight(for: scroll.contentSize.height)
         let geometry = DashboardGeometry.groups(width: scroll.contentSize.width, rowHeight: rowHeight)
         document.frame = NSRect(x: 0, y: 0, width: scroll.contentSize.width, height: geometry.height)
         for (index, group) in groups.enumerated() {
             group.rowHeight = rowHeight
-            group.horizontal = wide && index == groups.count - 1
             group.frame = geometry.frames[index]
         }
-        let shortcutsWidth: CGFloat = wide ? 240 : 210
-        shortcuts.frame = NSRect(x: max(margin, bounds.width - margin - shortcutsWidth), y: bounds.height - 28,
-                                 width: shortcutsWidth, height: 16)
-        let hint = wide ? "↑↓←→  Navigate     ↩  Open     esc  Close" : "↑↓  Navigate   ↩  Open   esc  Close"
+        let hint = bounds.width > 505 ? "↑↓ Actions    ←→ Groups    ↩ Open    esc Close" : "↩ Open    esc Close"
         if shortcuts.stringValue != hint { shortcuts.stringValue = hint }
-        status.frame = NSRect(x: margin, y: bounds.height - 28, width: max(0, shortcuts.frame.minX - margin - 10), height: 16)
+        let shortcutsWidth = shortcuts.isHidden ? 0 : min(max(0, bounds.width - 2 * margin), ceil(shortcuts.fittingSize.width) + 2)
+        shortcuts.frame = NSRect(x: bounds.width - margin - shortcutsWidth, y: bounds.height - 29,
+                                 width: shortcutsWidth, height: 17)
+        let statusWidth = shortcuts.frame.minX - margin - (shortcuts.isHidden ? 0 : 10)
+        status.frame = NSRect(x: margin, y: bounds.height - 29, width: max(0, statusWidth), height: 17)
     }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        Palette.insetBackground.setFill()
-        NSRect(x: 0, y: 0, width: bounds.width, height: bounds.height < 510 ? 78 : 88).fill()
         Palette.line.setFill()
-        NSRect(x: 0, y: bounds.height < 510 ? 77 : 87, width: bounds.width, height: 1).fill()
-        NSRect(x: 0, y: bounds.height - 41, width: bounds.width, height: 1).fill()
+        NSRect(x: 0, y: DashboardGeometry.header - 1, width: bounds.width, height: 1).fill()
+        NSRect(x: 0, y: bounds.height - DashboardGeometry.footer, width: bounds.width, height: 1).fill()
     }
 
     @objc private func chooseAttention() { _ = choose(key: "e") }
@@ -303,30 +295,27 @@ final class DashboardView: NSView {
         guard self.summary != summary else { return }
         let old = self.summary
         self.summary = summary
-        if (old.terminalToolsAvailable == false) != (summary.terminalToolsAvailable == false) {
-            for button in buttons where button.descriptor.terminal {
-                button.isEnabled = summary.terminalToolsAvailable != false
-                button.alphaValue = button.isEnabled ? 1 : 0.55
-                button.detail = button.isEnabled ? button.descriptor.detail : "Requires a local Rex pane"
-            }
-            if !buttons[selectedIndex].isEnabled { resetSelection() }
-        }
         func count(_ value: Int?, _ one: String) -> String {
             "\(value.map(String.init) ?? "—") \(one)\(value == 1 ? "" : "s")"
         }
         if old.sessions != summary.sessions || old.tabs != summary.tabs || old.panes != summary.panes {
-            inventory.stringValue = [count(summary.sessions, "session"), count(summary.tabs, "tab"), count(summary.panes, "pane")].joined(separator: "   ·   ")
+            inventory.stringValue = ["This Mac", count(summary.sessions, "session"), count(summary.tabs, "tab"),
+                                     count(summary.panes, "pane")].joined(separator: "   ·   ")
+            inventory.toolTip = inventory.stringValue
         }
-        guard old.attention != summary.attention else { return }
-        attention.update(count: summary.attention)
-        buttons[1].detail = summary.attention.map { "\($0) waiting for approval or input" } ?? buttons[1].descriptor.detail
+        if old.attention != summary.attention { attention.update(count: summary.attention) }
     }
 
     func setLoading(_ loading: Bool) {
-        setStatus(loading ? "Updating workspace…" : "Choose a tool or press its key")
+        setStatus(loading ? "Refreshing your workspace…" : "Press a letter to open an action")
     }
 
     func setStatus(_ message: String, isError: Bool = false) {
+        // Give a recovery message the full width of the panel.
+        if shortcuts.isHidden != isError {
+            shortcuts.isHidden = isError
+            needsLayout = true
+        }
         status.stringValue = message
         status.toolTip = message
         status.textColor = isError ? Palette.accent : Palette.secondary
@@ -335,48 +324,35 @@ final class DashboardView: NSView {
     func resetSelection() { select(0) }
     func moveSelection(_ delta: Int) {
         if let next = PickerNavigation.nextIndex(current: selectedIndex, count: buttons.count, direction: delta,
-                isSelectable: { self.buttons[$0].isEnabled }) { select(next) }
+                isSelectable: { _ in true }) { select(next) }
     }
     @discardableResult func chooseSelected() -> Bool { onChoose?(selectedActionID); return true }
     @discardableResult func choose(key: String) -> Bool {
         guard let index = DashboardCatalog.actions.firstIndex(where: { $0.key == key.lowercased() }) else { return false }
-        guard buttons[index].isEnabled else {
-            setStatus("Open the dashboard from a local Rex pane to use " + buttons[index].descriptor.title + ".")
-            return true
-        }
         select(index)
         return chooseSelected()
     }
 
-    private func moveHorizontally(_ direction: Int) {
-        guard bounds.width >= DashboardGeometry.horizontalThreshold else { moveSelection(direction); return }
-        layoutSubtreeIfNeeded()
-        let source = buttons[selectedIndex]
-        let frame = source.convert(source.bounds, to: document)
-        // Switch to the closest row across the gutter; the terminal strip has
-        // three adjacent choices. A missing or unavailable neighbor is a no-op.
-        let neighbors = buttons.filter { button in
-            guard button !== source, button.isEnabled else { return false }
-            let other = button.convert(button.bounds, to: document)
-            return frame.minY < other.maxY && frame.maxY > other.minY &&
-                (other.midX - frame.midX) * CGFloat(direction) > 0
-        }
-        if let next = neighbors.min(by: {
-            abs($0.convert($0.bounds, to: document).midX - frame.midX) <
-                abs($1.convert($1.bounds, to: document).midX - frame.midX)
-        }) { select(next.tag) }
+    private func moveGroup(_ direction: Int) {
+        let current = buttons[selectedIndex].descriptor.group
+        guard let index = DashboardCatalog.groups.firstIndex(of: current) else { return }
+        let next = (index + direction + groups.count) % groups.count
+        if let first = groups[next].buttons.first { select(first.tag) }
     }
 
-    private func select(_ index: Int, reveal: Bool = true) {
+    private func select(_ index: Int) {
         if selectedIndex != index {
             buttons[selectedIndex].chosen = false
             selectedIndex = index
             buttons[index].chosen = true
         }
-        if reveal {
-            let button = buttons[index]
-            document.scrollToVisible(button.convert(button.bounds, to: document).insetBy(dx: 0, dy: -8))
-        }
+        let button = buttons[index]
+        let beginsGroup = index == 0 || buttons[index - 1].descriptor.group != button.descriptor.group
+        let top = beginsGroup ? DashboardGeometry.headingHeight : 4
+        var rect = button.convert(button.bounds, to: document)
+        rect.origin.y -= top
+        rect.size.height += top + 4
+        document.scrollToVisible(rect)
     }
     @objc private func chooseButton(_ sender: NSButton) { select(sender.tag); chooseSelected() }
 
@@ -393,7 +369,7 @@ final class DashboardView: NSView {
         case 53: onCancel?()
         case 125: moveSelection(1)
         case 126: moveSelection(-1)
-        case 123, 124: moveHorizontally(event.keyCode == 124 ? 1 : -1)
+        case 123, 124: moveGroup(event.keyCode == 124 ? 1 : -1)
         case 48: moveSelection(modifiers.contains(.shift) ? -1 : 1)
         case 36, 76: chooseSelected()
         default:

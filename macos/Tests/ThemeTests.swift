@@ -28,7 +28,9 @@ private func contrast(_ a: NSColor, _ b: NSColor) -> CGFloat {
 private final class Rows: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     let items = [
         PickerItem(["id": "session:previous", "kind": "session", "title": "Previous session", "subtitle": "1 tab"])!,
-        PickerItem(["id": "window:combined", "parent_id": "session:previous", "kind": "window", "title": "Editor", "detail": "Theme updates preserve cached metadata", "combined": true, "path": "/Users/fixture/project"])!,
+        PickerItem(["id": "window:combined", "parent_id": "session:previous", "kind": "window", "title": "Editor",
+                    "detail": "Theme updates preserve cached metadata", "combined": true, "path": "/Users/fixture/project",
+                    "matches": ["title": [1, 2], "path": [15, 3]]])!,
         PickerItem(["id": "session:current", "kind": "session", "title": "Current session", "current": true, "subtitle": "1 tab"])!
     ]
     lazy var positions = PickerTreeLayout.positions(for: items)
@@ -73,6 +75,8 @@ struct ThemeTests {
         picker.table.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
         let cell = picker.table.view(atColumn: 0, row: 1, makeIfNecessary: true) as! PickerCell
         let oldTitleColor = cell.primary.attributedStringValue.attribute(.foregroundColor, at: 0, effectiveRange: nil) as! NSColor
+        let titleMatch = cell.primary.attributedStringValue.attribute(.foregroundColor, at: 1, effectiveRange: nil) as! NSColor
+        let pathMatch = cell.path.attributedStringValue.attribute(.foregroundColor, at: 15, effectiveRange: nil) as! NSColor
         let oldDetailColor = cell.primary.attributedStringValue.attribute(.foregroundColor, at: cell.primary.attributedStringValue.length - 1, effectiveRange: nil) as! NSColor
         let oldAccent = Palette.accent.withAlphaComponent(0.25)
         dashboard.updateSummary(DashboardSummary(counts: ["sessions": 3, "tabs": 6, "panes": 8, "attention": 1]))
@@ -112,6 +116,10 @@ struct ThemeTests {
                       "\(name): selected dashboard command retained its previous tint")
             try check(contrast(background, foreground) > 7, "\(name): unreadable foreground contrast")
             try check(contrast(background, Palette.faint) >= 4.5, "\(name): small path and type labels lost readable contrast")
+            let selected = background.blended(withFraction: Palette.selectionOpacity, of: accent)!
+            try check(equal(titleMatch, Palette.match) && equal(pathMatch, Palette.match)
+                      && contrast(background, titleMatch) >= 4.5 && contrast(selected, titleMatch) >= 4.5,
+                      "\(name): cached matches must remain readable on both surfaces")
             try check(picker.table.selectedRow == 1 && dashboard.selectedActionID == "switch", "\(name): theme refresh changed selection")
             for (surfaceName, window) in zip(["picker", "dashboard"], windows) {
                 let view = window.contentView!
@@ -134,6 +142,11 @@ struct ThemeTests {
         previewText.setSelectedRange(NSRange(location: 0, length: 3))
         picker.showPreview(title: "New selection", detail: "Path", text: "New output")
         try check(previewText.selectedRange().length == 3, "Receiving the same preview should preserve the text selection")
+        for background in [NSColor.black, NSColor.white] {
+            Palette.apply(background: background, foreground: background, accent: background)
+            try check(contrast(background, titleMatch) >= 4.5 && contrast(background, pathMatch) >= 4.5,
+                      "Unusable custom cursor and foreground colors must not hide matches")
+        }
         print("Theme checks passed: existing picker/dashboard/preview, cached rows and attributed text, derived colors, CG surfaces and preserved selection across dark/light/custom changes")
     }
 }
