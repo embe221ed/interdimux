@@ -34,6 +34,12 @@ struct PickerCellTests {
     }
 
     private static func run() throws {
+        // Keep the last phase visible in CI if the process watchdog fires.
+        func phase(_ name: String) {
+            print("Checking \(name)")
+            fflush(stdout)
+        }
+        phase("picker cell reuse")
         NSApplication.shared.setActivationPolicy(.prohibited)
         var value: [String: Any] = [
             "id": "s1/t1/p1", "kind": "pane", "title": "Review terminal rendering",
@@ -144,9 +150,13 @@ struct PickerCellTests {
             detached = temporary
         }
         try check(detached == nil, "Tooltip tracking should release its cell with the view hierarchy")
+        phase("host filters")
         try hostFilters()
+        phase("table transitions")
         try countTransitions()
+        phase("match highlights")
         try matchHighlights()
+        phase("cached text rendering")
         try cachedText()
         print("Picker cell checks passed: reuse, highlighted matches, title/path/status freshness, tree branches, resize")
     }

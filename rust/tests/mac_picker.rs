@@ -660,13 +660,24 @@ esac
     assert_eq!(events()[1], "identify session:b");
     serve.close();
 
+    // The stub logs "take" before it writes its answer. Wait for the helper
+    // to cache that answer without starting a lookup on behalf of the test.
+    let prefilled = |serve: &mut Serve, row: &Value| {
+        let reply = serve.exchange(json!({"type":"prepare_remote_focus","target_id":row,
+                                          "queue":false,"wait":true}));
+        assert_eq!(reply["queued"], false, "{reply}");
+        assert_eq!(reply["client_state"], "ready", "{reply}");
+        let lookup = events();
+        assert_eq!(lookup.len(), 3, "{lookup:?}");
+        assert_eq!(lookup[2]["args"]["phase"], "take");
+        lookup
+    };
     // A fresh helper fills the id from the fresh inventory alone, before any Enter.
     reset();
     let mut serve = Serve::spawn(command());
     serve.exchange(local.clone());
     let (alpha, _) = tabs(&mut serve);
-    until("the prefilled id", &mut || read("lookup").contains(r#""phase":"take""#));
-    let lookup = events();
+    let lookup = prefilled(&mut serve, &alpha);
     assert_eq!(lookup[0]["action"], "interdimux_macos_prepare_remote_client");
     assert_eq!(lookup[1], "background session:a");
     reset();
@@ -682,10 +693,10 @@ esac
     let mut serve = Serve::spawn(command());
     serve.exchange(json!({"type":"open","context":{"client_id":"client:mac","origin_server":"fast-vps",
                                                    "origin_session_id":"session:b"}}));
-    tabs(&mut serve);
-    until("the origin's prefill", &mut || read("lookup").contains(r#""phase":"take""#));
-    assert_eq!(events()[0]["args"]["session_id"], "session:b");
-    assert_eq!(events()[1], "background session:b");
+    let (_, beta) = tabs(&mut serve);
+    let lookup = prefilled(&mut serve, &beta);
+    assert_eq!(lookup[0]["args"]["session_id"], "session:b");
+    assert_eq!(lookup[1], "background session:b");
     serve.close();
     fs::remove_dir_all(temp).unwrap();
 }
